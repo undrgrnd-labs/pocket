@@ -1,0 +1,26 @@
+# Weekly update PRs for Cargo crates and for the GitHub Actions the workflows
+# and composite actions use (those are pinned by commit SHA, which Dependabot
+# keeps in step with the version comment next to each).
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      # Patch and minor releases arrive as one PR; major versions each get their own.
+      cargo-minor-and-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    # Dependabot reads workflows from `/`; each composite action is its own
+    # directory.
+    directories:
+      - /
+      - /.github/actions/cargo-cache
+      - /.github/actions/setup-nextest
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]

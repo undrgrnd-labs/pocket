@@ -1,0 +1,35 @@
+[package]
+name = "pocket-sandbox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The pocket sandbox: processes, filesystem mounts, network policy, call log and checkpoints"
+
+[lints]
+workspace = true
+
+[features]
+web = ["pocket-abi/web", "pocket-contracts/web", "pocket-vfs/web", "getrandom/wasm_js"]
+# Fakes that tests share, in `testing`. Enable it from dev-dependencies only.
+testing = []
+
+[dependencies]
+futures-channel.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+pocket-abi.workspace = true
+pocket-contracts.workspace = true
+pocket-vfs.workspace = true
+
+# A plain fsync, which on Apple's platforms leaves flushing the drive's cache
+# to one F_FULLFSYNC per batch of objects; see DirStore::put_objects.
+[target.'cfg(target_vendor = "apple")'.dependencies]
+rustix.workspace = true
+
+[dev-dependencies]
+pocket-abi = { workspace = true, features = ["testing"] }
+pocket-sandbox = { workspace = true, features = ["testing"] }
+tempfile.workspace = true

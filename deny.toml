@@ -1,0 +1,42 @@
+# Rules for `cargo deny check`, which the CI `deny` job runs: https://embarkstudios.github.io/cargo-deny/
+
+[advisories]
+# Fails on any RustSec advisory for a crate in Cargo.lock, including unmaintained
+# and yanked ones. To accept one, list its id under `ignore` with the reason
+# and what would let you remove it.
+ignore = [
+  { id = "RUSTSEC-2026-0543", reason = "Temporary acceptance of unmaintained chrono used only transitively by the PCB demo through rmcp. All chrono versions are affected and current rmcp 3.11.0 still requires it. Remove when rmcp migrates to a maintained date-time dependency or the demo migrates its MCP client." },
+  # rustix 1.1.5, fixed in 1.1.6 by `cargo update -p rustix`. The affected
+  # functions are the extended-attribute calls, which no code in this
+  # repository calls. Delete this once Cargo.lock is updated.
+  "RUSTSEC-2026-0486",
+]
+
+[licenses]
+# This repository is MIT OR Apache-2.0, so dependencies must allow use under
+# those or something as permissive. For a crate that offers a choice (r-efi:
+# MIT OR Apache-2.0 OR LGPL-2.1-or-later) any one allowed license is enough.
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Unicode-3.0",
+  "Zlib",
+  # webpki-roots, the CA list: its data is under this permissive license.
+  "CDLA-Permissive-2.0",
+]
+
+[licenses.private]
+# Crates with `publish = false` (the system tests, the demos) need no license.
+ignore = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# llrt_modules: the revision in the workspace Cargo.toml, patched to a copy in
+# vendor/ (see [patch] there and scripts/vendor-llrt.sh).
+allow-git = ["https://github.com/awslabs/llrt.git"]

@@ -1,0 +1,12 @@
+target
+.DS_Store
+.env
+runs/
+*.log
+reference
+
+bench/data/
+bench/.cache/
+bench/work/
+bench/results/
+bench/**/__pycache__/

@@ -1,0 +1,58 @@
+name: Restore the Cargo cache
+description: >
+  Restores ~/.cargo and target/ for one job's builds, keyed by the job's cache
+  name, the exact rustc, and Cargo.lock. Saving is up to the job: prune target/
+  with .github/scripts/prune-cargo-target.sh, then actions/cache/save with the
+  `key` output, from main only.
+
+inputs:
+  name:
+    description: >
+      The cache's name. Jobs whose builds differ (clippy's check metadata, the
+      full test build, the system tests' narrower feature set) keep separate
+      caches rather than overwriting one another's.
+    required: true
+
+outputs:
+  key:
+    description: The primary key, for actions/cache/save.
+    value: ${{ steps.key.outputs.key }}
+  hit:
+    description: Whether the primary key matched exactly; if so there is nothing new to save.
+    value: ${{ steps.restore.outputs.cache-hit }}
+
+runs:
+  using: composite
+  steps:
+    # Dependencies are built without debug info; workspace crates keep the
+    # line tables CARGO_PROFILE_DEV_DEBUG gives them, so backtraces through
+    # our own code still have file and line. Dependencies are almost all of
+    # what the cache holds, and this makes them about a quarter smaller.
+    - name: Build dependencies without debug info
+      shell: bash
+      run: printf '[profile.dev.package."*"]\ndebug = false\n' >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
+
+    # The key carries the exact rustc. rust-toolchain.toml pins one version,
+    # but a job can override it (the msrv job does), and a toolchain change
+    # rebuilds everything, so it must not restore under the old key and then
+    # never save. v4 marks the pruned layout.
+    - name: Compute the cache key
+      id: key
+      shell: bash
+      run: |
+        rustc=$(rustc -vV | sha256sum | cut -c1-16)
+        prefix="cargo-${{ inputs.name }}-v4-${{ runner.os }}-$rustc-"
+        echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+        echo "key=${prefix}${{ hashFiles('Cargo.lock', '.github/scripts/prune-cargo-target.sh') }}" >> "$GITHUB_OUTPUT"
+
+    - name: Restore the cache
+      id: restore
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry/index/
+          ~/.cargo/registry/cache/
+          ~/.cargo/git/db/
+          target/
+        key: ${{ steps.key.outputs.key }}
+        restore-keys: ${{ steps.key.outputs.prefix }}

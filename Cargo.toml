@@ -1,0 +1,69 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[profile.release]
+strip = "symbols"
+
+[profile.runtime-component]
+inherits = "release"
+strip = "debuginfo"
+
+[profile.web]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "debuginfo"
+
+[profile.web.package.sha2]
+opt-level = 3
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+cap-std = "4.0.3"
+fs-set-times = "0.20.3"
+futures-channel = "0.3.34"
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+getrandom = "0.4.3"
+rustix = { version = "1.1.5", features = ["fs"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+sha2 = "0.11.1"
+# Validates package libraries. The version Wasmtime uses, so it builds once.
+wasmparser = { version = "0.258", default-features = false, features = [
+  "simd",
+  "std",
+  "validate",
+] }
+web-time = "1.1.0"
+tempfile = "3.23.0"
+thiserror = "2.0.20"
+pocket-abi = { path = "crates/pocket-abi" }
+pocket-contracts = { path = "crates/pocket-contracts" }
+pocket-sandbox = { path = "crates/pocket-sandbox" }
+pocket-vfs = { path = "crates/pocket-vfs" }
+
+[workspace.lints.rust]
+rust_2018_idioms = { level = "warn", priority = -1 }
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+unused_qualifications = "warn"
+unused_lifetimes = "warn"
+unsafe_op_in_unsafe_fn = "warn"
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+return_self_not_must_use = "allow"
+undocumented_unsafe_blocks = "warn"

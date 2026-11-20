@@ -1,0 +1,907 @@
+{
+  "replies": [
+    {
+      "buffers": [],
+      "header": {
+        "reply": "unit"
+      },
+      "name": "unit"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "reply": "metadata",
+        "value": {
+          "accessed": null,
+          "changed": {
+            "nanos": 5,
+            "seconds": 1700000000
+          },
+          "dev": 1,
+          "gid": 1000,
+          "ino": 12,
+          "kind": "file",
+          "mode": 420,
+          "modified": {
+            "nanos": 5,
+            "seconds": 1700000000
+          },
+          "nlink": 1,
+          "size": 5,
+          "uid": 1000,
+          "version": "v1"
+        }
+      },
+      "name": "metadata"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "reply": "entries",
+        "value": {
+          "entries": [
+            {
+              "kind": "directory",
+              "name": "a"
+            }
+          ],
+          "next": "a"
+        }
+      },
+      "name": "entries"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "reply": "path",
+        "value": "/a"
+      },
+      "name": "path"
+    },
+    {
+      "buffers": [
+        "68656c6c6f"
+      ],
+      "header": {
+        "reply": "bytes",
+        "value": {
+          "$buf": 0
+        }
+      },
+      "name": "bytes"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "reply": "count",
+        "value": 5
+      },
+      "name": "count"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "reply": "fd",
+        "value": 4
+      },
+      "name": "fd"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "reply": "pipe",
+        "value": {
+          "read": 3,
+          "write": 4
+        }
+      },
+      "name": "pipe"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "reply": "ready",
+        "value": [
+          [
+            3,
+            "readable"
+          ]
+        ]
+      },
+      "name": "ready"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "reply": "mounts",
+        "value": [
+          {
+            "caps": {
+              "conflicts": "private",
+              "fork": "copy",
+              "reads": "snapshot",
+              "writes": {
+                "class": "staged",
+                "publish": "manifest"
+              }
+            },
+            "features": {
+              "atomicRename": true,
+              "caseSensitive": true,
+              "exclusiveCreate": "sandbox",
+              "execBit": true,
+              "hardlinks": true,
+              "locks": "none",
+              "normalization": null,
+              "symlinks": true,
+              "watch": false
+            },
+            "path": "/"
+          }
+        ]
+      },
+      "name": "mounts"
+    },
+    {
+      "buffers": [
+        "6f6b"
+      ],
+      "header": {
+        "reply": "response",
+        "value": {
+          "body": {
+            "$buf": 0
+          },
+          "headers": [
+            [
+              "content-type",
+              "text/plain"
+            ]
+          ],
+          "status": 200
+        }
+      },
+      "name": "response"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "reply": "head",
+        "value": {
+          "headers": [],
+          "status": 404
+        }
+      },
+      "name": "head"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "reply": "time",
+        "value": {
+          "nanos": 5,
+          "seconds": 1700000000
+        }
+      },
+      "name": "time"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "reply": "strings",
+        "value": [
+          "jq",
+          "."
+        ]
+      },
+      "name": "strings"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "reply": "pairs",
+        "value": [
+          [
+            "HOME",
+            "/"
+          ]
+        ]
+      },
+      "name": "pairs"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "reply": "mask",
+        "value": 18
+      },
+      "name": "mask"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "reply": "pid",
+        "value": 2
+      },
+      "name": "pid"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "reply": "spawned",
+        "value": {
+          "pid": 2,
+          "pipes": [
+            3,
+            null,
+            5
+          ]
+        }
+      },
+      "name": "spawned"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "reply": "waited",
+        "value": [
+          2,
+          {
+            "code": 143,
+            "signal": "term"
+          }
+        ]
+      },
+      "name": "waited"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "reply": "json",
+        "value": {
+          "ok": true
+        }
+      },
+      "name": "json"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "reply": "tools",
+        "value": [
+          {
+            "defaultEffect": {
+              "class": "pure"
+            },
+            "description": "Search the index",
+            "effects": [
+              {
+                "class": "pure"
+              },
+              {
+                "class": "staged"
+              }
+            ],
+            "inputSchema": {
+              "type": "object"
+            },
+            "name": "search",
+            "outputSchema": {
+              "type": "array"
+            }
+          }
+        ]
+      },
+      "name": "tools"
+    }
+  ],
+  "requests": [
+    {
+      "buffers": [],
+      "header": {
+        "call": 7,
+        "op": "cancel"
+      },
+      "name": "cancel"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "follow": false,
+        "op": "stat",
+        "path": {
+          "at": null,
+          "path": "/a"
+        }
+      },
+      "name": "stat"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "cursor": "b",
+        "limit": 16,
+        "op": "readdir",
+        "path": {
+          "at": null,
+          "path": "/"
+        }
+      },
+      "name": "readdir"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "mode": 493,
+        "op": "mkdir",
+        "path": {
+          "at": null,
+          "path": "/d"
+        },
+        "recursive": true
+      },
+      "name": "mkdir"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "kind": "recursive",
+        "op": "remove",
+        "path": {
+          "at": null,
+          "path": "/d"
+        }
+      },
+      "name": "remove"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "from": {
+          "at": null,
+          "path": "/a"
+        },
+        "mode": "noReplace",
+        "op": "rename",
+        "to": {
+          "at": null,
+          "path": "/b"
+        }
+      },
+      "name": "rename"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "from": {
+          "at": null,
+          "path": "/a"
+        },
+        "noReplace": true,
+        "op": "copy",
+        "recursive": false,
+        "to": {
+          "at": null,
+          "path": "/c"
+        }
+      },
+      "name": "copy"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "op": "symlink",
+        "path": {
+          "at": null,
+          "path": "/l"
+        },
+        "target": "a"
+      },
+      "name": "symlink"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "op": "readlink",
+        "path": {
+          "at": null,
+          "path": "/l"
+        }
+      },
+      "name": "readlink"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "existing": {
+          "at": null,
+          "path": "/a"
+        },
+        "new": {
+          "at": null,
+          "path": "/h"
+        },
+        "op": "link"
+      },
+      "name": "link"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "atime": "now",
+        "mode": 384,
+        "mtime": {
+          "at": {
+            "nanos": 5,
+            "seconds": 1700000000
+          }
+        },
+        "op": "setAttr",
+        "size": 0,
+        "target": {
+          "path": {
+            "follow": true,
+            "path": {
+              "at": null,
+              "path": "/a"
+            }
+          }
+        }
+      },
+      "name": "setAttr"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "mode": {
+          "execute": true,
+          "read": true,
+          "write": false
+        },
+        "op": "access",
+        "path": {
+          "at": null,
+          "path": "/a"
+        }
+      },
+      "name": "access"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "max": 1024,
+        "op": "readFile",
+        "path": {
+          "at": 3,
+          "path": "a"
+        }
+      },
+      "name": "readFile"
+    },
+    {
+      "buffers": [
+        "68656c6c6f"
+      ],
+      "header": {
+        "atomic": true,
+        "data": {
+          "$buf": 0
+        },
+        "flags": {
+          "append": true,
+          "create": true,
+          "directory": false,
+          "exclusive": false,
+          "noFollow": false,
+          "read": false,
+          "truncate": false,
+          "write": true
+        },
+        "mode": 420,
+        "op": "writeFile",
+        "path": {
+          "at": null,
+          "path": "/a"
+        }
+      },
+      "name": "writeFile"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "op": "mounts"
+      },
+      "name": "mounts"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "op": "watch",
+        "path": {
+          "at": null,
+          "path": "/"
+        },
+        "recursive": true
+      },
+      "name": "watch"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "name": "git.commit.message",
+        "op": "control",
+        "path": {
+          "at": null,
+          "path": "/repo"
+        },
+        "value": "Land the parser"
+      },
+      "name": "control"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "flags": {
+          "append": false,
+          "create": false,
+          "directory": false,
+          "exclusive": false,
+          "noFollow": false,
+          "read": true,
+          "truncate": false,
+          "write": false
+        },
+        "mode": 438,
+        "op": "open",
+        "path": {
+          "at": null,
+          "path": "/a"
+        }
+      },
+      "name": "open"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "fd": 4,
+        "op": "close"
+      },
+      "name": "close"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "fd": 4,
+        "len": 512,
+        "offset": 10,
+        "op": "read"
+      },
+      "name": "read"
+    },
+    {
+      "buffers": [
+        "0001ff"
+      ],
+      "header": {
+        "data": {
+          "$buf": 0
+        },
+        "fd": 1,
+        "offset": null,
+        "op": "write"
+      },
+      "name": "write"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "delta": -2,
+        "fd": 4,
+        "op": "seek",
+        "whence": "end"
+      },
+      "name": "seek"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "fd": 4,
+        "op": "fstat"
+      },
+      "name": "fstat"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "dataOnly": true,
+        "fd": 4,
+        "op": "sync"
+      },
+      "name": "sync"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "fd": 4,
+        "op": "dup",
+        "to": 9
+      },
+      "name": "dup"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "op": "pipe"
+      },
+      "name": "pipe"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "deadline": {
+          "nanos": 5,
+          "seconds": 1700000000
+        },
+        "interests": [
+          [
+            0,
+            "readable"
+          ],
+          [
+            1,
+            "writable"
+          ]
+        ],
+        "op": "poll"
+      },
+      "name": "poll"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "fd": 5,
+        "how": "write",
+        "op": "shutdown"
+      },
+      "name": "shutdown"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "fd": 4,
+        "kind": "exclusive",
+        "op": "lock",
+        "range": [
+          0,
+          100
+        ],
+        "wait": true
+      },
+      "name": "lock"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "fd": 4,
+        "op": "unlock",
+        "range": null
+      },
+      "name": "unlock"
+    },
+    {
+      "buffers": [
+        "7b7d"
+      ],
+      "header": {
+        "body": {
+          "bytes": {
+            "$buf": 0
+          }
+        },
+        "effect": {
+          "class": "immediate",
+          "idempotent": false
+        },
+        "headers": [
+          [
+            "content-type",
+            "application/json"
+          ]
+        ],
+        "method": "POST",
+        "op": "fetch",
+        "response": "stream",
+        "url": "https://example.com/items"
+      },
+      "name": "fetch"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "fd": 6,
+        "op": "fetchHead"
+      },
+      "name": "fetchHead"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "clock": "monotonic",
+        "op": "now"
+      },
+      "name": "now"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "op": "sleep",
+        "until": {
+          "nanos": 5,
+          "seconds": 1700000000
+        }
+      },
+      "name": "sleep"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "len": 32,
+        "op": "random"
+      },
+      "name": "random"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "op": "args"
+      },
+      "name": "args"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "op": "environ"
+      },
+      "name": "environ"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "op": "cwd"
+      },
+      "name": "cwd"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "op": "chdir",
+        "path": {
+          "at": null,
+          "path": "/d"
+        }
+      },
+      "name": "chdir"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "mask": 18,
+        "op": "umask"
+      },
+      "name": "umask"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "args": [
+          "."
+        ],
+        "cwd": "/d",
+        "env": [
+          [
+            "PATH",
+            "/usr/bin"
+          ]
+        ],
+        "fds": [
+          [
+            3,
+            8
+          ]
+        ],
+        "op": "spawn",
+        "program": "jq",
+        "stdio": [
+          "pipe",
+          {
+            "fd": 7
+          },
+          "null"
+        ]
+      },
+      "name": "spawn"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "noHang": true,
+        "op": "wait",
+        "pid": 2
+      },
+      "name": "wait"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "op": "kill",
+        "pid": 2,
+        "signal": "term"
+      },
+      "name": "kill"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "code": 3,
+        "op": "exit"
+      },
+      "name": "exit"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "op": "yield"
+      },
+      "name": "yield"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "arguments": {
+          "query": "pocket"
+        },
+        "effect": {
+          "class": "read",
+          "isolation": "snapshot"
+        },
+        "name": "search",
+        "op": "call"
+      },
+      "name": "call"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "namespace": "tools",
+        "op": "list"
+      },
+      "name": "list"
+    }
+  ],
+  "results": [
+    {
+      "buffers": [
+        "64617461"
+      ],
+      "header": {
+        "Ok": {
+          "reply": "bytes",
+          "value": {
+            "$buf": 0
+          }
+        }
+      },
+      "name": "ok"
+    },
+    {
+      "buffers": [],
+      "header": {
+        "Err": {
+          "errno": "ENOENT",
+          "message": "/missing: no such file"
+        }
+      },
+      "name": "err"
+    }
+  ]
+}

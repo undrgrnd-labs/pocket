@@ -1,0 +1,11 @@
+[package]
+name = "pocket-fixture"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "A small WASI command for pocket's tests, built from C"
+include = ["src", "build.sh", "fixture.c", "fixture.wasm"]
+
+[lints]
+workspace = true

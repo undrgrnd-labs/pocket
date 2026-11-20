@@ -18,6 +18,7 @@ updates:
     directories:
       - /
       - /.github/actions/cargo-cache
+      - /.github/actions/setup-binaryen
       - /.github/actions/setup-nextest
     schedule:
       interval: weekly

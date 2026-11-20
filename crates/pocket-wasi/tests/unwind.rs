@@ -1,0 +1,286 @@
+//! A command blocked in an import unwinds out of `_start`, is imaged, and
+//! rewinds into the same import: in place, or restored from its image into a
+//! fresh instance over the same kernel, which issues the blocked call again.
+
+mod common;
+
+use std::sync::{Arc, OnceLock};
+use std::task::Waker;
+use std::time::{Duration, Instant};
+
+use pocket_abi::{Fd, Request};
+use pocket_sandbox::{Process, Sandbox};
+use pocket_wasi::{Command, CommandImage, CommandSlice, Program, Unwind, Unwound};
+
+const FIXTURE: &[u8] = include_bytes!("../../pocket-fixture/fixture.wasm");
+const FUEL_PER_SLICE: u64 = 1_000_000;
+/// How long a test waits for a command to block or exit.
+const PATIENCE: Duration = Duration::from_secs(10);
+
+fn fixture() -> Arc<Program> {
+  static PROGRAM: OnceLock<Arc<Program>> = OnceLock::new();
+  Arc::clone(PROGRAM.get_or_init(|| Arc::new(Program::new(FIXTURE).expect("fixture"))))
+}
+
+fn probe() -> Arc<Program> {
+  static PROGRAM: OnceLock<Arc<Program>> = OnceLock::new();
+  Arc::clone(
+    PROGRAM.get_or_init(|| Arc::new(Program::new(common::probe()).expect("probe"))),
+  )
+}
+
+/// A sandbox whose root reads stdin from a pipe, and the pipe's write end,
+/// which the root holds too, so the test writes and closes it as the root.
+fn piped(args: &[&str]) -> (Sandbox, Process, Fd) {
+  let sandbox = Sandbox::builder()
+    .args(args.iter().copied())
+    .build()
+    .expect("sandbox");
+  let root = sandbox.root();
+  let (read, write) = match root.request(Request::Pipe).expect("pipe") {
+    pocket_abi::Reply::Pipe { read, write } => (read, write),
+    other => panic!("{other:?}"),
+  };
+  root
+    .request(Request::Dup {
+      fd: read,
+      to: Some(0),
+    })
+    .expect("dup");
+  root.request(Request::Close { fd: read }).expect("close");
+  (sandbox, root, write)
+}
+
+fn feed(root: &Process, fd: Fd, data: &[u8]) {
+  let written = root
+    .request(Request::Write {
+      fd,
+      offset: None,
+      data: data.to_vec(),
+    })
+    .expect("write")
+    .count()
+    .expect("count");
+  assert_eq!(written, data.len() as u64);
+}
+
+fn close(root: &Process, fd: Fd) {
+  root.request(Request::Close { fd }).expect("close");
+}
+
+/// Runs `command` until it's blocked in a call it can unwind out of. A
+/// quick call on a store that does I/O, such as the `cwd` libpocket makes
+/// at start-up, can block too, for a moment, and isn't one.
+fn block(mut command: Command) -> Command {
+  let deadline = Instant::now() + PATIENCE;
+  // Blocked twice running, so a wake that was already due has been seen.
+  let mut settled = false;
+  loop {
+    command = match command.resume_with(Waker::noop()) {
+      CommandSlice::Blocked(command) if command.refusal().is_none() => {
+        if settled {
+          return command;
+        }
+        settled = true;
+        command
+      }
+      CommandSlice::Blocked(command) => {
+        settled = false;
+        std::thread::sleep(Duration::from_millis(1));
+        command
+      }
+      CommandSlice::Suspended(command) => {
+        settled = false;
+        command
+      }
+      CommandSlice::Exited(result) => panic!("exited before blocking: {result:?}"),
+    };
+    assert!(Instant::now() < deadline, "the command never blocked");
+  }
+}
+
+/// Runs `command` to its exit.
+fn finish(mut command: Command) -> i32 {
+  let deadline = Instant::now() + PATIENCE;
+  loop {
+    command = match command.resume_with(Waker::noop()) {
+      CommandSlice::Suspended(command) => command,
+      CommandSlice::Blocked(command) => {
+        std::thread::sleep(Duration::from_millis(2));
+        command
+      }
+      CommandSlice::Exited(result) => return result.expect("exit"),
+    };
+    assert!(Instant::now() < deadline, "the command never exited");
+  }
+}
+
+fn unwind(command: Command) -> Unwound {
+  match command.unwind() {
+    Unwind::Unwound(unwound) => *unwound,
+    Unwind::Refused(_, error) => panic!("refused: {error}"),
+    Unwind::Exited(result) => panic!("exited while unwinding: {result:?}"),
+  }
+}
+
+/// Images `unwound`, then restores the image into a fresh instance of
+/// `program` over `root`, ready to rewind.
+fn reimage(program: &Arc<Program>, root: &Process, mut unwound: Unwound) -> Unwound {
+  let bytes = unwound.encode().expect("encode");
+  drop(unwound);
+  let image = CommandImage::decode(&bytes).expect("decode");
+  let mut fresh = program
+    .unwound(Box::new(root.clone()), FUEL_PER_SLICE)
+    .expect("instance");
+  fresh.restore(&image).expect("restore");
+  fresh
+}
+
+fn stdout(sandbox: &Sandbox) -> String {
+  String::from_utf8(sandbox.stdout()).expect("utf-8")
+}
+
+#[test]
+fn a_command_blocked_on_a_pipe_rewinds_in_place() {
+  let (sandbox, root, input) = piped(&["fixture", "upper"]);
+  let command = fixture()
+    .command(Box::new(root.clone()), FUEL_PER_SLICE)
+    .expect("command");
+  feed(&root, input, b"one\n");
+  let command = block(command);
+  assert_eq!(stdout(&sandbox), "ONE\n");
+  assert_eq!(command.refusal(), None);
+
+  let unwound = unwind(command);
+  assert!(unwound.is_unwound());
+  let command = unwound.rewind();
+  feed(&root, input, b"two\n");
+  close(&root, input);
+  assert_eq!(finish(command), 0);
+  assert_eq!(stdout(&sandbox), "ONE\nTWO\n");
+}
+
+#[test]
+fn a_command_blocked_on_a_pipe_resumes_from_its_image() {
+  let (sandbox, root, input) = piped(&["fixture", "cat"]);
+  let command = fixture()
+    .command(Box::new(root.clone()), FUEL_PER_SLICE)
+    .expect("command");
+  feed(&root, input, b"first\n");
+  let unwound = unwind(block(command));
+
+  let restored = reimage(&fixture(), &root, unwound);
+  let command = block(restored.rewind());
+  feed(&root, input, b"second\n");
+  let command = block(command);
+  feed(&root, input, b"third\n");
+  close(&root, input);
+  assert_eq!(finish(command), 0);
+  assert_eq!(stdout(&sandbox), "first\nsecond\nthird\n");
+}
+
+#[test]
+fn a_rewound_import_replays_the_replies_it_already_had() {
+  let (sandbox, root, input) = piped(&["probe", "readv"]);
+  // The first buffer fills, so the read moves on to the second and waits.
+  feed(&root, input, b"abcd");
+  let command = probe()
+    .command(Box::new(root.clone()), FUEL_PER_SLICE)
+    .expect("command");
+  let restored = reimage(&probe(), &root, unwind(block(command)));
+  // Unwound again from the same import, before it returns: the replayed
+  // reply must still be in its journal.
+  let restored = reimage(&probe(), &root, unwind(block(restored.rewind())));
+  let command = block(restored.rewind());
+  feed(&root, input, b"efg");
+  close(&root, input);
+  assert_eq!(
+    finish(command),
+    0,
+    "{}",
+    String::from_utf8_lossy(&sandbox.stderr())
+  );
+  assert_eq!(stdout(&sandbox), "7 abcdefg\n");
+}
+
+#[test]
+fn a_sleep_ends_when_it_would_have_after_a_restore() {
+  let sandbox = Sandbox::builder()
+    .args(["probe", "nap"])
+    .build()
+    .expect("sandbox");
+  let root = sandbox.root();
+  let started = Instant::now();
+  let command = probe()
+    .command(Box::new(root.clone()), FUEL_PER_SLICE)
+    .expect("command");
+  let command = block(command);
+  assert_eq!(stdout(&sandbox), "before\n");
+  assert!(command.deadline().is_some());
+
+  let unwound = unwind(command);
+  let wake_at = unwound.wake_at().expect("a sleep's wake time");
+  let left = wake_at.as_nanos().saturating_sub(sandbox.now().as_nanos());
+  assert!(left <= 300_000_000, "{left}ns left of a 300ms sleep");
+  let restored = reimage(&probe(), &root, unwound);
+  assert_eq!(restored.wake_at(), Some(wake_at));
+
+  assert_eq!(finish(restored.rewind()), 0);
+  assert_eq!(stdout(&sandbox), "before\nafter\n");
+  let elapsed = started.elapsed();
+  assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
+  assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+}
+
+#[test]
+fn a_command_that_is_running_or_never_started_refuses_to_unwind() {
+  let (_sandbox, root, input) = piped(&["fixture", "cat"]);
+  let command = fixture()
+    .command(Box::new(root.clone()), FUEL_PER_SLICE)
+    .expect("command");
+  let command = match command.unwind() {
+    Unwind::Refused(command, error) => {
+      assert!(error.to_string().contains("isn't blocked"), "{error}");
+      command
+    }
+    other => panic!("{other:?}"),
+  };
+  close(&root, input);
+  assert_eq!(finish(command), 0);
+
+  let mut fresh = fixture()
+    .unwound(Box::new(root.clone()), FUEL_PER_SLICE)
+    .expect("instance");
+  assert!(!fresh.is_unwound());
+  let error = fresh.encode().expect_err("nothing to image");
+  assert!(
+    error.to_string().contains("only a command unwound"),
+    "{error}"
+  );
+}
+
+#[test]
+fn an_image_restores_only_into_its_own_module() {
+  let (_sandbox, root, input) = piped(&["fixture", "cat"]);
+  let command = fixture()
+    .command(Box::new(root.clone()), FUEL_PER_SLICE)
+    .expect("command");
+  feed(&root, input, b"1");
+  let bytes = unwind(block(command)).encode().expect("encode");
+  let image = CommandImage::decode(&bytes).expect("decode");
+  assert_eq!(image.wasm(), FIXTURE);
+  assert!(pocket_wasi::is_command_image(&bytes));
+
+  let mut other = probe()
+    .unwound(Box::new(root.clone()), FUEL_PER_SLICE)
+    .expect("instance");
+  let error = other.restore(&image).expect_err("wrong module");
+  assert!(error.to_string().contains("different module"), "{error}");
+
+  let error = CommandImage::decode(&bytes[..bytes.len() - 1]).expect_err("truncated");
+  assert!(error.to_string().contains("truncated"), "{error}");
+  let mut newer = bytes.clone();
+  newer[6] = 2;
+  let error = CommandImage::decode(&newer).expect_err("newer");
+  assert!(error.to_string().contains("version 2"), "{error}");
+}

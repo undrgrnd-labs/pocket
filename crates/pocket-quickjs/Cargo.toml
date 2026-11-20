@@ -1,0 +1,24 @@
+[package]
+name = "pocket-quickjs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "QuickJS built for wasm32-wasip1: the tickable JavaScript engine that pocket-wasmtime runs"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+# The engine builds only for wasm32-wasip1, so a host build of the workspace
+# compiles none of QuickJS; see src/lib.rs.
+[target.'cfg(target_family = "wasm")'.dependencies]
+flate2.workspace = true
+llrt_logging.workspace = true
+llrt_modules.workspace = true
+rquickjs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+pocket-abi.workspace = true

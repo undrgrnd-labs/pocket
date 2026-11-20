@@ -1,0 +1,234 @@
+//! What the WASI layer keeps so a command blocked in an import can be
+//! unwound out of `_start` with Asyncify, saved, and rewound into the same
+//! import later, in this instance or a fresh one.
+//!
+//! An import may make several kernel calls before the one that blocks: a
+//! `poll_oneoff` reads the clock before it sleeps, and an `fd_read` with
+//! several vectors may fill the first before it waits on the second. The
+//! calls already answered have moved bytes or read the clock, so they can't
+//! be made again. Each import therefore keeps a journal of the replies it
+//! got. When a rewind runs the import again, from the top, its calls are
+//! answered from the journal in order, and only the call that blocked goes
+//! to the kernel again. That call moved nothing while it waited (see
+//! [`Pending`]), so issuing it again is the same as carrying on waiting.
+
+use std::collections::VecDeque;
+
+use pocket_abi::{Fd, Kind, Reply, Request, SysError, SysResult, Timestamp};
+use serde::{Deserialize, Serialize};
+
+use crate::Append;
+
+/// Where a command is in an unwind or a rewind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Phase {
+  /// Running normally, or not started.
+  #[default]
+  Running,
+  /// An import has started Asyncify's unwind, and the stack is coming down
+  /// to `_start`.
+  Unwinding,
+  /// Out of `_start`, with the stack saved in the Asyncify buffer.
+  Unwound,
+  /// Asyncify's rewind has started, and the stack is going back up to the
+  /// import that unwound.
+  Rewinding,
+}
+
+/// One kernel call an import made and the reply it got.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Entry {
+  /// The request's [opcode](Request::opcode), so a replay can check that
+  /// the import asks for the same thing again.
+  pub(crate) opcode: u16,
+  pub(crate) result: SysResult<Reply>,
+}
+
+/// The call an import is blocked in, as much of it as deciding whether it
+/// can be unwound needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pending {
+  /// A read or write of a descriptor: safe to drop and issue again if the
+  /// descriptor is a pipe, since a pipe read waits only while the pipe is
+  /// empty and a pipe write only while it's full.
+  Transfer { fd: Fd, name: &'static str },
+  /// A sleep until a time on the monotonic clock.
+  Sleep { until: Timestamp },
+  /// A wait for descriptors to be ready, which moves nothing.
+  Poll,
+  /// Anything else, which this layer doesn't know to be safe to drop.
+  Other { name: &'static str },
+}
+
+impl Pending {
+  pub(crate) fn of(request: &Request) -> Self {
+    match request {
+      Request::Read { fd, .. } | Request::Write { fd, .. } => Self::Transfer {
+        fd: *fd,
+        name: request.name(),
+      },
+      Request::Sleep { until } => Self::Sleep { until: *until },
+      Request::Poll { .. } => Self::Poll,
+      _ => Self::Other {
+        name: request.name(),
+      },
+    }
+  }
+
+  /// Why the call can't be unwound, given what `fd` is for a transfer, or
+  /// `None` if it can.
+  pub(crate) fn refusal(self, kind: Option<Kind>) -> Option<String> {
+    match self {
+      Self::Transfer { fd, name } => match kind {
+        Some(Kind::Pipe | Kind::Stream) => None,
+        _ => Some(format!(
+          "the command is blocked in a {name} of descriptor {fd}, which isn't a \
+           pipe, so it may have started and can't be issued again"
+        )),
+      },
+      Self::Sleep { .. } | Self::Poll => None,
+      Self::Other { name } => Some(format!(
+        "the command is blocked in a {name}, which can't be issued again; it can \
+         unwind once it blocks in a pipe read or write or a sleep"
+      )),
+    }
+  }
+}
+
+/// Asyncify's data buffer: a header of two `i32`s, the next free byte and
+/// the end, and then the saved stack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Buffer {
+  pub(crate) start: u32,
+  pub(crate) end: u32,
+}
+
+/// The checkpoint state [`Wasi`](crate::Wasi) carries.
+#[derive(Debug, Default)]
+pub(crate) struct Checkpoint {
+  pub(crate) buffer: Option<Buffer>,
+  pub(crate) phase: Phase,
+  /// The replies the current import has had, oldest first.
+  journal: Vec<Entry>,
+  /// The replies a rewound import gets back, before it calls the kernel.
+  replay: VecDeque<Entry>,
+  /// The call the import is blocked in.
+  pub(crate) pending: Option<Pending>,
+  /// For an import unwound in a sleep, when the sleep ends on the realtime
+  /// clock: the monotonic clock means nothing in another sandbox.
+  pub(crate) wake_at: Option<Timestamp>,
+  /// Whether to keep a journal: only commands that can be unwound need one.
+  pub(crate) journaled: bool,
+}
+
+impl Checkpoint {
+  pub(crate) fn rewinding(&self) -> bool {
+    self.phase == Phase::Rewinding
+  }
+
+  /// The buffer to unwind into, once an import has decided to unwind.
+  pub(crate) fn unwinding(&self) -> Option<Buffer> {
+    self.buffer.filter(|_| self.phase == Phase::Unwinding)
+  }
+
+  /// Starts an import call: a rewound one replays its journal, and any
+  /// other starts a fresh one.
+  pub(crate) fn enter(&mut self, rewound: bool) {
+    self.pending = None;
+    if rewound {
+      self.phase = Phase::Running;
+      self.replay = std::mem::take(&mut self.journal).into();
+    } else {
+      self.journal.clear();
+      self.replay.clear();
+      self.wake_at = None;
+    }
+  }
+
+  /// The saved reply to a call with `opcode`, while a rewound import
+  /// replays its journal. The reply goes back in the journal, in case the
+  /// import is unwound again before it returns. A different call than the
+  /// one journaled means the import didn't run the same way again, which
+  /// fails the call.
+  pub(crate) fn replayed(&mut self, opcode: u16) -> Option<SysResult<Reply>> {
+    let entry = self.replay.pop_front()?;
+    if entry.opcode == opcode {
+      let result = entry.result.clone();
+      self.journal.push(entry);
+      return Some(result);
+    }
+    self.replay.clear();
+    Some(Err(SysError::io(format!(
+      "the rewound import made call {opcode:#06x} where it had made {:#06x}",
+      entry.opcode
+    ))))
+  }
+
+  pub(crate) fn record(&mut self, opcode: u16, result: &SysResult<Reply>) {
+    if self.journaled {
+      self.journal.push(Entry {
+        opcode,
+        result: result.clone(),
+      });
+    }
+  }
+}
+
+/// The WASI layer's own state in a command's image: the descriptor
+/// bookkeeping the kernel doesn't keep, and the import call that was
+/// unwound.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WasiState {
+  /// The kernel descriptor that the guest sees as its one preopen, `/`.
+  pub(crate) preopen: Option<Fd>,
+  /// The arguments and environment, once the guest has asked for them, so
+  /// it sees the same ones after a restore.
+  pub(crate) args: Option<Vec<String>>,
+  pub(crate) environ: Option<Vec<String>>,
+  /// The descriptors in append mode, and how they got there.
+  pub(crate) append: Vec<(Fd, Append)>,
+  /// The directory listings an `fd_readdir` is partway through.
+  pub(crate) listings: Vec<(Fd, Vec<(String, Kind)>)>,
+  /// The replies the unwound import had had.
+  pub(crate) journal: Vec<Entry>,
+  /// When an unwound sleep ends, on the realtime clock.
+  pub(crate) wake_at: Option<Timestamp>,
+}
+
+impl crate::Wasi {
+  pub(crate) fn state(&self) -> WasiState {
+    let mut append: Vec<_> = self.append.iter().map(|(fd, how)| (*fd, *how)).collect();
+    append.sort_unstable_by_key(|(fd, _)| *fd);
+    let mut listings: Vec<_> = self
+      .listings
+      .iter()
+      .map(|(fd, listing)| (*fd, listing.clone()))
+      .collect();
+    listings.sort_unstable_by_key(|(fd, _)| *fd);
+    WasiState {
+      preopen: self.preopen,
+      args: self.args.clone(),
+      environ: self.environ.clone(),
+      append,
+      listings,
+      journal: self.checkpoint.journal.clone(),
+      wake_at: self.checkpoint.wake_at,
+    }
+  }
+
+  /// Puts back what [`state`](Self::state) saved, as of an unwound import.
+  pub(crate) fn restore(&mut self, state: WasiState) {
+    self.preopen = state.preopen;
+    self.args = state.args;
+    self.environ = state.environ;
+    self.append = state.append.into_iter().collect();
+    self.listings = state.listings.into_iter().collect();
+    self.checkpoint.journal = state.journal;
+    self.checkpoint.replay.clear();
+    self.checkpoint.pending = None;
+    self.checkpoint.wake_at = state.wake_at;
+    self.checkpoint.phase = Phase::Unwound;
+  }
+}

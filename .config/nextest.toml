@@ -1,0 +1,19 @@
+# cargo-nextest settings: https://nexte.st/docs/configuration/
+#
+# Run the normal suite with `cargo nextest run`, and the system tests with
+# `cargo nextest run --profile system`. Doctests still need `cargo test --doc`,
+# since nextest doesn't run them. Without --workspace these cover the
+# workspace's default members, crates/*, and skip the demos under demos/.
+# Each demo's smoke test (tests/smoke.rs, a short --mock run) is a system
+# test too: `cargo nextest run --workspace --profile system` runs them all.
+
+[profile.default]
+# Each test runs in its own process and must finish within 30 seconds: nextest
+# marks it slow at 30s and, with terminate-after = 1, kills it there and counts
+# it as a failure. A test that genuinely needs longer belongs in
+# pocket-systemtest.
+slow-timeout = { period = "30s", terminate-after = 1 }
+
+[profile.ci]
+# Report every failure in one run rather than stopping at the first.
+fail-fast = false

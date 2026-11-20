@@ -1,0 +1,30 @@
+name: Install cargo-nextest
+description: >
+  Installs a pinned cargo-nextest from its GitHub release, after checking the
+  tarball's SHA-256. Third-party setup actions don't run in this organization,
+  so the release tarball is used directly. .config/nextest.toml holds every
+  test to 30 seconds.
+
+inputs:
+  version:
+    description: The cargo-nextest version, such as 0.9.151.
+    required: true
+  sha256:
+    description: >
+      SHA-256 of cargo-nextest-<version>-x86_64-unknown-linux-gnu.tar.gz. Change
+      it together with the version.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install cargo-nextest
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+        SHA256: ${{ inputs.sha256 }}
+      run: |
+        "$GITHUB_WORKSPACE/.github/scripts/fetch-verified.sh" \
+          "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${VERSION}/cargo-nextest-${VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
+          "$SHA256" "${CARGO_HOME:-$HOME/.cargo}/bin"
+        cargo nextest --version

@@ -1,0 +1,11 @@
+# An exact version, so CI and every checkout build with the same compiler and a
+# new Rust release can't turn clippy red on an unrelated change. Raise it on
+# purpose: edit `channel`, fix what the new clippy finds, and commit both
+# together. The workspace's `rust-version` (Cargo.toml) is the oldest compiler
+# that must still build it; the `msrv` CI job checks that.
+[toolchain]
+channel = "1.100.0"
+# rustfmt and clippy are here so CI and fresh checkouts get them with the
+# toolchain. wasm32-wasip1 is the engine's and the guest programs' target.
+components = ["rustfmt", "clippy"]
+targets = ["wasm32-wasip1"]

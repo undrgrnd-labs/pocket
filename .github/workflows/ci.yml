@@ -1,0 +1,181 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# Nothing here writes to the repository or its issues, PRs or packages.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  # A new push to a PR supersedes its running checks. Pushes to main each get a
+  # result of their own, so a later merge can't cancel an earlier one's run.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # Tools downloaded in CI, pinned by version and by the SHA-256 of the tarball
+  # each is installed from. Change a version and its checksum together; see
+  # .github/scripts/fetch-verified.sh.
+  NEXTEST_VERSION: "0.9.151"
+  NEXTEST_SHA256: 1d4ce302b820c41f4b89c5fb9bce45f0f0c94882c1cf08fc360caf08be6e7df4
+  CARGO_DENY_VERSION: "0.20.2"
+  CARGO_DENY_SHA256: 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
+  # The runner's disk is small: skip incremental state, and keep only line
+  # tables in debug info, which is most of target/'s size.
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  lint:
+    name: Format and clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # rust-toolchain.toml picks the toolchain, with rustfmt and clippy;
+      # rustup installs them on first use.
+      - run: cargo fmt --all --check
+
+      # .github/actions/cargo-cache does what Swatinem/rust-cache would, with
+      # GitHub's own actions. Clippy's target/ holds check metadata rather than
+      # test binaries, so it keeps a cache of its own.
+      - uses: ./.github/actions/cargo-cache
+        id: cache
+        with:
+          name: clippy
+
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      # The crates that build for the browser, with their web feature, so that
+      # build can't break unnoticed.
+      - run: rustup target add wasm32-unknown-unknown
+      - run: >
+          cargo clippy --target wasm32-unknown-unknown --features web
+          -p pocket-abi -p pocket-contracts -p pocket-vfs -p pocket-sandbox -- -D warnings
+
+      # Only main saves: a PR restores main's cache but never writes its own,
+      # which only that PR could use again and which pushes main's out of the
+      # 10 GB the repository gets. The cache holds dependencies alone; see the
+      # script.
+      - name: Prune target/ for the cache
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.hit != 'true'
+        run: .github/scripts/prune-cargo-target.sh
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ steps.cache.outputs.key }}
+
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: ./.github/actions/setup-nextest
+        with:
+          version: ${{ env.NEXTEST_VERSION }}
+          sha256: ${{ env.NEXTEST_SHA256 }}
+
+      # See the lint job.
+      - uses: ./.github/actions/cargo-cache
+        id: cache
+        with:
+          name: test
+
+      - run: cargo nextest run --profile ci
+      # nextest doesn't run doctests.
+      - run: cargo test --doc
+
+      # See the lint job.
+      - name: Prune target/ for the cache
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.hit != 'true'
+        run: .github/scripts/prune-cargo-target.sh
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ steps.cache.outputs.key }}
+
+  # The workspace claims rust-version in Cargo.toml; this builds it with exactly
+  # that compiler, since everything else uses the toolchain rust-toolchain.toml
+  # pins. RUSTUP_TOOLCHAIN overrides that file for this job.
+  msrv:
+    name: Minimum Rust version
+    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: "1.96"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Keep this the same as `rust-version` in Cargo.toml.
+      - run: rustup toolchain install 1.96 --profile minimal
+
+      # See the lint job. The key carries the exact rustc, so this job's cache
+      # is its own.
+      - uses: ./.github/actions/cargo-cache
+        id: cache
+        with:
+          name: msrv
+
+      - run: cargo check --workspace --locked
+
+      # See the lint job.
+      - name: Prune target/ for the cache
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.hit != 'true'
+        run: .github/scripts/prune-cargo-target.sh
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ steps.cache.outputs.key }}
+
+  prune-caches:
+    name: Delete superseded caches
+    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [lint, test, msrv]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh cache list --ref refs/heads/main --key cargo- --limit 100 --json id,key,createdAt \
+            --jq 'group_by(.key | capture("^(?<name>cargo-[^-]+)-").name) | .[] | sort_by(.createdAt) | .[:-1][] | .id' \
+            | xargs -r -n1 gh cache delete
+
+  # Advisories are separate from the rest so a newly published advisory shows
+  # up as its own failure and doesn't hide a license or source problem. The
+  # rules are in deny.toml.
+  deny:
+    name: Dependencies (${{ matrix.check }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [advisories, bans licenses sources]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install cargo-deny
+        run: |
+          .github/scripts/fetch-verified.sh \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
+            "$CARGO_DENY_SHA256" "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl" >> "$GITHUB_PATH"
+      - run: cargo deny --locked check ${{ matrix.check }}

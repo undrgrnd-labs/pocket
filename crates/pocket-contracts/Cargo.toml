@@ -1,0 +1,19 @@
+[package]
+name = "pocket-contracts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The traits an embedder implements to give a pocket sandbox its tools, network and rules"
+
+[lints]
+workspace = true
+
+[features]
+web = ["pocket-abi/web"]
+
+[dependencies]
+futures-util.workspace = true
+pocket-abi.workspace = true
+serde.workspace = true
+serde_json.workspace = true

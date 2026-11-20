@@ -36,7 +36,7 @@ serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
 sha2 = "0.11.1"
 # Validates package libraries. The version Wasmtime uses, so it builds once.
-wasmparser = { version = "0.258", default-features = false, features = [
+wasmparser = { version = "0.263", default-features = false, features = [
   "simd",
   "std",
   "validate",

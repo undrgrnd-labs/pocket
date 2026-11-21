@@ -1,0 +1,20 @@
+[package]
+name = "pocket-git"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "A git repository as a pocket sandbox filesystem: a version is a commit"
+
+[lints]
+workspace = true
+
+[dependencies]
+gix = { version = "0.90", default-features = false, features = ["sha1", "parallel", "merge", "revision"] }
+pocket-abi.workspace = true
+pocket-vfs.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+pocket-sandbox.workspace = true
+tempfile.workspace = true

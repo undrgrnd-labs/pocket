@@ -17,6 +17,11 @@ lto = "fat"
 codegen-units = 1
 strip = "debuginfo"
 
+# At opt-level z, chunking and hashing files take up to 1.7 times as long;
+# these crates cost little size to keep at 3.
+[profile.web.package.pocket-cas]
+opt-level = 3
+
 [profile.web.package.sha2]
 opt-level = 3
 
@@ -66,12 +71,17 @@ web-time = "1.1.0"
 tempfile = "3.23.0"
 thiserror = "2.0.20"
 pocket-abi = { path = "crates/pocket-abi" }
+pocket-cas = { path = "crates/pocket-cas" }
 pocket-contracts = { path = "crates/pocket-contracts" }
+pocket-git = { path = "crates/pocket-git" }
+pocket-http = { path = "crates/pocket-http" }
 pocket-sandbox = { path = "crates/pocket-sandbox" }
 pocket-fixture = { path = "crates/pocket-fixture" }
 pocket-wasi = { path = "crates/pocket-wasi" }
 pocket-vfs = { path = "crates/pocket-vfs" }
 pocket-wasmtime = { path = "crates/pocket-wasmtime" }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
+tokio = { version = "1.48.0", default-features = false }
 walrus = "0.28.0"
 # Pinned exactly: precompiled modules (pocket-wasmtime's build.rs) only load on
 # the wasmtime version that produced them, so the version must not drift.

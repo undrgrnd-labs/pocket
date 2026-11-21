@@ -1,0 +1,25 @@
+[package]
+name = "pocket-http"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "A real HTTP Network for pocket sandboxes: closed by default, with host-side credentials, a gate, an observer and stats"
+
+[lints]
+workspace = true
+
+[dependencies]
+pocket-abi.workspace = true
+pocket-contracts.workspace = true
+reqwest.workspace = true
+# Unused in code. It only selects url's IDNA backend: 1.1 uses unicode-rs
+# instead of ICU4X, which drops about 20 crates. Non-ASCII hosts still work.
+idna_adapter = "=1.2.2"
+tokio = { workspace = true, features = ["rt-multi-thread", "time", "sync"] }
+
+[dev-dependencies]
+pocket-abi = { workspace = true, features = ["testing"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "time", "sync", "net", "macros"] }

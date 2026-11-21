@@ -14,13 +14,6 @@
 # pocket-systemtest.
 slow-timeout = { period = "30s", terminate-after = 1 }
 
-# The pressure tests set up and tear down hundreds of real on-disk stores, so
-# they wait on the disk rather than the CPU, and in a full run every other
-# test's files and syncs queue ahead of theirs.
-[[profile.default.overrides]]
-filter = "binary_id(pocket-conformance::pressure)"
-slow-timeout = { period = "30s", terminate-after = 2 }
-
 [profile.ci]
 # Report every failure in one run rather than stopping at the first.
 fail-fast = false

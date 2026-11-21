@@ -1,0 +1,20 @@
+[package]
+name = "pocket-cas"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Content-addressed file contents, kept as chunks on another filesystem"
+
+[lints]
+workspace = true
+
+[features]
+web = ["pocket-abi/web", "pocket-vfs/web"]
+
+[dependencies]
+futures-util.workspace = true
+pocket-abi.workspace = true
+pocket-vfs.workspace = true
+serde.workspace = true
+serde_json.workspace = true

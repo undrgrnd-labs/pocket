@@ -61,7 +61,7 @@ jobs:
       - run: rustup target add wasm32-unknown-unknown
       - run: >
           cargo clippy --target wasm32-unknown-unknown --features web
-          -p pocket-abi -p pocket-contracts -p pocket-vfs -p pocket-sandbox -- -D warnings
+          -p pocket-abi -p pocket-contracts -p pocket-vfs -p pocket-cas -p pocket-sandbox -- -D warnings
 
       # Only main saves: a PR restores main's cache but never writes its own,
       # which only that PR could use again and which pushes main's out of the

@@ -35,4 +35,4 @@ pocket-abi = { workspace = true, features = ["testing"] }
 pocket-sandbox.workspace = true
 pocket-vfs.workspace = true
 tempfile.workspace = true
-wasm-encoder = "0.258"
+wasm-encoder = "0.263"

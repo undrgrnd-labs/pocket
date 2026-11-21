@@ -1,0 +1,38 @@
+[package]
+name = "pocket-wasmtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Runs pocket's engine and WASM programs under Wasmtime, in slices that can be checkpointed"
+build = "build.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+flate2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+pocket-abi = { workspace = true, features = ["library-check"] }
+wasmtime = { workspace = true, features = ["cranelift"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["process"] }
+
+[build-dependencies]
+anyhow.workspace = true
+sha2.workspace = true
+serde_json.workspace = true
+pocket-abi.workspace = true
+walrus.workspace = true
+wasmtime = { workspace = true, features = ["cranelift", "parallel-compilation"] }
+
+[dev-dependencies]
+wasmtime = { workspace = true, features = ["cranelift"] }
+pocket-abi = { workspace = true, features = ["testing"] }
+pocket-sandbox.workspace = true
+pocket-vfs.workspace = true
+tempfile.workspace = true
+wasm-encoder = "0.258"

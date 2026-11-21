@@ -1,0 +1,23 @@
+[package]
+name = "pocket-wasi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "WASI preview1 for pocket sandboxes: serves foreign WASM programs from the sandbox's kernel"
+
+[lints]
+workspace = true
+
+[dependencies]
+pocket-abi.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wasmtime = { workspace = true, features = ["cranelift"] }
+
+[dev-dependencies]
+pocket-abi = { workspace = true, features = ["testing"] }
+pocket-sandbox = { workspace = true, features = ["testing"] }
+pocket-vfs.workspace = true
+tempfile.workspace = true
+walrus.workspace = true

@@ -1,0 +1,21 @@
+[package]
+name = "pocket-conformance"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "A conformance suite for pocket's filesystem and syscall behaviour, run against any Runner"
+
+[lints]
+workspace = true
+
+[dependencies]
+pocket-abi.workspace = true
+pocket-wasmtime.workspace = true
+pocket-sandbox.workspace = true
+pocket-vfs.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+pocket-sandbox = { workspace = true, features = ["testing"] }
+tempfile.workspace = true

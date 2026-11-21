@@ -1,5 +1,6 @@
 [workspace]
 members = ["crates/*"]
+exclude = ["crates/pocket-wasi/tests/fixtures/probe", "vendor/*"]
 resolver = "3"
 
 [profile.release]
@@ -26,11 +27,31 @@ rust-version = "1.96"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+anyhow = "1.0.100"
 cap-std = "4.0.3"
+flate2 = "1.1.10"
 fs-set-times = "0.20.3"
 futures-channel = "0.3.34"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 getrandom = "0.4.3"
+# Pinned upstream llrt, with llrt_modules patched for WASI; see [patch] below.
+llrt_logging = { git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076" }
+llrt_modules = { git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076", default-features = false, features = [
+  "buffer",
+  "events",
+  "path",
+  "stream-web",
+  "timers",
+  "url",
+  "util",
+] }
+rquickjs = { version = "0.14.0", default-features = false, features = [
+  "allocator",
+  "futures",
+  "loader",
+  "macro",
+  "std",
+] }
 rustix = { version = "1.1.5", features = ["fs"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
@@ -47,7 +68,27 @@ thiserror = "2.0.20"
 pocket-abi = { path = "crates/pocket-abi" }
 pocket-contracts = { path = "crates/pocket-contracts" }
 pocket-sandbox = { path = "crates/pocket-sandbox" }
+pocket-fixture = { path = "crates/pocket-fixture" }
+pocket-wasi = { path = "crates/pocket-wasi" }
 pocket-vfs = { path = "crates/pocket-vfs" }
+pocket-wasmtime = { path = "crates/pocket-wasmtime" }
+walrus = "0.28.0"
+# Pinned exactly: precompiled modules (pocket-wasmtime's build.rs) only load on
+# the wasmtime version that produced them, so the version must not drift.
+# Keep at 48.0.7 or later: 48.0.7 fixes GHSA-mghf-wjfp-p5xm (critical aarch64
+# Cranelift sandbox escape) and 48.0.6 fixes GHSA-vcg5-q8m5-8379.
+wasmtime = { version = "=49.0.7", default-features = false, features = [
+  "async",
+  "runtime",
+  "std",
+] }
+
+# Upstream llrt_modules doesn't build for wasm32-wasip1. vendor/llrt_modules is
+# upstream's crate at the rev above with vendor/llrt_modules.patch applied;
+# scripts/vendor-llrt.sh explains the patch and regenerates the copy.
+[patch."https://github.com/awslabs/llrt.git"]
+llrt_logging = { path = "vendor/llrt_logging" }
+llrt_modules = { path = "vendor/llrt_modules" }
 
 [workspace.lints.rust]
 rust_2018_idioms = { level = "warn", priority = -1 }
@@ -67,3 +108,24 @@ module_name_repetitions = "allow"
 must_use_candidate = "allow"
 return_self_not_must_use = "allow"
 undocumented_unsafe_blocks = "warn"
+
+# Tests compile Wasm (jq, the probes) with Cranelift on every run, and an
+# unoptimized Cranelift takes tens of seconds for jq. Optimizing just the
+# compiler keeps debug builds of our own crates while making those tests fast.
+[profile.dev.package.cranelift-codegen]
+opt-level = 3
+
+[profile.dev.package.regalloc2]
+opt-level = 3
+
+[profile.dev.package.wasmtime-internal-cranelift]
+opt-level = 3
+
+[profile.dev.package.cranelift-frontend]
+opt-level = 3
+
+[profile.dev.package.cranelift-bforest]
+opt-level = 3
+
+[profile.dev.package.cranelift-entity]
+opt-level = 3

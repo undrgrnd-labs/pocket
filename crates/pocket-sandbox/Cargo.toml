@@ -32,4 +32,5 @@ rustix.workspace = true
 [dev-dependencies]
 pocket-abi = { workspace = true, features = ["testing"] }
 pocket-sandbox = { workspace = true, features = ["testing"] }
+pocket-wasmtime.workspace = true
 tempfile.workspace = true

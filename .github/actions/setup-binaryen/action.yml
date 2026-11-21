@@ -1,0 +1,29 @@
+name: Install Binaryen
+description: >
+  Installs a pinned Binaryen from its GitHub release, after checking the
+  tarball's SHA-256, and puts wasm-opt on PATH. scripts/asyncify.sh needs it to
+  instrument guest programs.
+
+inputs:
+  version:
+    description: The Binaryen release number, such as 133.
+    required: true
+  sha256:
+    description: >
+      SHA-256 of binaryen-version_<version>-x86_64-linux.tar.gz. Change it
+      together with the version.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install Binaryen
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+        SHA256: ${{ inputs.sha256 }}
+      run: |
+        "$GITHUB_WORKSPACE/.github/scripts/fetch-verified.sh" \
+          "https://github.com/WebAssembly/binaryen/releases/download/version_${VERSION}/binaryen-version_${VERSION}-x86_64-linux.tar.gz" \
+          "$SHA256" "$RUNNER_TEMP"
+        echo "$RUNNER_TEMP/binaryen-version_${VERSION}/bin" >> "$GITHUB_PATH"

@@ -14,9 +14,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use pocket_abi::engine::{self, Invocation, Invoked, library};
-use pocket_abi::{
-  Blocked, Errno, Error, Library, Reply, Request, SysError, SysResult, lock,
-};
+use pocket_abi::{Errno, Error, Library, Reply, Request, SysError, SysResult, lock};
 use wasmtime::{
   Caller, Engine, Instance, Linker, Memory, Module, ResourceLimiter, Trap, TypedFunc,
 };
@@ -76,15 +74,12 @@ fn compile(
   })
 }
 
-fn linker(engine: &Engine, sliced: bool) -> wasmtime::Result<Linker<HostState>> {
+/// A library's imports, async as the engine's are: a library is called on
+/// the fiber of the engine call that invoked it.
+fn linker(engine: &Engine) -> wasmtime::Result<Linker<HostState>> {
   let mut linker = Linker::new(engine);
-  if sliced {
-    linker.func_wrap_async(engine::MODULE, engine::BLOCK, crate::serve_block_async)?;
-    linker.func_wrap_async(engine::MODULE, library::READ_INTO, serve_read_into_async)?;
-  } else {
-    linker.func_wrap(engine::MODULE, engine::BLOCK, crate::serve_block)?;
-    linker.func_wrap(engine::MODULE, library::READ_INTO, serve_read_into)?;
-  }
+  linker.func_wrap_async(engine::MODULE, engine::BLOCK, crate::serve_block_async)?;
+  linker.func_wrap_async(engine::MODULE, library::READ_INTO, serve_read_into)?;
   linker.func_wrap(
     engine::MODULE,
     engine::INTERRUPTED,
@@ -129,24 +124,6 @@ fn read_count(result: SysResult<u32>) -> i64 {
 
 fn serve_read_into(
   mut caller: Caller<'_, HostState>,
-  fd: u32,
-  offset: u64,
-  ptr: u32,
-  len: u32,
-) -> i64 {
-  let result = read_destination(&mut caller, ptr, len).and_then(|memory| {
-    let reply = caller.data_mut().kernel.block(Request::Read {
-      fd,
-      offset: Some(offset),
-      len,
-    });
-    copy_read(&mut caller, memory, ptr, len, reply)
-  });
-  read_count(result)
-}
-
-fn serve_read_into_async(
-  mut caller: Caller<'_, HostState>,
   (fd, offset, ptr, len): (u32, u64, u32, u32),
 ) -> Box<dyn Future<Output = wasmtime::Result<i64>> + Send + '_> {
   Box::new(async move {
@@ -154,15 +131,12 @@ fn serve_read_into_async(
       Ok(memory) => memory,
       Err(error) => return Ok(read_count(Err(error))),
     };
-    let begun = caller.data_mut().kernel.begin(Request::Read {
+    let request = Request::Read {
       fd,
       offset: Some(offset),
       len,
-    });
-    let reply = match begun {
-      Blocked::Ready(result) => result,
-      Blocked::Waiting(waiting) => Arc::clone(&caller.data().gate).wait(waiting).await,
     };
+    let reply = crate::blocking(&mut caller, request).await;
     Ok(read_count(copy_read(&mut caller, memory, ptr, len, reply)))
   })
 }
@@ -274,9 +248,10 @@ fn reply_of(memory: &[u8], packed: u64) -> Result<Invoked, SysError> {
     .ok_or_else(|| SysError::io("the library's reply is outside its memory"))
 }
 
-/// Serves the engine's `invoke` on a runner that isn't sliced. `Err` is a
-/// trap, which ends the program; `Ok(Err)` is the errno the engine gets.
-pub(crate) fn invoke(
+/// Serves the engine's `invoke`. `Err` is a trap, which ends the program;
+/// `Ok(Err)` is the errno the engine gets. On a sliced runner its calls into
+/// wasm may yield.
+pub(crate) async fn invoke(
   caller: &mut Caller<'_, HostState>,
   invocation: &Invocation,
 ) -> wasmtime::Result<Result<Invoked, SysError>> {
@@ -285,38 +260,7 @@ pub(crate) fn invoke(
     Found::Failed(error) => return Ok(Err(error)),
     Found::Instantiate(module) => {
       caller.data_mut().limits.refused = false;
-      let instance = linker(caller.engine(), false)?.instantiate(&mut *caller, &module);
-      match settle(caller, &invocation.library, instance)? {
-        Ok(linked) => linked,
-        Err(error) => return Ok(Err(error)),
-      }
-    }
-  };
-  let len = match request_len(invocation) {
-    Ok(len) => len,
-    Err(error) => return Ok(Err(error)),
-  };
-  let ptr = linked.alloc.call(&mut *caller, len)?;
-  if let Err(error) = put_request(caller, &linked, ptr, &invocation.request) {
-    return Ok(Err(error));
-  }
-  let packed = linked.invoke.call(&mut *caller, (ptr, len))?;
-  let reply = reply_of(linked.memory.data(&*caller), packed);
-  linked.dealloc.call(&mut *caller, engine::unpack(packed))?;
-  Ok(reply)
-}
-
-/// [`invoke`] for a sliced runner, whose calls into wasm may yield.
-pub(crate) async fn invoke_async(
-  caller: &mut Caller<'_, HostState>,
-  invocation: &Invocation,
-) -> wasmtime::Result<Result<Invoked, SysError>> {
-  let linked = match find(caller, &invocation.library) {
-    Found::Linked(linked) => linked,
-    Found::Failed(error) => return Ok(Err(error)),
-    Found::Instantiate(module) => {
-      caller.data_mut().limits.refused = false;
-      let instance = linker(caller.engine(), true)?
+      let instance = linker(caller.engine())?
         .instantiate_async(&mut *caller, &module)
         .await;
       match settle(caller, &invocation.library, instance)? {
@@ -483,7 +427,7 @@ mod read_tests {
   use std::collections::BTreeMap;
   use std::task::Poll;
 
-  use pocket_abi::{CallId, Kernel, Waiting, block_on};
+  use pocket_abi::{Blocked, CallId, Kernel, Waiting, block_on};
   use wasm_encoder::{
     CodeSection, EntityType, ExportKind, ExportSection, Function, FunctionSection,
     ImportSection, Instruction, MemorySection, MemoryType, TypeSection, ValType,
@@ -586,6 +530,7 @@ mod read_tests {
           delayed: sliced,
         }),
         gate: Arc::default(),
+        sliced,
         alloc: None,
         interrupt: None,
         limits: Memories::new(2 * 65536),
@@ -595,13 +540,9 @@ mod read_tests {
       },
     );
     let module = Module::new(&engine, module()).expect("module");
-    let linker = linker(&engine, sliced).expect("linker");
-    let instance = if sliced {
-      block_on(linker.instantiate_async(&mut store, &module))
-    } else {
-      linker.instantiate(&mut store, &module)
-    }
-    .expect("instance");
+    let linker = linker(&engine).expect("linker");
+    let instance =
+      block_on(linker.instantiate_async(&mut store, &module)).expect("instance");
     let memory = instance.get_memory(&mut store, "memory").expect("memory");
     memory.data_mut(&mut store).fill(0x7f);
     let read = instance
@@ -609,12 +550,7 @@ mod read_tests {
       .expect("read");
     let (ptr, len) = destination;
     let args = (17, (1_u64 << 40) + 3, ptr, len);
-    let count = if sliced {
-      block_on(read.call_async(&mut store, args))
-    } else {
-      read.call(&mut store, args)
-    }
-    .expect("call");
+    let count = block_on(read.call_async(&mut store, args)).expect("call");
     assert_eq!(count, expected);
     let mut expected_memory = vec![0x7f; 65536];
     if !expected_bytes.is_empty() {

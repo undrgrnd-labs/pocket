@@ -257,7 +257,8 @@ pub struct Limits {
   /// The most stack `QuickJS` may use, in bytes.
   pub quickjs_stack_bytes: usize,
   /// The Wasm engine's stack. It must be nonzero: an engine built with 0
-  /// fails to start.
+  /// fails to start. `pocket-wasmtime` also refuses more than its
+  /// `MAX_WASM_STACK_BYTES`.
   pub wasm_stack_bytes: usize,
   /// The longest serialized result a program may end with.
   pub result_bytes: usize,

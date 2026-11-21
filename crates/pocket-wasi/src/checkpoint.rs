@@ -35,6 +35,19 @@ pub(crate) enum Phase {
   Rewinding,
 }
 
+/// The most fuel an unwind may use, from the import's call to
+/// `asyncify_start_unwind` to the return of `asyncify_stop_unwind`. A real
+/// unwind runs a few instructions a frame and saves locals into a buffer of
+/// `BUFFER_PAGES` pages, which bounds the frames, so it takes a few hundred
+/// for a small stack and far less than this for any. A module whose
+/// controls only pretend to unwind, and keep `_start` running, runs out of
+/// it and fails rather than running forever while its driver waits for the
+/// unwind to end.
+pub(crate) const UNWIND_FUEL: u64 = 1 << 24;
+
+/// What Binaryen's `asyncify_get_state` returns while unwinding.
+pub(crate) const ASYNCIFY_UNWINDING: i32 = 1;
+
 /// One kernel call an import made and the reply it got.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -120,6 +133,9 @@ pub(crate) struct Checkpoint {
   pub(crate) wake_at: Option<Timestamp>,
   /// Whether to keep a journal: only commands that can be unwound need one.
   pub(crate) journaled: bool,
+  /// The fuel set aside while an unwind runs on [`UNWIND_FUEL`], given back
+  /// once it's out of `_start`.
+  pub(crate) unwind_reserve: u64,
 }
 
 impl Checkpoint {

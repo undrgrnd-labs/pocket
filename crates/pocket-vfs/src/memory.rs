@@ -522,6 +522,14 @@ fn validate(
       (Some(before), Some(current), Some(after))
         if before.kind == Kind::Directory && after.kind == Kind::Directory =>
       {
+        // A directory's place in the tree is its own, as a file's contents
+        // are: both sides moving it somewhere different conflicts.
+        if after.parent != before.parent
+          && current.parent != before.parent
+          && current.parent != after.parent
+        {
+          return Err(conflict(format!("directory {id} was moved by both sides")));
+        }
         for name in changed_names(&before, &after) {
           let theirs = current.entries.get(name).copied();
           if before.entries.get(name).copied() != theirs
@@ -561,21 +569,48 @@ fn merge_directory(before: &Node, current: &Node, after: &Node) -> Node {
   if after.mode != before.mode {
     merged.mode = after.mode;
   }
+  if after.parent != before.parent {
+    merged.parent.clone_from(&after.parent);
+  }
   merged.modified = merged.modified.max(after.modified);
   merged.changed = merged.changed.max(after.changed);
   merged.revision = after.revision;
   merged
 }
 
+/// Drops the nodes of a merged `tree` that nothing links to any more: the
+/// files and directories one side removed, and what only they linked to.
+///
+/// Each side's tree is a tree, but combining their moves can make something
+/// else of it: a directory linked from two places, when both sides moved it,
+/// or directories that hold each other and nothing reaches, when one side
+/// moved `a` into `b` and the other `b` into `a`, or a directory only a
+/// removed one holds, when one side moved it into a directory the other
+/// removed. Sweeping the last would silently delete directories neither side
+/// removed, and everything in them, so the merge fails with `ESTALE` instead,
+/// as it does for any of these, whatever the conflict rule.
 fn sweep(tree: &mut Tree) -> SysResult<()> {
-  let mut reachable = BTreeSet::new();
+  let mut reachable = BTreeSet::from([ROOT]);
   let mut pending = vec![ROOT];
   while let Some(id) = pending.pop() {
-    if !reachable.insert(id) {
+    let Some(node) = get(tree, id)? else {
       continue;
+    };
+    for child in node.entries.values() {
+      if reachable.insert(*child) {
+        pending.push(*child);
+      } else if is_directory(tree, *child)? {
+        return Err(conflict(format!(
+          "the merge would link directory {child} from more than one place"
+        )));
+      }
     }
-    if let Some(node) = get(tree, id)? {
-      pending.extend(node.entries.values().copied());
+  }
+  for id in tree.keys() {
+    if !reachable.contains(id) && is_directory(tree, *id)? {
+      return Err(conflict(format!(
+        "the merge would leave directory {id} unreachable from the root"
+      )));
     }
   }
   tree.retain(|id, _| reachable.contains(id));
@@ -1507,7 +1542,9 @@ impl MemoryStore {
 
 /// `head` with the changes from `base` to `next` made to the nodes in
 /// `writes` on top of it: `next`'s version of each, with the entries of a
-/// directory both sides changed combined.
+/// directory both sides changed combined. It fails with `ESTALE`, under any
+/// conflict rule, if combining the two sides' moves wouldn't leave a tree:
+/// see [`sweep`].
 fn merge(
   base: &Tree,
   head: &Tree,

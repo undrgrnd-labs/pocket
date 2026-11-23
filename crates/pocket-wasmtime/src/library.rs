@@ -127,17 +127,23 @@ fn serve_read_into(
   (fd, offset, ptr, len): (u32, u64, u32, u32),
 ) -> Box<dyn Future<Output = wasmtime::Result<i64>> + Send + '_> {
   Box::new(async move {
-    let memory = match read_destination(&mut caller, ptr, len) {
-      Ok(memory) => memory,
-      Err(error) => return Ok(read_count(Err(error))),
+    // It calls no wasm, but it may block, and a library's allocator has no
+    // business waiting on the kernel while the host waits on it.
+    crate::enter(&mut caller, library::READ_INTO)?;
+    let count = match read_destination(&mut caller, ptr, len) {
+      Ok(memory) => {
+        let request = Request::Read {
+          fd,
+          offset: Some(offset),
+          len,
+        };
+        let reply = crate::blocking(&mut caller, request).await;
+        read_count(copy_read(&mut caller, memory, ptr, len, reply))
+      }
+      Err(error) => read_count(Err(error)),
     };
-    let request = Request::Read {
-      fd,
-      offset: Some(offset),
-      len,
-    };
-    let reply = crate::blocking(&mut caller, request).await;
-    Ok(read_count(copy_read(&mut caller, memory, ptr, len, reply)))
+    crate::leave(&mut caller);
+    Ok(count)
   })
 }
 
@@ -273,16 +279,13 @@ pub(crate) async fn invoke(
     Ok(len) => len,
     Err(error) => return Ok(Err(error)),
   };
-  let ptr = linked.alloc.call_async(&mut *caller, len).await?;
+  let ptr = crate::allocating(caller, &linked.alloc, len).await?;
   if let Err(error) = put_request(caller, &linked, ptr, &invocation.request) {
     return Ok(Err(error));
   }
   let packed = linked.invoke.call_async(&mut *caller, (ptr, len)).await?;
   let reply = reply_of(linked.memory.data(&*caller), packed);
-  linked
-    .dealloc
-    .call_async(&mut *caller, engine::unpack(packed))
-    .await?;
+  crate::allocating(caller, &linked.dealloc, engine::unpack(packed)).await?;
   Ok(reply)
 }
 
@@ -537,6 +540,8 @@ mod read_tests {
         stack: pocket_abi::DEFAULT_WASM_STACK_BYTES,
         libraries: BTreeMap::new(),
         library_cache: None,
+        depth: 0,
+        allocating: false,
       },
     );
     let module = Module::new(&engine, module()).expect("module");

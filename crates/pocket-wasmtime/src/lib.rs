@@ -146,6 +146,12 @@ struct HostState {
   /// Each library the process has invoked: its instance, or why it has none.
   libraries: BTreeMap<String, Result<library::Linked, SysError>>,
   library_cache: Option<Arc<Path>>,
+  /// How many imports that call back into wasm are running, one inside
+  /// another: see [`enter`].
+  depth: u32,
+  /// Set while the host calls a guest's `alloc` or `dealloc` to hand it
+  /// memory: see [`allocating`].
+  allocating: bool,
 }
 
 const SNAPSHOT_MAGIC: &[u8; 6] = b"TKSNAP";
@@ -452,6 +458,8 @@ impl WasmRunner {
         stack: limits.wasm_stack_bytes,
         libraries: BTreeMap::new(),
         library_cache: None,
+        depth: 0,
+        allocating: false,
       },
     );
     store.limiter(|state| &mut state.limits);
@@ -987,6 +995,67 @@ pub(crate) async fn blocking(
   }
 }
 
+/// The most imports that call back into wasm may run one inside another:
+/// the engine's `invoke` runs a library, whose `block` or `read_into` puts
+/// its reply in the library's memory. Nothing a well-formed guest does goes
+/// deeper.
+const MAX_DEPTH: u32 = 2;
+
+/// Starts serving import `name`, or traps if the guest may not call it now.
+///
+/// Every import but `interrupted` calls back into wasm, at least to
+/// allocate its reply, and Wasmtime runs each call into wasm from the host
+/// on a fiber of its own, with a fresh stack limit, and spends no fuel on
+/// the host's side. So a guest that called the import again from the wasm
+/// it called back into would nest fibers, each with a trap's worth of state,
+/// until the host ran out of memory, and neither the stack limit nor fuel
+/// would stop it. Calls from inside a guest's allocator are the way in, as
+/// placing a reply always calls it, so they trap; [`MAX_DEPTH`] bounds any
+/// other.
+///
+/// [`leave`] must follow, however the import ends.
+fn enter(caller: &mut Caller<'_, HostState>, name: &str) -> wasmtime::Result<()> {
+  let state = caller.data_mut();
+  if state.allocating {
+    return Err(wasmtime::Error::msg(format!(
+      "the guest called {}.{name} from inside its allocator, while the host was \
+       handing it memory",
+      engine::MODULE
+    )));
+  }
+  if state.depth >= MAX_DEPTH {
+    return Err(wasmtime::Error::msg(format!(
+      "the guest called {}.{name} from inside {MAX_DEPTH} other imports",
+      engine::MODULE
+    )));
+  }
+  state.depth += 1;
+  Ok(())
+}
+
+/// Ends serving an import that [`enter`] started.
+fn leave(caller: &mut Caller<'_, HostState>) {
+  let state = caller.data_mut();
+  state.depth = state.depth.saturating_sub(1);
+}
+
+/// Calls a guest's `alloc` or `dealloc` from an import, marking the store as
+/// inside it, so that an import it calls traps (see [`enter`]).
+pub(crate) async fn allocating<P, R>(
+  caller: &mut Caller<'_, HostState>,
+  function: &TypedFunc<P, R>,
+  params: P,
+) -> wasmtime::Result<R>
+where
+  P: WasmParams + Sync,
+  R: WasmResults + Sync,
+{
+  caller.data_mut().allocating = true;
+  let result = function.call_async(&mut *caller, params).await;
+  caller.data_mut().allocating = false;
+  result
+}
+
 #[allow(
   clippy::needless_pass_by_value,
   reason = "Wasmtime hands host functions their caller by value"
@@ -1003,12 +1072,19 @@ fn serve_invoke_async(
   (ptr, len, table, count): (u32, u32, u32, u32),
 ) -> Imported<'_> {
   Box::new(async move {
-    let reply =
-      match read_request::<engine::Invocation>(&mut caller, (ptr, len), (table, count)) {
-        Ok(invocation) => library::invoke(&mut caller, &invocation).await?,
-        Err(error) => Err(error),
-      };
-    write_reply_async(&mut caller, &reply).await
+    enter(&mut caller, engine::INVOKE)?;
+    let result = async {
+      let reply =
+        match read_request::<engine::Invocation>(&mut caller, (ptr, len), (table, count))
+        {
+          Ok(invocation) => library::invoke(&mut caller, &invocation).await?,
+          Err(error) => Err(error),
+        };
+      write_reply_async(&mut caller, &reply).await
+    }
+    .await;
+    leave(&mut caller);
+    result
   })
 }
 
@@ -1017,8 +1093,11 @@ fn serve_submit_async(
   (ptr, len, table, count): (u32, u32, u32, u32),
 ) -> Imported<'_> {
   Box::new(async move {
+    enter(&mut caller, engine::SUBMIT)?;
     let submitted = submission(&mut caller, (ptr, len), (table, count));
-    write_reply_async(&mut caller, &submitted).await
+    let result = write_reply_async(&mut caller, &submitted).await;
+    leave(&mut caller);
+    result
   })
 }
 
@@ -1027,11 +1106,14 @@ pub(crate) fn serve_block_async(
   (ptr, len, table, count): (u32, u32, u32, u32),
 ) -> Imported<'_> {
   Box::new(async move {
+    enter(&mut caller, engine::BLOCK)?;
     let reply = match read_request::<Request>(&mut caller, (ptr, len), (table, count)) {
       Ok(request) => blocking(&mut caller, request).await,
       Err(error) => Err(error),
     };
-    write_reply_async(&mut caller, &reply).await
+    let result = write_reply_async(&mut caller, &reply).await;
+    leave(&mut caller);
+    result
   })
 }
 
@@ -1042,11 +1124,10 @@ async fn write_reply_async(
   let alloc = reply_allocator(caller)?;
   let (header, attached) = encode_reply(reply)?;
   let memory = guest_memory(caller)?;
-  Ok(
-    place_async(&mut *caller, memory, &alloc, &header, &attached)
-      .await?
-      .unwrap_or(NO_REPLY),
-  )
+  caller.data_mut().allocating = true;
+  let placed = place_async(&mut *caller, memory, &alloc, &header, &attached).await;
+  caller.data_mut().allocating = false;
+  Ok(placed?.unwrap_or(NO_REPLY))
 }
 
 /// What an import returns when the engine has no memory left to hold its reply.

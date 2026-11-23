@@ -34,6 +34,11 @@ pub(crate) fn config_for_target(
   // time), so the engine build.rs precompiles loads into an engine of any
   // stack size, as it already did with `max_wasm_stack`.
   config.async_stack_size(wasm_stack_bytes.saturating_add(HOST_STACK_RESERVE));
+  // A trap's backtrace walks every frame on every fiber below it, so a
+  // guest that nests calls between the host and wasm makes each trap cost
+  // more than the last. Errors name their cause without one, and like the
+  // stack size this is a run-time setting a precompiled module needn't match.
+  config.wasm_backtrace_max_frames(None);
   config.target(target)?;
 
   Ok(config)

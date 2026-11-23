@@ -299,6 +299,13 @@ enum Fake {
   StopSpins,
   /// `_start` returns, but `asyncify_get_state` says it isn't unwinding.
   NotUnwinding,
+  /// `_start` returns, so the command unwinds, but `asyncify_start_rewind`
+  /// calls the import.
+  StartRewindCalls,
+  /// `_start` returns, so the command unwinds, but `asyncify_stop_rewind`
+  /// calls the import. If the import, still rewinding, called it again, the
+  /// two would nest without end.
+  StopRewindCalls,
 }
 
 impl Fake {
@@ -317,6 +324,9 @@ impl Fake {
       Self::Spins | Self::StartSpins | Self::StopSpins => "still running",
       Self::CallsAgain => "called an import",
       Self::NotUnwinding => "asyncify_get_state is 0",
+      Self::StartRewindCalls | Self::StopRewindCalls => {
+        "called an import from inside one of its Asyncify controls"
+      }
     }
   }
 }
@@ -345,24 +355,32 @@ fn fake_asyncify(fake: Fake) -> Vec<u8> {
       body.br(id);
     });
   };
-  for (name, params, spins) in [
-    ("__pocket_v1", &[][..], false),
-    (
-      "asyncify_start_unwind",
-      &[i32][..],
-      matches!(fake, Fake::StartSpins),
-    ),
-    (
-      "asyncify_stop_unwind",
-      &[][..],
-      matches!(fake, Fake::StopSpins),
-    ),
-    ("asyncify_start_rewind", &[i32][..], false),
-    ("asyncify_stop_rewind", &[][..], false),
+  // One iovec at 0, of 10 bytes at 100; the count read goes to 50.
+  let read = |builder: &mut walrus::InstrSeqBuilder<'_>| {
+    builder
+      .i32_const(0)
+      .i32_const(0)
+      .i32_const(1)
+      .i32_const(50)
+      .call(fd_read)
+      .drop();
+  };
+  for (name, params) in [
+    ("__pocket_v1", &[][..]),
+    ("asyncify_start_unwind", &[i32][..]),
+    ("asyncify_stop_unwind", &[][..]),
+    ("asyncify_start_rewind", &[i32][..]),
+    ("asyncify_stop_rewind", &[][..]),
   ] {
     let mut function = FunctionBuilder::new(&mut wasm.types, params, &[]);
-    if spins {
-      spin(&mut function.func_body());
+    match (name, fake) {
+      ("asyncify_start_unwind", Fake::StartSpins)
+      | ("asyncify_stop_unwind", Fake::StopSpins) => spin(&mut function.func_body()),
+      ("asyncify_start_rewind", Fake::StartRewindCalls)
+      | ("asyncify_stop_rewind", Fake::StopRewindCalls) => {
+        read(&mut function.func_body());
+      }
+      _ => {}
     }
     let args = params.iter().map(|_| wasm.locals.add(i32)).collect();
     let function = function.finish(args, &mut wasm.funcs);
@@ -375,16 +393,6 @@ fn fake_asyncify(fake: Fake) -> Vec<u8> {
     wasm.exports.add("asyncify_get_state", get_state);
   }
 
-  // One iovec at 0, of 10 bytes at 100; the count read goes to 50.
-  let read = |builder: &mut walrus::InstrSeqBuilder<'_>| {
-    builder
-      .i32_const(0)
-      .i32_const(0)
-      .i32_const(1)
-      .i32_const(50)
-      .call(fd_read)
-      .drop();
-  };
   let store = MemArg {
     align: 4,
     offset: 0,
@@ -408,7 +416,10 @@ fn fake_asyncify(fake: Fake) -> Vec<u8> {
         again.br(id);
       });
     }
-    Fake::StopSpins | Fake::NotUnwinding => {}
+    Fake::StopSpins
+    | Fake::NotUnwinding
+    | Fake::StartRewindCalls
+    | Fake::StopRewindCalls => {}
   }
   let start = start.finish(Vec::new(), &mut wasm.funcs);
   wasm.exports.add("_start", start);
@@ -444,6 +455,36 @@ fn a_module_that_only_pretends_to_unwind_fails_instead_of_hanging() {
       .unwrap_or_else(|_| panic!("{fake:?}: unwind() never returned"));
     let error = outcome.unwrap_or_else(|other| panic!("{fake:?}: {other}"));
     assert!(error.contains("didn't unwind"), "{fake:?}: {error}");
+    assert!(error.contains(fake.why()), "{fake:?}: {error}");
+  }
+}
+
+/// Rewinding a module whose Asyncify rewind controls call an import ends
+/// the command with an error, promptly. Each call between the host and wasm
+/// runs on a fiber of its own, so a stop control that called the import,
+/// which called the stop control again, used to nest fibers until the host
+/// ran out of memory.
+#[test]
+fn a_module_whose_rewind_controls_call_imports_fails_instead_of_recursing() {
+  for fake in [Fake::StartRewindCalls, Fake::StopRewindCalls] {
+    let program = Arc::new(Program::new(&fake_asyncify(fake)).expect("accepted"));
+    let (_sandbox, root, _input) = piped(&["fake"]);
+    let command = program
+      .command(Box::new(root.clone()), FUEL_PER_SLICE)
+      .expect("command");
+    let mut command = unwind(block(command)).rewind();
+    let deadline = Instant::now() + PATIENCE;
+    let error = loop {
+      command = match command.resume_with(Waker::noop()) {
+        CommandSlice::Suspended(command) | CommandSlice::Blocked(command) => command,
+        CommandSlice::Exited(Err(error)) => break error.to_string(),
+        CommandSlice::Exited(Ok(code)) => panic!("{fake:?}: exited {code}"),
+      };
+      assert!(
+        Instant::now() < deadline,
+        "{fake:?}: the command never exited"
+      );
+    };
     assert!(error.contains(fake.why()), "{fake:?}: {error}");
   }
 }

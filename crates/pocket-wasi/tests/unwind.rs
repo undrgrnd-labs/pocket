@@ -284,3 +284,166 @@ fn an_image_restores_only_into_its_own_module() {
   let error = CommandImage::decode(&newer).expect_err("newer");
   assert!(error.to_string().contains("version 2"), "{error}");
 }
+
+/// How a module that exports Asyncify's controls by name, without having
+/// been through Asyncify, misbehaves once an import asks it to unwind.
+#[derive(Debug, Clone, Copy)]
+enum Fake {
+  /// `_start` carries on past the import and spins.
+  Spins,
+  /// `_start` carries on and calls the import again, and again.
+  CallsAgain,
+  /// `asyncify_start_unwind` spins.
+  StartSpins,
+  /// `_start` returns, and `asyncify_stop_unwind` spins.
+  StopSpins,
+  /// `_start` returns, but `asyncify_get_state` says it isn't unwinding.
+  NotUnwinding,
+}
+
+impl Fake {
+  const ALL: [Self; 5] = [
+    Self::Spins,
+    Self::CallsAgain,
+    Self::StartSpins,
+    Self::StopSpins,
+    Self::NotUnwinding,
+  ];
+
+  /// What the error that ends the command says, past that it didn't
+  /// unwind.
+  fn why(self) -> &'static str {
+    match self {
+      Self::Spins | Self::StartSpins | Self::StopSpins => "still running",
+      Self::CallsAgain => "called an import",
+      Self::NotUnwinding => "asyncify_get_state is 0",
+    }
+  }
+}
+
+/// A module that passes [`Program::new`]'s checks, with Asyncify's controls
+/// that do nothing but what `fake` says, and a `_start` that reads stdin.
+fn fake_asyncify(fake: Fake) -> Vec<u8> {
+  use walrus::ir::{MemArg, StoreKind};
+  use walrus::{ConstExpr, FunctionBuilder, ValType, ir::Value};
+
+  let mut wasm = walrus::Module::default();
+  let i32 = ValType::I32;
+  let read_type = wasm.types.add(&[i32, i32, i32, i32], &[i32]);
+  let (fd_read, _) = wasm.add_import_func("wasi_snapshot_preview1", "fd_read", read_type);
+  let memory = wasm.memories.add_local(false, false, 2, None, None);
+  wasm.exports.add("memory", memory);
+  let stack_pointer =
+    wasm
+      .globals
+      .add_local(i32, true, false, ConstExpr::Value(Value::I32(65536)));
+  wasm.exports.add("__stack_pointer", stack_pointer);
+
+  let spin = |builder: &mut walrus::InstrSeqBuilder<'_>| {
+    builder.loop_(None, |body| {
+      let id = body.id();
+      body.br(id);
+    });
+  };
+  for (name, params, spins) in [
+    ("__pocket_v1", &[][..], false),
+    (
+      "asyncify_start_unwind",
+      &[i32][..],
+      matches!(fake, Fake::StartSpins),
+    ),
+    (
+      "asyncify_stop_unwind",
+      &[][..],
+      matches!(fake, Fake::StopSpins),
+    ),
+    ("asyncify_start_rewind", &[i32][..], false),
+    ("asyncify_stop_rewind", &[][..], false),
+  ] {
+    let mut function = FunctionBuilder::new(&mut wasm.types, params, &[]);
+    if spins {
+      spin(&mut function.func_body());
+    }
+    let args = params.iter().map(|_| wasm.locals.add(i32)).collect();
+    let function = function.finish(args, &mut wasm.funcs);
+    wasm.exports.add(name, function);
+  }
+  if let Fake::NotUnwinding = fake {
+    let mut get_state = FunctionBuilder::new(&mut wasm.types, &[], &[i32]);
+    get_state.func_body().i32_const(0);
+    let get_state = get_state.finish(Vec::new(), &mut wasm.funcs);
+    wasm.exports.add("asyncify_get_state", get_state);
+  }
+
+  // One iovec at 0, of 10 bytes at 100; the count read goes to 50.
+  let read = |builder: &mut walrus::InstrSeqBuilder<'_>| {
+    builder
+      .i32_const(0)
+      .i32_const(0)
+      .i32_const(1)
+      .i32_const(50)
+      .call(fd_read)
+      .drop();
+  };
+  let store = MemArg {
+    align: 4,
+    offset: 0,
+  };
+  let mut start = FunctionBuilder::new(&mut wasm.types, &[], &[]);
+  let mut body = start.func_body();
+  body
+    .i32_const(0)
+    .i32_const(100)
+    .store(memory, StoreKind::I32 { atomic: false }, store)
+    .i32_const(4)
+    .i32_const(10)
+    .store(memory, StoreKind::I32 { atomic: false }, store);
+  read(&mut body);
+  match fake {
+    Fake::Spins | Fake::StartSpins => spin(&mut body),
+    Fake::CallsAgain => {
+      body.loop_(None, |again| {
+        read(again);
+        let id = again.id();
+        again.br(id);
+      });
+    }
+    Fake::StopSpins | Fake::NotUnwinding => {}
+  }
+  let start = start.finish(Vec::new(), &mut wasm.funcs);
+  wasm.exports.add("_start", start);
+  wasm.emit_wasm()
+}
+
+/// Unwinding a module whose Asyncify controls are fakes ends the command
+/// with an error, promptly, rather than waiting forever for a stack that
+/// never comes down.
+#[test]
+fn a_module_that_only_pretends_to_unwind_fails_instead_of_hanging() {
+  for fake in Fake::ALL {
+    let program = Arc::new(Program::new(&fake_asyncify(fake)).expect("accepted"));
+    let (_sandbox, root, _input) = piped(&["fake"]);
+    let command = program
+      .command(Box::new(root.clone()), FUEL_PER_SLICE)
+      .expect("command");
+    let command = block(command);
+    assert_eq!(command.refusal(), None);
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+      let outcome = match command.unwind() {
+        Unwind::Unwound(_) => Err("unwound".to_owned()),
+        Unwind::Refused(_, error) => Err(format!("refused: {error}")),
+        Unwind::Exited(Ok(code)) => Err(format!("exited {code}")),
+        Unwind::Exited(Err(error)) => Ok(error.to_string()),
+      };
+      let _ = sender.send(outcome);
+    });
+    let outcome = receiver
+      .recv_timeout(PATIENCE)
+      .unwrap_or_else(|_| panic!("{fake:?}: unwind() never returned"));
+    let error = outcome.unwrap_or_else(|other| panic!("{fake:?}: {other}"));
+    assert!(error.contains("didn't unwind"), "{fake:?}: {error}");
+    assert!(error.contains(fake.why()), "{fake:?}: {error}");
+  }
+}

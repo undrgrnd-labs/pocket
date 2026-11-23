@@ -504,7 +504,9 @@ pub enum Conflicts {
   /// Only one sandbox writes the mount, so there is nothing to combine.
   Private,
   /// Concurrent commits overwrite each other, with no check. A commit
-  /// applies its changes to the head as it is.
+  /// applies its changes to the head as it is, but still fails with
+  /// `ESTALE` where combining them wouldn't leave a tree, such as two
+  /// directories each moved into the other.
   LastWriterWins,
   /// A commit fails with `ESTALE` if anything it read or wrote changed since
   /// its base. Changes that touch none of that combine.

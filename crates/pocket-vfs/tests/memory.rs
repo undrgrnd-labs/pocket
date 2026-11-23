@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use pocket_abi::{Errno, Kind, MountCaps, SysError, SysResult};
+use pocket_abi::{Conflicts, Errno, Kind, MountCaps, SysError, SysResult};
 use pocket_vfs::{
   ADDRESSED, FileSystem, Memory, MemoryObjects, MemoryStore, Objects, Op, Txn,
 };
@@ -1755,4 +1755,194 @@ fn recursive_unlink_handles_deep_trees() {
     .unwrap()
     .join()
     .unwrap();
+}
+
+/// The directories [`directories`] makes, by name.
+#[derive(Clone, Copy)]
+struct Dirs {
+  x: u64,
+  d: u64,
+  e: u64,
+}
+
+/// A store with conflict rule `conflicts`, a working tree on it, and a
+/// version holding the directories `/X`, `/D` and `/E`, with the file
+/// `/X/keep` in `X`. Returns the store, the working tree checked out at
+/// that version, the version, and the directories' ids, which are the same
+/// in every tree checked out from it. Moves made with the ids record no
+/// reads beyond the rename's own.
+fn directories(conflicts: Conflicts) -> (MemoryStore, Memory, pocket_vfs::Version, Dirs) {
+  let store = MemoryStore::new(MountCaps {
+    conflicts,
+    ..MountCaps::VERSIONED
+  });
+  let fs = store.open();
+  let root = fs.root();
+  let [x, d, e] = ["X", "D", "E"].map(|name| {
+    fs.create(root, name, Kind::Directory, 0o755, true)
+      .wait()
+      .unwrap()
+  });
+  let keep = fs
+    .create(x, "keep", Kind::File, 0o644, true)
+    .wait()
+    .unwrap();
+  fs.write(keep, 0, b"precious".to_vec()).wait().unwrap();
+  let base = fs.stage().wait().unwrap().unwrap().next;
+  fs.checkout(Some(&base)).wait().unwrap();
+  (store, fs, base, Dirs { x, d, e })
+}
+
+/// Moves the directory `/name` into the directory `into`.
+fn move_into(fs: &Memory, name: &str, into: u64) {
+  let root = fs.root();
+  fs.rename((root, name), (into, name), pocket_abi::RenameMode::Replace)
+    .wait()
+    .unwrap();
+}
+
+/// Reads `keep` wherever `X` went, by walking the tree from the root.
+fn find_keep(fs: &Memory) -> SysResult<String> {
+  let mut pending = vec![fs.root()];
+  while let Some(node) = pending.pop() {
+    let (entries, _) = fs.readdir(node, None, 100).wait()?;
+    for entry in entries {
+      let child = fs.lookup(node, &entry.name).wait()?;
+      if entry.name == "keep" {
+        return Ok(String::from_utf8(fs.read(child, 0, 100).wait()?).unwrap());
+      }
+      if fs.getattr(child).wait()?.kind == Kind::Directory {
+        pending.push(child);
+      }
+    }
+  }
+  Err(SysError::not_found("keep"))
+}
+
+const BOTH_RULES: [Conflicts; 2] = [Conflicts::LastWriterWins, Conflicts::ValidateReads];
+
+#[test]
+fn crossing_directory_moves_refuse_to_rebase() {
+  for conflicts in BOTH_RULES {
+    let (store, ours, base, dirs) = directories(conflicts);
+    let theirs = store.checkout(Some(&base)).unwrap();
+    // We move X into D, and they move D into X: together, neither would be
+    // reachable from the root.
+    move_into(&ours, "X", dirs.d);
+    move_into(&theirs, "D", dirs.x);
+    let head = theirs.stage().wait().unwrap().unwrap().next;
+    let staged = ours.stage().wait().unwrap().unwrap();
+    match ours.rebase(&staged, &head).wait() {
+      Err(error) => assert_eq!(error.errno, Errno::Estale, "{conflicts:?}: {error}"),
+      Ok(version) => {
+        let merged = store.checkout(Some(&version)).unwrap();
+        panic!(
+          "{conflicts:?}: the rebase merged, and keep reads {:?}",
+          find_keep(&merged)
+        );
+      }
+    }
+    // Both sides' own versions still have everything.
+    for version in [&head, &staged.next] {
+      let fs = store.checkout(Some(version)).unwrap();
+      assert_eq!(find_keep(&fs).unwrap(), "precious", "{conflicts:?}");
+    }
+  }
+}
+
+#[test]
+fn crossing_directory_moves_after_staging_keep_the_staged_base() {
+  for conflicts in BOTH_RULES {
+    let (store, ours, base, dirs) = directories(conflicts);
+    let theirs = store.checkout(Some(&base)).unwrap();
+    // Our commit stages something else, and we move X into D while it
+    // runs; they move D into X and commit first.
+    put_file(&ours, "a.txt", "a");
+    let staged = ours.stage().wait().unwrap().unwrap();
+    move_into(&ours, "X", dirs.d);
+    move_into(&theirs, "D", dirs.x);
+    let head = theirs.stage().wait().unwrap().unwrap().next;
+    let version = ours.rebase(&staged, &head).wait().unwrap();
+    ours.adopt(&staged, &version).wait().unwrap();
+
+    // Our move can't land on their version, so the tree keeps ours, and
+    // the next commit reports the conflict.
+    assert_eq!(ours.base(), Some(staged.next.clone()), "{conflicts:?}");
+    let next = ours.stage().wait().unwrap().unwrap();
+    let error = ours.rebase(&next, &version).wait().unwrap_err();
+    assert_eq!(error.errno, Errno::Estale, "{conflicts:?}: {error}");
+    assert_eq!(find_keep(&ours).unwrap(), "precious", "{conflicts:?}");
+  }
+}
+
+#[test]
+fn a_move_into_a_directory_the_other_side_removed_refuses_to_rebase() {
+  for conflicts in BOTH_RULES {
+    for mover_first in [false, true] {
+      let (store, mover, base, dirs) = directories(conflicts);
+      let remover = store.checkout(Some(&base)).unwrap();
+      // One side moves X into E; the other, seeing E empty, removes it.
+      move_into(&mover, "X", dirs.e);
+      remover
+        .unlink(remover.root(), "E", pocket_abi::RemoveKind::EmptyDir)
+        .wait()
+        .unwrap();
+      let (first, second) = if mover_first {
+        (&mover, &remover)
+      } else {
+        (&remover, &mover)
+      };
+      let head = first.stage().wait().unwrap().unwrap().next;
+      let staged = second.stage().wait().unwrap().unwrap();
+      let label = format!("{conflicts:?}, mover first: {mover_first}");
+      match second.rebase(&staged, &head).wait() {
+        Err(error) => assert_eq!(error.errno, Errno::Estale, "{label}: {error}"),
+        Ok(version) => {
+          let merged = store.checkout(Some(&version)).unwrap();
+          // A merge would only do if it kept X and what's in it.
+          assert_eq!(find_keep(&merged).unwrap(), "precious", "{label}");
+        }
+      }
+    }
+  }
+}
+
+#[test]
+fn moving_one_directory_to_two_places_refuses_to_rebase() {
+  for conflicts in BOTH_RULES {
+    let (store, ours, base, dirs) = directories(conflicts);
+    let theirs = store.checkout(Some(&base)).unwrap();
+    move_into(&ours, "X", dirs.d);
+    move_into(&theirs, "X", dirs.e);
+    let head = theirs.stage().wait().unwrap().unwrap().next;
+    let staged = ours.stage().wait().unwrap().unwrap();
+    let error = ours.rebase(&staged, &head).wait().unwrap_err();
+    assert_eq!(error.errno, Errno::Estale, "{conflicts:?}: {error}");
+  }
+}
+
+#[test]
+fn a_moved_directory_merged_with_the_other_side_knows_its_parent() {
+  for conflicts in BOTH_RULES {
+    let (store, ours, base, dirs) = directories(conflicts);
+    let theirs = store.checkout(Some(&base)).unwrap();
+    // We move X into D; they add a file to X. Both land.
+    move_into(&ours, "X", dirs.d);
+    theirs
+      .create(dirs.x, "new", Kind::File, 0o644, true)
+      .wait()
+      .unwrap();
+    let head = theirs.stage().wait().unwrap().unwrap().next;
+    let staged = ours.stage().wait().unwrap().unwrap();
+    let version = ours.rebase(&staged, &head).wait().unwrap();
+    let merged = store.checkout(Some(&version)).unwrap();
+    assert_eq!(merged.lookup(dirs.d, "X").wait().unwrap(), dirs.x);
+    merged.lookup(dirs.x, "new").wait().unwrap();
+    assert_eq!(find_keep(&merged).unwrap(), "precious", "{conflicts:?}");
+    assert_eq!(
+      merged.parent(dirs.x).wait().unwrap(),
+      Some((dirs.d, "X".to_owned())),
+      "{conflicts:?}"
+    );
+  }
 }

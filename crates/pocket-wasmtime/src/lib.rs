@@ -25,11 +25,14 @@
 //!   freshly started engine, compressed.
 //!
 //! A runner made with [`WasmRunner::new`] runs each call to completion on the
-//! calling thread. One made with [`WasmRunner::sliced`] runs asynchronously
-//! instead, yielding after a fixed amount of fuel, so a scheduler can
-//! interleave many of them on a few threads: its waits for the kernel go
-//! through a [`Gate`], which tells the scheduler whether the engine is
-//! suspended or blocked. [`WasmRunner::slice`] drives it one slice at a time.
+//! calling thread, though on a stack of its own (a Wasmtime fiber sized for
+//! `wasm_stack_bytes` plus room for the host), so the thread's own stack
+//! size doesn't bound the guest. One made with [`WasmRunner::sliced`] runs
+//! asynchronously instead, yielding after a fixed amount of fuel, so a
+//! scheduler can interleave many of them on a few threads: its waits for the
+//! kernel go through a [`Gate`], which tells the scheduler whether the engine
+//! is suspended or blocked. [`WasmRunner::slice`] drives it one slice at a
+//! time.
 //!
 //! WASI commands, programs such as jq that are compiled to `wasm32-wasip1`,
 //! run on a different path, in `pocket-wasi`; the two share the [`Gate`] from
@@ -77,11 +80,23 @@ struct Shared {
 
 static SHARED: OnceLock<Mutex<BTreeMap<usize, Result<Shared, String>>>> = OnceLock::new();
 
+/// The largest `Limits::wasm_stack_bytes` a runner accepts. Each call into
+/// the engine reserves this much address space, plus a fixed reserve for
+/// host functions, for its stack, so a limit has to stop somewhere; 64 MiB
+/// is 128 times the default.
+pub const MAX_WASM_STACK_BYTES: usize = 64 * 1024 * 1024;
+
 fn shared(wasm_stack_bytes: usize) -> Result<Shared, Error> {
   if wasm_stack_bytes == 0 {
     return Err(Error::host(
       "Limits::wasm_stack_bytes is 0: the engine needs a nonzero stack",
     ));
+  }
+  if wasm_stack_bytes > MAX_WASM_STACK_BYTES {
+    return Err(Error::host(format!(
+      "Limits::wasm_stack_bytes is {wasm_stack_bytes}, more than the most a runner \
+       accepts, {MAX_WASM_STACK_BYTES}"
+    )));
   }
   let mut cache = SHARED
     .get_or_init(|| Mutex::new(BTreeMap::new()))
@@ -121,6 +136,9 @@ struct HostState {
   kernel: BoxedKernel,
   limits: library::Memories,
   gate: Arc<Gate>,
+  /// Whether a kernel call that has to wait suspends the engine through
+  /// `gate` (a sliced runner) or blocks the thread.
+  sliced: bool,
   alloc: Option<TypedFunc<u32, u32>>,
   interrupt: Option<Arc<AtomicBool>>,
   /// Libraries are compiled for the same stack size as the engine.
@@ -384,14 +402,16 @@ impl fmt::Debug for WasmRunner {
 impl WasmRunner {
   /// A runner with the default [`Limits`], over `kernel`. Every call into
   /// the engine runs to completion on the calling thread, and a kernel call
-  /// that has to wait blocks it.
+  /// that has to wait blocks it. The engine runs on a stack of its own, so
+  /// the calling thread needs no particular stack size.
   pub fn new(kernel: BoxedKernel) -> Result<Self, Error> {
     Self::with_limits(kernel, Limits::default())
   }
 
   /// A runner with `limits`, run as [`new`](Self::new) does. The limits are
   /// passed to the engine when it's configured, bound its memory and
-  /// per-tick fuel, and are part of what a [`Snapshot`] records.
+  /// per-tick fuel, and are part of what a [`Snapshot`] records. It fails if
+  /// `limits.wasm_stack_bytes` is 0 or more than [`MAX_WASM_STACK_BYTES`].
   pub fn with_limits(kernel: BoxedKernel, limits: Limits) -> Result<Self, Error> {
     Self::build(kernel, limits, None, None)
   }
@@ -425,6 +445,7 @@ impl WasmRunner {
       HostState {
         kernel,
         gate: Arc::default(),
+        sliced,
         alloc: None,
         interrupt: None,
         limits: library::Memories::new(limits.wasm_memory_bytes),
@@ -436,47 +457,33 @@ impl WasmRunner {
     store.limiter(|state| &mut state.limits);
     store.set_fuel(limits.fuel_per_tick).map_err(Error::host)?;
 
+    // Every runner calls the engine with `call_async`, sliced or not, so
+    // that each call runs on a fiber with the stack `wasm_stack_bytes` and
+    // the host reserve need (see `wasmtime_config`), not on whatever stack
+    // the calling thread has left. The imports are async to match, as a
+    // fiber can't make the blocking calls back into wasm that writing a
+    // reply takes; a runner that isn't sliced never yields, so `block_on`
+    // runs each call to completion.
     let mut linker: Linker<HostState> = Linker::new(engine);
-    if sliced {
-      linker
-        .func_wrap_async(engine::MODULE, engine::SUBMIT, serve_submit_async)
-        .map_err(Error::host)?;
-      linker
-        .func_wrap_async(engine::MODULE, engine::BLOCK, serve_block_async)
-        .map_err(Error::host)?;
-      linker
-        .func_wrap_async(engine::MODULE, engine::INVOKE, serve_invoke_async)
-        .map_err(Error::host)?;
-    } else {
-      linker
-        .func_wrap(engine::MODULE, engine::SUBMIT, serve_submit)
-        .map_err(Error::host)?;
-      linker
-        .func_wrap(engine::MODULE, engine::BLOCK, serve_block)
-        .map_err(Error::host)?;
-      linker
-        .func_wrap(engine::MODULE, engine::INVOKE, serve_invoke)
-        .map_err(Error::host)?;
-    }
+    linker
+      .func_wrap_async(engine::MODULE, engine::SUBMIT, serve_submit_async)
+      .map_err(Error::host)?;
+    linker
+      .func_wrap_async(engine::MODULE, engine::BLOCK, serve_block_async)
+      .map_err(Error::host)?;
+    linker
+      .func_wrap_async(engine::MODULE, engine::INVOKE, serve_invoke_async)
+      .map_err(Error::host)?;
     linker
       .func_wrap(engine::MODULE, engine::INTERRUPTED, serve_interrupted)
       .map_err(Error::host)?;
 
-    let instance = if sliced {
-      block_on(linker.instantiate_async(&mut store, module)).map_err(Error::host)?
-    } else {
-      linker
-        .instantiate(&mut store, module)
-        .map_err(Error::host)?
-    };
+    let instance =
+      block_on(linker.instantiate_async(&mut store, module)).map_err(Error::host)?;
     if parked.is_none()
       && let Ok(initialize) = instance.get_typed_func::<(), ()>(&mut store, "_initialize")
     {
-      if sliced {
-        block_on(initialize.call_async(&mut store, ())).map_err(Error::host)?;
-      } else {
-        initialize.call(&mut store, ()).map_err(Error::host)?;
-      }
+      block_on(initialize.call_async(&mut store, ())).map_err(Error::host)?;
     }
     if let Some(interval) = fuel_per_slice {
       store
@@ -740,11 +747,7 @@ impl WasmRunner {
     P: WasmParams + Sync,
     R: WasmResults + Sync,
   {
-    if self.sliced {
-      function.call_async(&mut self.store, params).await
-    } else {
-      function.call(&mut self.store, params)
-    }
+    function.call_async(&mut self.store, params).await
   }
 
   async fn invoke<T: serde::de::DeserializeOwned>(
@@ -806,13 +809,10 @@ impl WasmRunner {
     self.arm()?;
     let memory = self.memory;
     let alloc = self.alloc.clone();
-    let packed = if self.sliced {
-      place_async(&mut self.store, memory, &alloc, &header, &attached).await
-    } else {
-      place(&mut self.store, memory, &alloc, &header, &attached)
-    }
-    .map_err(trapped)?
-    .ok_or_else(|| Error::host("the engine ran out of memory for the completions"))?;
+    let packed = place_async(&mut self.store, memory, &alloc, &header, &attached)
+      .await
+      .map_err(trapped)?
+      .ok_or_else(|| Error::host("the engine ran out of memory for the completions"))?;
     let function = self.tick.clone();
     let called = self.call(&function, engine::unpack(packed)).await;
     self.spend();
@@ -970,24 +970,21 @@ fn submission(
   }
 }
 
-fn blocking(
+/// Runs `request`, which must finish before the engine goes on: a sliced
+/// runner waits through its gate, so the engine is suspended meanwhile, and
+/// one that isn't blocks the thread in the kernel.
+pub(crate) async fn blocking(
   caller: &mut Caller<'_, HostState>,
-  request: (u32, u32),
-  table: (u32, u32),
+  request: Request,
 ) -> Result<pocket_abi::Reply, SysError> {
-  read_request::<Request>(caller, request, table)
-    .and_then(|request| caller.data_mut().kernel.block(request))
-}
-
-fn serve_submit(
-  mut caller: Caller<'_, HostState>,
-  ptr: u32,
-  len: u32,
-  table: u32,
-  count: u32,
-) -> wasmtime::Result<u64> {
-  let submitted = submission(&mut caller, (ptr, len), (table, count));
-  write_reply(&mut caller, &submitted)
+  let state = caller.data_mut();
+  if !state.sliced {
+    return state.kernel.block(request);
+  }
+  match state.kernel.begin(request) {
+    Blocked::Ready(result) => result,
+    Blocked::Waiting(waiting) => Arc::clone(&state.gate).wait(waiting).await,
+  }
 }
 
 #[allow(
@@ -999,32 +996,6 @@ pub(crate) fn serve_interrupted(caller: Caller<'_, HostState>) -> i32 {
   i32::from(interrupt.is_some_and(|flag| flag.load(Ordering::Relaxed)))
 }
 
-pub(crate) fn serve_block(
-  mut caller: Caller<'_, HostState>,
-  ptr: u32,
-  len: u32,
-  table: u32,
-  count: u32,
-) -> wasmtime::Result<u64> {
-  let reply = blocking(&mut caller, (ptr, len), (table, count));
-  write_reply(&mut caller, &reply)
-}
-
-fn serve_invoke(
-  mut caller: Caller<'_, HostState>,
-  ptr: u32,
-  len: u32,
-  table: u32,
-  count: u32,
-) -> wasmtime::Result<u64> {
-  let reply =
-    match read_request::<engine::Invocation>(&mut caller, (ptr, len), (table, count)) {
-      Ok(invocation) => library::invoke(&mut caller, &invocation)?,
-      Err(error) => Err(error),
-    };
-  write_reply(&mut caller, &reply)
-}
-
 type Imported<'a> = Box<dyn Future<Output = wasmtime::Result<u64>> + Send + 'a>;
 
 fn serve_invoke_async(
@@ -1034,7 +1005,7 @@ fn serve_invoke_async(
   Box::new(async move {
     let reply =
       match read_request::<engine::Invocation>(&mut caller, (ptr, len), (table, count)) {
-        Ok(invocation) => library::invoke_async(&mut caller, &invocation).await?,
+        Ok(invocation) => library::invoke(&mut caller, &invocation).await?,
         Err(error) => Err(error),
       };
     write_reply_async(&mut caller, &reply).await
@@ -1056,16 +1027,9 @@ pub(crate) fn serve_block_async(
   (ptr, len, table, count): (u32, u32, u32, u32),
 ) -> Imported<'_> {
   Box::new(async move {
-    let begun = match read_request::<Request>(&mut caller, (ptr, len), (table, count)) {
-      Ok(request) => caller.data_mut().kernel.begin(request),
-      Err(error) => Blocked::Ready(Err(error)),
-    };
-    let reply = match begun {
-      Blocked::Ready(result) => result,
-      Blocked::Waiting(waiting) => {
-        let gate = Arc::clone(&caller.data().gate);
-        gate.wait(waiting).await
-      }
+    let reply = match read_request::<Request>(&mut caller, (ptr, len), (table, count)) {
+      Ok(request) => blocking(&mut caller, request).await,
+      Err(error) => Err(error),
     };
     write_reply_async(&mut caller, &reply).await
   })
@@ -1133,7 +1097,7 @@ async fn place_async<S>(
   attached: &[Vec<u8>],
 ) -> wasmtime::Result<Option<u64>>
 where
-  S: AsContextMut<Data = HostState>,
+  S: AsContextMut<Data: Send>,
 {
   let mut buffers = Vec::with_capacity(attached.len());
   for buffer in attached {
@@ -1158,7 +1122,7 @@ async fn put_async<S>(
   bytes: &[u8],
 ) -> wasmtime::Result<Option<(u32, u32)>>
 where
-  S: AsContextMut<Data = HostState>,
+  S: AsContextMut<Data: Send>,
 {
   let Ok(len) = u32::try_from(bytes.len()) else {
     return Ok(None);
@@ -1179,36 +1143,6 @@ fn read_request<T: serde::de::DeserializeOwned>(
   let memory =
     guest_memory(caller).map_err(|error| SysError::invalid(error.to_string()))?;
   engine::decode_request(memory.data(&*caller), header, table)
-}
-
-fn write_reply(
-  caller: &mut Caller<'_, HostState>,
-  reply: &impl serde::Serialize,
-) -> wasmtime::Result<u64> {
-  let alloc = reply_allocator(caller)?;
-  let (header, attached) = encode_reply(reply)?;
-  let memory = guest_memory(caller)?;
-  Ok(place(&mut *caller, memory, &alloc, &header, &attached)?.unwrap_or(NO_REPLY))
-}
-
-fn place(
-  mut store: impl AsContextMut,
-  memory: Memory,
-  alloc: &TypedFunc<u32, u32>,
-  header: &[u8],
-  attached: &[Vec<u8>],
-) -> wasmtime::Result<Option<u64>> {
-  engine::place(header, attached, |bytes| {
-    let Ok(len) = u32::try_from(bytes.len()) else {
-      return Ok(None);
-    };
-    let ptr = alloc.call(&mut store, len)?;
-    if ptr == 0 && len != 0 {
-      return Ok(None);
-    }
-    memory.write(&mut store, ptr as usize, bytes)?;
-    Ok(Some((ptr, len)))
-  })
 }
 
 fn trapped(error: wasmtime::Error) -> Error {
@@ -1266,8 +1200,14 @@ mod tests {
     // `unreachable`
     let (mut store, memory, alloc) = engine_with_alloc(&[0x00]);
 
-    let error = place(&mut store, memory, &alloc, b"header", &[b"data".to_vec()])
-      .expect_err("the trap should propagate");
+    let error = block_on(place_async(
+      &mut store,
+      memory,
+      &alloc,
+      b"header",
+      &[b"data".to_vec()],
+    ))
+    .expect_err("the trap should propagate");
 
     assert_eq!(
       error.downcast_ref::<Trap>(),
@@ -1280,8 +1220,14 @@ mod tests {
     // `i32.const 0`
     let (mut store, memory, alloc) = engine_with_alloc(&[0x41, 0x00]);
 
-    let placed = place(&mut store, memory, &alloc, b"header", &[b"data".to_vec()])
-      .expect("a null allocation is not a trap");
+    let placed = block_on(place_async(
+      &mut store,
+      memory,
+      &alloc,
+      b"header",
+      &[b"data".to_vec()],
+    ))
+    .expect("a null allocation is not a trap");
 
     assert_eq!(placed, None);
   }
@@ -1292,7 +1238,7 @@ mod tests {
     // enough to find the descriptor written last.
     let (mut store, memory, alloc) = engine_with_alloc(&[0x41, 0x10]);
 
-    let packed = place(&mut store, memory, &alloc, b"header", &[])
+    let packed = block_on(place_async(&mut store, memory, &alloc, b"header", &[]))
       .expect("place")
       .expect("room");
 

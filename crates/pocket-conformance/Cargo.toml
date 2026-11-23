@@ -17,6 +17,5 @@ pocket-vfs.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-pocket-git.workspace = true
 pocket-sandbox = { workspace = true, features = ["testing"] }
 tempfile.workspace = true

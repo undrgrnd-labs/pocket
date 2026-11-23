@@ -54,7 +54,7 @@ use pocket_abi::{Fd, Gate, Kernel, Kind, RemoveKind, SysResult};
 use serde::{Deserialize, Serialize};
 use wasmtime::{Caller, Extern, Linker, WasmParams};
 
-use crate::checkpoint::Checkpoint;
+use crate::checkpoint::{ASYNCIFY_UNWINDING, Checkpoint, Phase, UNWIND_FUEL};
 use crate::guest::{FAULT, Guest, NOSYS};
 
 pub use program::{
@@ -210,6 +210,13 @@ macro_rules! imports {
           $name,
           |mut caller: Caller<'_, T>, ($($arg,)*): ($($ty,)*)| {
             Box::new(async move {
+              if caller.data_mut().wasi().0.checkpoint.phase == Phase::Unwinding {
+                // Asyncify's unwind returns straight out of every frame, so
+                // the stack never got to call anything.
+                return Err(wasmtime::Error::msg(
+                  "the module called an import while it should have been unwinding",
+                ));
+              }
               let rewound = caller.data_mut().wasi().0.checkpoint.rewinding();
               if rewound {
                 asyncify(&mut caller, "asyncify_stop_rewind", ()).await?;
@@ -233,8 +240,7 @@ macro_rules! imports {
                 (code, $guest.wasi.checkpoint.unwinding())
               };
               if let Some(buffer) = unwind {
-                let start = buffer.start.cast_signed();
-                asyncify(&mut caller, "asyncify_start_unwind", start).await?;
+                start_unwind(&mut caller, buffer.start.cast_signed()).await?;
                 // Asyncify ignores what an unwinding import returns.
                 return Ok(0);
               }
@@ -246,6 +252,38 @@ macro_rules! imports {
       fixed(linker)
     }
   };
+}
+
+/// Starts Asyncify's unwind from inside an import, on at most
+/// [`UNWIND_FUEL`]: the rest is set aside until the command is out of
+/// `_start`. A module whose `asyncify_get_state` doesn't then say it's
+/// unwinding fails.
+async fn start_unwind<T: WasiView + Send>(
+  caller: &mut Caller<'_, T>,
+  buffer: i32,
+) -> wasmtime::Result<()> {
+  let fuel = caller.get_fuel()?;
+  let budget = fuel.min(UNWIND_FUEL);
+  caller.set_fuel(budget)?;
+  caller.data_mut().wasi().0.checkpoint.unwind_reserve = fuel - budget;
+  asyncify(caller, "asyncify_start_unwind", buffer).await?;
+  // Binaryen exports it, but Program doesn't insist on it.
+  if let Some(get_state) = caller
+    .get_export("asyncify_get_state")
+    .and_then(Extern::into_func)
+  {
+    let state = get_state
+      .typed::<(), i32>(&*caller)?
+      .call_async(&mut *caller, ())
+      .await?;
+    if state != ASYNCIFY_UNWINDING {
+      return Err(wasmtime::Error::msg(format!(
+        "asyncify_get_state is {state} after asyncify_start_unwind, not \
+         {ASYNCIFY_UNWINDING}"
+      )));
+    }
+  }
+  Ok(())
 }
 
 /// Calls Asyncify's control export `name` from inside an import.

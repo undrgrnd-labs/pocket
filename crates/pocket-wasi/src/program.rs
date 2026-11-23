@@ -13,7 +13,7 @@ use wasmtime::{
   ResourceLimiter, Store, StoreLimits, StoreLimitsBuilder, Trap, Val, ValType,
 };
 
-use crate::checkpoint::{Buffer, Phase, WasiState};
+use crate::checkpoint::{Buffer, Phase, UNWIND_FUEL, WasiState};
 use crate::{Exited, Wasi, WasiView, add_to_linker, add_to_linker_async};
 
 /// Wasm pages Asyncify's data buffer takes: room for the locals of every
@@ -365,16 +365,26 @@ async fn run(
     },
     Err(error) => Err(error),
   };
-  if result.is_ok() && store.data().wasi.checkpoint.phase == Phase::Unwinding {
-    let stopped =
-      match instance.get_typed_func::<(), ()>(&mut store, "asyncify_stop_unwind") {
-        Ok(stop) => stop.call_async(&mut store, ()).await,
-        Err(error) => Err(error),
-      };
+  if store.data().wasi.checkpoint.phase == Phase::Unwinding {
+    let stopped = match result {
+      Ok(()) => {
+        match instance.get_typed_func::<(), ()>(&mut store, "asyncify_stop_unwind") {
+          Ok(stop) => stop.call_async(&mut store, ()).await,
+          Err(error) => Err(error),
+        }
+      }
+      Err(error) => Err(error),
+    };
     if let Err(error) = stopped {
+      return Ran::Exited(Err(not_unwound(&store, &error)));
+    }
+    let checkpoint = &mut store.data_mut().wasi.checkpoint;
+    checkpoint.phase = Phase::Unwound;
+    let reserve = std::mem::take(&mut checkpoint.unwind_reserve);
+    let fuel = store.get_fuel().map(|fuel| fuel.saturating_add(reserve));
+    if let Err(error) = fuel.and_then(|fuel| store.set_fuel(fuel)) {
       return Ran::Exited(Err(Error::host(error)));
     }
-    store.data_mut().wasi.checkpoint.phase = Phase::Unwound;
     let gate = store.data().gate.clone().unwrap_or_default();
     return match Unwound::new(program, store, instance, gate) {
       Ok(unwound) => Ran::Unwound(Box::new(unwound)),
@@ -382,6 +392,26 @@ async fn run(
     };
   }
   Ran::Exited(exit(result))
+}
+
+/// The error for a command that failed between the import starting
+/// Asyncify's unwind and the unwind's end. Its own fuel running out is that
+/// error as ever; anything else, the unwind's fuel running out among them,
+/// means the module's Asyncify controls don't unwind.
+fn not_unwound(store: &Store<Process>, error: &wasmtime::Error) -> Error {
+  let out_of_fuel = matches!(error.downcast_ref::<Trap>(), Some(Trap::OutOfFuel));
+  if out_of_fuel && store.data().wasi.checkpoint.unwind_reserve == 0 {
+    return Error::out_of_fuel();
+  }
+  let why = if out_of_fuel {
+    format!("it was still running after {UNWIND_FUEL} fuel")
+  } else {
+    format!("{error:#}")
+  };
+  Error::host(format!(
+    "the command didn't unwind out of _start: {why}; its Asyncify exports may \
+     not be Binaryen's (run it through scripts/asyncify.sh)"
+  ))
 }
 
 /// Starts Asyncify's rewind if the command was unwound, so `_start` goes
@@ -577,7 +607,8 @@ impl Command {
             Error::host("the command's import couldn't unwind"),
           );
         }
-        // Out of fuel for the slice partway down the stack.
+        // Out of fuel for the slice partway down the stack. The unwind
+        // runs on at most UNWIND_FUEL, so this ends.
         Poll::Pending => {}
       }
     }

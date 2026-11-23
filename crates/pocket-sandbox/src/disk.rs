@@ -589,13 +589,36 @@ impl DirStore {
     let cutoff = SystemTime::now()
       .checked_sub(grace)
       .unwrap_or(SystemTime::UNIX_EPOCH);
-    // Leases before logs: a working tree records its base before it can
-    // move on from it, so a base this misses is a generation still linked
-    // when the logs are read.
+    // The leases are read before the logs and the draft slots, and again
+    // after them, and what either read names is a root. Each move of a root
+    // records it in its new place before it leaves the old one, so a root
+    // that moves once during the scan is found in one place or the other:
+    //
+    // - A working tree records its base in its lease before it moves on from
+    //   it, and a prune keeps that generation, so a base the first read
+    //   misses is a generation still linked when the logs are read.
+    // - A commit links its generation, and records it as the base, before
+    //   the lease lets go of what it staged, so staged trees the first read
+    //   finds are kept whether or not their generation is in the log yet.
+    // - A swap-out saves its draft before its working trees let go of what
+    //   they staged, and the slots are read after the first read.
+    // - A swap-in, and a sandbox recovering a filesystem draft, record the
+    //   draft's trees in the lease before the slot is emptied or the commit
+    //   that clears the filesystem draft links. A draft that's gone when its
+    //   slot is read is in the lease by then, and the second read finds it,
+    //   or the generation that superseded it, as the base.
+    //
+    // A root that moves twice during the scan can still be missed: a draft
+    // swapped in before its slot is read, then swapped out again or
+    // committed after its log is read, by a sandbox dropped before the
+    // second read. That takes a whole swap-in and step within one
+    // collection's scan.
     let (leased, reaped) = self.leases()?;
-    let reachable = self.reachable(&leased)?;
+    #[cfg(test)]
+    hooks::after_leases();
+    let (reachable, reaped_later) = self.reachable(leased)?;
     let mut collected = Collected {
-      leases: reaped,
+      leases: reaped + reaped_later,
       ..Collected::default()
     };
     let lock = self.lock()?;
@@ -655,9 +678,10 @@ impl DirStore {
   }
 
   /// Every object id some generation of some context refers to, counting
-  /// the generations and staged trees `leased` names as well as every
-  /// generation in a log.
-  fn reachable(&self, leased: &Roots) -> SysResult<BTreeSet<String>> {
+  /// the generations and staged trees `leased` names, and those the leases
+  /// name once the logs and slots are read, as well as every generation in a
+  /// log, and how many dead leases the second read of the leases deleted.
+  fn reachable(&self, mut leased: Roots) -> SysResult<(BTreeSet<String>, u64)> {
     let mut reachable = crate::reach::Reachable::default();
     for entry in read_dir(&self.root.join("contexts"))? {
       let Some(context) = entry.file_name().to_str().map(str::to_owned) else {
@@ -688,6 +712,9 @@ impl DirStore {
         }
       }
     }
+    // What moved from a slot into a lease since the leases were first read.
+    let (moved, reaped) = self.leases()?;
+    leased.extend(moved);
     // A pinned object may be an engine image, which keeps its pages.
     for id in &leased.objects {
       reachable.image(self, id, || "pinned by a live process".to_owned())?;
@@ -718,7 +745,7 @@ impl DirStore {
         Err(error) => return Err(SysError::from_io(&path, &error)),
       }
     }
-    Ok(reachable.objects)
+    Ok((reachable.objects, reaped))
   }
 
   /// The directory the store lives in.
@@ -2177,9 +2204,93 @@ mod faults {
   }
 }
 
+/// Code a test runs in the middle of a collection on its own thread, to
+/// interleave other processes' work with the collector's reads.
+#[cfg(test)]
+mod hooks {
+  use std::cell::RefCell;
+
+  thread_local! {
+    static AFTER_LEASES: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+  }
+
+  /// Runs `hook` once, the next time this thread's collection has read the
+  /// leases and not yet the logs or the draft slots.
+  pub(super) fn set_after_leases(hook: impl FnOnce() + 'static) {
+    AFTER_LEASES.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+  }
+
+  pub(super) fn after_leases() {
+    if let Some(hook) = AFTER_LEASES.with(|slot| slot.borrow_mut().take()) {
+      hook();
+    }
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// A swap-in that lands between the collector's read of the leases and its
+  /// read of the draft slot moves the draft's files from the slot into the
+  /// lease, both behind the collector, which must still find them.
+  #[test]
+  fn a_draft_swapped_in_during_a_collection_keeps_its_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = b"only the draft has this";
+    let draft = {
+      let store = DirStore::open(dir.path()).unwrap();
+      let log = store.manifests("swap").unwrap();
+      let sandbox = crate::Sandbox::builder()
+        .root(
+          pocket_vfs::MemoryStore::durable(pocket_abi::MountCaps::VERSIONED, store)
+            .open(),
+        )
+        .manifests(log.clone())
+        .build()
+        .unwrap();
+      sandbox
+        .write_file("/swapped.txt", text, pocket_abi::mode::FILE)
+        .unwrap();
+      let draft = sandbox
+        .draft(vec![crate::ProcessImage::root("image")])
+        .unwrap();
+      log.save_draft(draft.clone()).wait().unwrap();
+      draft
+    };
+    let id = object_id(text);
+
+    // Another process swaps the draft in and resumes it, consuming the slot.
+    let store = DirStore::open(dir.path()).unwrap();
+    let sandbox = Arc::new(
+      crate::Sandbox::builder()
+        .root(
+          pocket_vfs::MemoryStore::durable(
+            pocket_abi::MountCaps::VERSIONED,
+            store.clone(),
+          )
+          .open(),
+        )
+        .manifests(store.manifests("swap").unwrap())
+        .build()
+        .unwrap(),
+    );
+    let collector = DirStore::open(dir.path()).unwrap();
+    hooks::set_after_leases({
+      let sandbox = Arc::clone(&sandbox);
+      move || {
+        sandbox.swap_in(&draft).unwrap();
+        sandbox.resume(&draft, None).unwrap();
+      }
+    });
+    collector.collect_with_grace(Duration::ZERO).unwrap();
+    assert_eq!(sandbox.drafted().unwrap(), None, "the hook ran");
+    assert!(
+      collector.object(&id).exists(),
+      "the draft's file was collected"
+    );
+    assert_eq!(sandbox.read_file("/swapped.txt").unwrap(), text);
+  }
 
   fn put(store: &DirStore, data: &[u8]) -> SysResult<String> {
     store.put_object(data)

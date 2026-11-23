@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use crate::OutboxEntry;
 use crate::manifest::{
   Draft, FsDraft, Manifest, Manifests, Promotion, Retention, SavedReply, carry,
-  check_filesystem_draft, check_name, check_next, check_parent, fold, random_id,
-  superseded,
+  check_filesystem_draft, check_name, check_next, check_parent, fold, is_listed_name,
+  random_id, superseded,
 };
 use crate::store::Collected;
 use pocket_vfs::Op;
@@ -687,7 +687,7 @@ impl DirStore {
       let Some(context) = entry.file_name().to_str().map(str::to_owned) else {
         continue;
       };
-      if check_context(&context).is_err() || !entry.path().is_dir() {
+      if !is_listed_name(&context) || !entry.path().is_dir() {
         continue;
       }
       let manifests = self.log(&context);
@@ -726,7 +726,7 @@ impl DirStore {
       reachable.tree(self, id, || "staged by a live working tree".to_owned())?;
     }
     for (context, generation) in &leased.generations {
-      if check_context(context).is_err()
+      if !is_listed_name(context)
         || reachable
           .generations
           .contains(&(context.clone(), *generation))
@@ -754,8 +754,10 @@ impl DirStore {
   }
 
   /// The manifest log of `context`, created empty if it's new. A context's
-  /// name is made of letters, digits, `-`, `_` and `.`, and isn't `.` or
-  /// `..`. Each call gives a handle of its own, which records its own
+  /// name is made of lowercase ASCII letters, digits, `-`, `_` and `.`, and
+  /// isn't `.` or `..`; anything else fails with `EINVAL`. Lowercase only, so
+  /// two names can't share one directory on a case-insensitive filesystem.
+  /// Each call gives a handle of its own, which records its own
   /// working-tree base and staged versions for [`collect`](Self::collect).
   pub fn manifests(&self, context: &str) -> SysResult<DirManifests> {
     check_context(context)?;
@@ -1546,7 +1548,7 @@ impl DirManifests {
       let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
         continue;
       };
-      if check_name("handle", &name).is_err() {
+      if !is_listed_name(&name) {
         continue;
       }
       let path = entry.path();
@@ -1583,7 +1585,8 @@ impl DirManifests {
 
   /// Pins `generation` under `name`, in `handles/<name>`, so a prune keeps
   /// it, replacing any generation the name pinned before. Fails with
-  /// `ENOENT` if the log has no such generation.
+  /// `ENOENT` if the log has no such generation, and `EINVAL` if `name`
+  /// isn't a name [`DirStore::manifests`] would take for a context.
   pub fn keep(&self, name: &str, generation: u64) -> SysResult<()> {
     self.keep_alias(name, name, generation).map(drop)
   }
@@ -1802,7 +1805,7 @@ impl DirManifests {
     sync_dir(&self.store.root.join("contexts"))?;
     fs::remove_dir_all(&grave).map_err(|error| SysError::from_io(&grave, &error))?;
     if let Some(parent) = parent
-      && check_context(&parent).is_ok()
+      && is_listed_name(&parent)
     {
       let children = self.store.log(&parent).children_dir();
       remove(&children.join(&self.context))?;
@@ -1877,7 +1880,8 @@ impl DirManifests {
 
   /// A new log named `context`, starting from this one's head with its outbox
   /// cleared, that remembers it was forked from here. Fails with `EEXIST` if
-  /// the context already exists.
+  /// the context already exists, and `EINVAL` if `context` isn't a name
+  /// [`DirStore::manifests`] takes.
   pub fn fork(&self, context: &str) -> SysResult<Self> {
     let head = self.current()?;
     self.seed(context, head)

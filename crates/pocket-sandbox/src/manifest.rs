@@ -644,22 +644,37 @@ impl Retention {
   }
 }
 
-/// Checks that `name` can name a context or a handle: letters, digits, '-',
-/// '_' and '.', and not `.` or `..`, so it's safe as a file name.
+/// Checks that `name` can name a context or a handle: lowercase ASCII
+/// letters, digits, '-', '_' and '.', and not `.` or `..`, so it's safe as a
+/// file name. Names are lowercase so two that differ only in case can't open
+/// one file on a case-insensitive filesystem (APFS, NTFS, casefolded ext4),
+/// where they would otherwise share a context's data while its leases, which
+/// compare names exactly, tell them apart.
 pub(crate) fn check_name(what: &str, name: &str) -> SysResult<()> {
-  let valid = !name.is_empty()
-    && name != "."
-    && name != ".."
-    && name
-      .bytes()
-      .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
-  if valid {
+  if is_name(name, |byte| byte.is_ascii_lowercase()) {
     Ok(())
   } else {
     Err(SysError::invalid(format!(
-      "{name:?} is not a {what} name: use letters, digits, '-', '_' and '.'"
+      "{name:?} is not a {what} name: use lowercase letters, digits, '-', '_' and '.'"
     )))
   }
+}
+
+/// Whether `name`, found on disk, may be a context or handle some store
+/// made, counting the mixed-case names stores accepted before
+/// [`check_name`] required lowercase, so collections and prunes still count
+/// what those name as live.
+pub(crate) fn is_listed_name(name: &str) -> bool {
+  is_name(name, |byte| byte.is_ascii_alphabetic())
+}
+
+fn is_name(name: &str, letter: impl Fn(u8) -> bool) -> bool {
+  !name.is_empty()
+    && name != "."
+    && name != ".."
+    && name.bytes().all(|byte| {
+      letter(byte) || byte.is_ascii_digit() || matches!(byte, b'-' | b'_' | b'.')
+    })
 }
 
 /// Folds the effects of each manifest in `dropped` into the next one kept,
@@ -918,7 +933,9 @@ impl MemoryManifests {
 
   /// Pins `generation` under `name`, so a prune keeps it, replacing any
   /// generation the name pinned before. Fails with `ENOENT` if the log has
-  /// no such generation.
+  /// no such generation, and `EINVAL` unless `name` is lowercase ASCII
+  /// letters, digits, `-`, `_` and `.`, and not `.` or `..`, as a
+  /// [`DirManifests`](crate::DirManifests) handle must be.
   pub fn keep(&self, name: &str, generation: u64) -> SysResult<()> {
     self.keep_alias(name, name, generation).map(drop)
   }

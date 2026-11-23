@@ -242,8 +242,17 @@ impl Drop for Charge {
 impl Pending {
   /// Refuses a call that would take this process past `limits`: one more
   /// call in flight than it may have, or more guest data than it may keep
-  /// (see [`Limits::call_bytes`]).
-  fn admit(&self, request: &Request, limits: &Limits) -> SysResult<()> {
+  /// (see [`Limits::call_bytes`]). It also refuses a `call` id that's still in
+  /// flight, held ones included: the id names one request until its reply is
+  /// delivered, so a second submit can't replace a request the host already
+  /// reviewed, or run outside the count.
+  fn admit(&self, call: CallId, request: &Request, limits: &Limits) -> SysResult<()> {
+    if self.calls.contains_key(&call) {
+      return Err(SysError::new(
+        Errno::Ebusy,
+        format!("call {call} is already in flight: wait for its reply"),
+      ));
+    }
     if self.calls.len() >= limits.calls {
       return Err(SysError::again(format!(
         "{} calls are already in flight: wait for some to finish",
@@ -1532,7 +1541,7 @@ impl Kernel for Process {
       return Some(Err(error));
     }
     let limits = &self.inner.world.limits;
-    if let Err(error) = lock(&self.inner.pending).admit(&request, limits) {
+    if let Err(error) = lock(&self.inner.pending).admit(call, &request, limits) {
       return Some(Err(error));
     }
     match self.verdict(&request) {

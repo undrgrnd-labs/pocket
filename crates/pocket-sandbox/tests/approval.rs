@@ -272,3 +272,34 @@ fn releasing_for_a_process_that_has_finished_is_esrch() {
     .expect_err("no such process");
   assert_eq!(error.errno, Errno::Esrch);
 }
+
+#[test]
+fn a_held_call_cannot_be_replaced_by_submitting_its_id_again() {
+  let messages = Messages::default();
+  let sandbox = sandbox(
+    &messages,
+    &MemoryManifests::default(),
+    &MemoryStore::default(),
+  );
+  let post = |text: &str| Request::Call {
+    name: "messages.post".to_owned(),
+    arguments: json!({ "text": text }),
+    effect: None,
+  };
+  assert_eq!(sandbox.root().submit(5, post("hello")), None);
+  let held = sandbox.held();
+  assert_eq!(held.len(), 1);
+
+  let error = sandbox
+    .root()
+    .submit(5, post("something else"))
+    .expect("answered at once")
+    .expect_err("refused");
+  assert_eq!(error.errno, Errno::Ebusy);
+  assert_eq!(sandbox.held(), held);
+
+  sandbox.release(held[0].pid, held[0].call).expect("release");
+  let completions = sandbox.root().wait(None);
+  assert_eq!(completions[0].id, 5);
+  assert_eq!(messages.posted(), [json!({ "text": "hello" })]);
+}

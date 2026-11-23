@@ -51,6 +51,14 @@ jobs:
         with:
           name: clippy
 
+      # rquickjs-sys downloads a wasi-sdk with no checksum unless WASI_SDK names
+      # one. pocket-wasmtime's build script sets it for the engine build; the
+      # wasm32-wasip1 clippy below runs rquickjs-sys's build script directly.
+      - name: Install the verified wasi-sdk
+        run: |
+          sdk=$(scripts/wasi-sdk.sh)
+          echo "WASI_SDK=$sdk" >> "$GITHUB_ENV"
+
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # pocket-quickjs is empty on the host, so lint the engine on its own target.
       - run: cargo clippy -p pocket-quickjs --target wasm32-wasip1 -- -D warnings

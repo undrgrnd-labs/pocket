@@ -12,7 +12,7 @@ use pocket_abi::{
   DirEntry, Errno, Kind, RemoveKind, RenameMode, SysError, SysResult, TimeSet, Timestamp,
   block_on,
 };
-use pocket_vfs::{Attr, BlobFs, Blobs, FileSystem, NodeId, Op};
+use pocket_vfs::{Attr, BlobFs, Blobs, FileSystem, MemoryBudget, NodeId, Op};
 
 fn wait<T: Send + 'static>(op: Op<T>) -> SysResult<T> {
   block_on(op.into_future())
@@ -28,9 +28,11 @@ struct Store {
   objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
   gets: Arc<AtomicUsize>,
   puts: Arc<AtomicUsize>,
+  ranges_read: Arc<AtomicUsize>,
   fail_puts: Arc<AtomicBool>,
   deletes: bool,
   lists: bool,
+  ranges: bool,
 }
 
 impl Store {
@@ -39,9 +41,19 @@ impl Store {
       objects: Arc::default(),
       gets: Arc::default(),
       puts: Arc::default(),
+      ranges_read: Arc::default(),
       fail_puts: Arc::default(),
       deletes,
       lists,
+      ranges: false,
+    }
+  }
+
+  /// One that does everything, and reads ranges too.
+  fn ranged() -> Self {
+    Self {
+      ranges: true,
+      ..Self::full()
     }
   }
 
@@ -78,6 +90,10 @@ impl Store {
   fn puts(&self) -> usize {
     self.puts.load(Ordering::Relaxed)
   }
+
+  fn ranges_read(&self) -> usize {
+    self.ranges_read.load(Ordering::Relaxed)
+  }
 }
 
 impl Blobs for Store {
@@ -93,6 +109,20 @@ impl Blobs for Store {
     self.puts.fetch_add(1, Ordering::Relaxed);
     self.objects.lock().unwrap().insert(key.into(), data);
     Op::ok(())
+  }
+
+  fn ranges(&self) -> bool {
+    self.ranges
+  }
+
+  fn get_range(&self, key: &str, offset: u64, len: u32) -> Op<Option<(Vec<u8>, u64)>> {
+    assert!(self.ranges, "a range read from a store that can't");
+    self.ranges_read.fetch_add(1, Ordering::Relaxed);
+    Op::ok(self.object(key).map(|data| {
+      let start = usize::try_from(offset).unwrap().min(data.len());
+      let end = (start + len as usize).min(data.len());
+      (data[start..end].to_vec(), data.len() as u64)
+    }))
   }
 
   fn deletes(&self) -> bool {
@@ -648,4 +678,174 @@ fn the_filesystem_is_blocking_only_when_the_store_is() {
   }
   assert!(!BlobFs::new(Store::full()).blocking());
   assert!(BlobFs::new(Slow(Store::full())).blocking());
+}
+
+fn resize(size: u64) -> Attr {
+  Attr {
+    size: Some(size),
+    ..Attr::default()
+  }
+}
+
+#[test]
+fn an_object_cannot_grow_past_the_mount_limit() {
+  let store = Store::full();
+  let fs = BlobFs::new(store.clone()).with_max_object_size(1024);
+  let node = create_file(&fs, fs.root(), "f", b"abc");
+  let puts = store.puts();
+  assert_eq!(errno(wait(fs.setattr(node, resize(1025)))), Errno::Efbig);
+  assert_eq!(errno(wait(fs.write(node, 1024, vec![1]))), Errno::Efbig);
+  assert_eq!(errno(wait(fs.write(node, 1000, vec![1; 25]))), Errno::Efbig);
+  assert_eq!(errno(wait(fs.append(node, vec![1; 1022]))), Errno::Efbig);
+  assert_eq!(
+    errno(wait(fs.replace(fs.root(), "g", &[0; 1025], 0o644))),
+    Errno::Efbig
+  );
+  assert_eq!(store.puts(), puts, "nothing reached the store");
+  assert_eq!(read_all(&fs, node), b"abc");
+
+  // Up to the limit is fine.
+  wait(fs.setattr(node, resize(1024))).unwrap();
+  assert_eq!(store.object("f").unwrap().len(), 1024);
+}
+
+#[test]
+fn the_default_object_limit_is_well_below_the_file_size_limit() {
+  let store = Store::full();
+  let fs = BlobFs::new(store.clone());
+  let node = create_file(&fs, fs.root(), "f", b"");
+  assert_eq!(
+    errno(wait(fs.setattr(node, resize(BlobFs::MAX_OBJECT + 1)))),
+    Errno::Efbig
+  );
+  assert_eq!(
+    errno(wait(fs.write(node, BlobFs::MAX_OBJECT, vec![1]))),
+    Errno::Efbig
+  );
+  assert_eq!(store.object("f").unwrap(), b"");
+}
+
+#[test]
+fn cached_objects_stay_within_the_budget_and_the_least_recently_used_goes_first() {
+  let store = Store::full();
+  for name in ["a", "b", "c"] {
+    store.seed(name, &[7; 1000]);
+  }
+  let budget = MemoryBudget::new(2500);
+  let fs = BlobFs::new(store.clone()).with_memory_budget(budget.clone());
+  let root = fs.root();
+  let a = wait(fs.lookup(root, "a")).unwrap();
+  let b = wait(fs.lookup(root, "b")).unwrap();
+  // Reading a makes b the least recently used.
+  wait(fs.read(a, 0, 1)).unwrap();
+  let c = wait(fs.lookup(root, "c")).unwrap();
+  assert_eq!(budget.used(), 2000);
+  let gets = store.gets();
+  wait(fs.read(a, 0, 1)).unwrap();
+  wait(fs.read(c, 0, 1)).unwrap();
+  assert_eq!(store.gets(), gets, "a and c are still cached");
+  wait(fs.read(b, 0, 1)).unwrap();
+  assert_eq!(store.gets(), gets + 1, "b was dropped");
+  assert!(budget.used() <= 2500);
+
+  // Sizes are still known without the contents.
+  assert_eq!(wait(fs.getattr(a)).unwrap().size, 1000);
+  for name in ["a", "b", "c"] {
+    wait(fs.unlink(root, name, RemoveKind::File)).unwrap();
+  }
+  assert_eq!(budget.used(), 0, "unlinking frees what was cached");
+}
+
+#[test]
+fn a_change_that_needs_more_than_the_budget_fails_with_edquot() {
+  let store = Store::full();
+  let budget = MemoryBudget::new(1000);
+  let fs = BlobFs::new(store.clone())
+    .with_memory_budget(budget.clone())
+    .with_max_object_size(1 << 20);
+  let node = create_file(&fs, fs.root(), "f", b"small");
+  assert_eq!(errno(wait(fs.write(node, 0, vec![1; 2000]))), Errno::Edquot);
+  assert_eq!(errno(wait(fs.setattr(node, resize(5000)))), Errno::Edquot);
+  assert_eq!(store.object("f").unwrap(), b"small");
+  assert_eq!(read_all(&fs, node), b"small");
+  assert!(budget.used() <= 1000);
+
+  // An object too large for the budget can still be read; it just isn't
+  // cached.
+  store.seed("big", &[3; 5000]);
+  let big = wait(fs.lookup(fs.root(), "big")).unwrap();
+  assert_eq!(wait(fs.read(big, 4990, 100)).unwrap(), [3; 10]);
+  assert!(budget.used() <= 1000);
+}
+
+#[test]
+fn a_store_that_reads_ranges_serves_reads_without_loading_whole_objects() {
+  let store = Store::ranged();
+  store.seed("big", &vec![5; 100_000]);
+  let budget = MemoryBudget::new(1 << 20);
+  let fs = BlobFs::new(store.clone()).with_memory_budget(budget.clone());
+  let node = wait(fs.lookup(fs.root(), "big")).unwrap();
+  assert_eq!(wait(fs.getattr(node)).unwrap().size, 100_000);
+  assert_eq!(wait(fs.read(node, 99_990, 100)).unwrap(), [5; 10]);
+  assert_eq!(wait(fs.read(node, 1 << 40, 100)).unwrap(), b"");
+  assert_eq!(store.gets(), 0);
+  assert_eq!(store.ranges_read(), 3);
+  assert_eq!(budget.used(), 0, "nothing was cached");
+}
+
+#[test]
+fn renaming_a_file_onto_itself_keeps_it() {
+  let store = Store::full();
+  let fs = BlobFs::new(store.clone());
+  let root = fs.root();
+  let node = create_file(&fs, root, "f", b"kept");
+  wait(fs.rename((root, "f"), (root, "f"), RenameMode::Replace)).unwrap();
+  assert_eq!(store.object("f").unwrap(), b"kept");
+  assert_eq!(read_all(&fs, node), b"kept");
+  assert_eq!(
+    errno(wait(fs.rename(
+      (root, "f"),
+      (root, "f"),
+      RenameMode::NoReplace
+    ))),
+    Errno::Eexist
+  );
+  assert_eq!(
+    errno(wait(fs.rename(
+      (root, "x"),
+      (root, "x"),
+      RenameMode::Replace
+    ))),
+    Errno::Enoent
+  );
+}
+
+#[test]
+fn a_rename_that_must_not_replace_sees_objects_this_mount_has_not_looked_up() {
+  let store = Store::full();
+  store.seed("g", b"theirs");
+  let fs = BlobFs::new(store.clone());
+  let root = fs.root();
+  create_file(&fs, root, "f", b"mine");
+  assert_eq!(
+    errno(wait(fs.rename(
+      (root, "f"),
+      (root, "g"),
+      RenameMode::NoReplace
+    ))),
+    Errno::Eexist
+  );
+  assert_eq!(store.object("g").unwrap(), b"theirs");
+  assert_eq!(store.object("f").unwrap(), b"mine");
+}
+
+#[test]
+fn readdir_with_a_limit_of_zero_returns_one_entry() {
+  let store = Store::full();
+  store.seed("a", b"");
+  store.seed("b", b"");
+  let fs = BlobFs::new(store);
+  let (entries, next) = wait(fs.readdir(fs.root(), None, 0)).unwrap();
+  assert_eq!(names(&entries), ["a"]);
+  assert_eq!(next.as_deref(), Some("a"));
 }

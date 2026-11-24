@@ -663,7 +663,8 @@ pub(crate) fn check_name(what: &str, name: &str) -> SysResult<()> {
 /// Whether `name`, found on disk, may be a context or handle some store
 /// made, counting the mixed-case names stores accepted before
 /// [`check_name`] required lowercase, so collections and prunes still count
-/// what those name as live.
+/// what those name as live. Only DirStore lists names from disk.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 pub(crate) fn is_listed_name(name: &str) -> bool {
   is_name(name, |byte| byte.is_ascii_alphabetic())
 }

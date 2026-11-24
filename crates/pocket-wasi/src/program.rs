@@ -118,6 +118,10 @@ fn engine() -> Result<Engine, Error> {
     .get_or_init(|| {
       let mut config = Config::new();
       config.consume_fuel(true);
+      // A trap's backtrace walks every frame on every fiber below it, so a
+      // module that nests calls between the host and wasm makes each trap
+      // cost more than the last. Errors name their cause without one.
+      config.wasm_backtrace_max_frames(None);
       Engine::new(&config).map_err(Error::host)
     })
     .clone()
@@ -369,7 +373,7 @@ async fn run(
     let stopped = match result {
       Ok(()) => {
         match instance.get_typed_func::<(), ()>(&mut store, "asyncify_stop_unwind") {
-          Ok(stop) => stop.call_async(&mut store, ()).await,
+          Ok(stop) => crate::control(&mut store, &stop, ()).await,
           Err(error) => Err(error),
         }
       }
@@ -427,10 +431,8 @@ async fn rewind(store: &mut Store<Process>, instance: &Instance) -> wasmtime::Re
     ));
   };
   checkpoint.phase = Phase::Rewinding;
-  instance
-    .get_typed_func::<i32, ()>(&mut *store, "asyncify_start_rewind")?
-    .call_async(&mut *store, buffer.start.cast_signed())
-    .await
+  let start = instance.get_typed_func::<i32, ()>(&mut *store, "asyncify_start_rewind")?;
+  crate::control(&mut *store, &start, buffer.start.cast_signed()).await
 }
 
 /// The exports a module needs before a process blocked in an import can be

@@ -408,3 +408,90 @@ fn a_large_library_reply_remains_a_byte_array() {
   );
   assert_eq!(output, "[true,1048576,true]");
 }
+
+/// Instructions that call `block` with an empty request, which the host
+/// answers with an error it puts in the library's memory, through its
+/// `alloc`.
+fn call_block() -> Vec<Instruction<'static>> {
+  vec![
+    Instruction::I32Const(0),
+    Instruction::I32Const(0),
+    Instruction::I32Const(0),
+    Instruction::I32Const(0),
+    Instruction::Call(0),
+    Instruction::Drop,
+  ]
+}
+
+/// Runs `source` on both kinds of runner, expecting it to trap, and returns
+/// the two errors.
+fn trap_on_both(library: impl Fn() -> Library, source: &str) -> [String; 2] {
+  let sandbox = sandbox(library());
+  let mut runner = WasmRunner::new(Box::new(sandbox.root())).expect("runner");
+  let plain = runner.start(source).expect_err("a trap").to_string();
+
+  let sandbox = self::sandbox(library());
+  let mut runner =
+    WasmRunner::sliced(Box::new(sandbox.root()), Limits::default(), 1_000_000)
+      .expect("runner");
+  runner.launch(source).expect("launch");
+  let mut slice = runner.slice(Vec::new());
+  let sliced = loop {
+    match slice {
+      WasmSlice::Suspended(ticking) | WasmSlice::Blocked(ticking) => {
+        slice = ticking.resume();
+      }
+      WasmSlice::Done(_, result) => break result.expect_err("a trap").to_string(),
+    }
+  };
+  [plain, sliced]
+}
+
+/// Two imports deep, the engine's `invoke` and then the library's `block`,
+/// which calls back into the library's `alloc`, is as deep as a
+/// well-formed library goes, and works.
+#[test]
+fn a_library_may_block_while_it_is_invoked() {
+  let library = || {
+    let mut invoke = call_block();
+    invoke.extend(Parts::default().invoke);
+    Parts {
+      // 1 KiB for each byte asked for, so that the reply to `block`, which
+      // is longer, lands past the request, which `invoke` replies with.
+      alloc: vec![
+        Instruction::LocalGet(0),
+        Instruction::I32Const(1024),
+        Instruction::I32Mul,
+      ],
+      invoke,
+      memory_pages: 64,
+      ..Parts::default()
+    }
+    .build()
+  };
+  assert_eq!(run(library(), INVOKE_HI), r#""hi""#);
+  assert_eq!(run_sliced(library(), INVOKE_HI), r#""hi""#);
+}
+
+/// Placing a reply calls the library's `alloc`, so an `alloc` that blocks
+/// would place a reply, which would call `alloc` again, each on a fiber of
+/// its own, until the host ran out of memory. Fuel and the stack limit
+/// don't stop it, so the host refuses the call.
+#[test]
+fn a_library_whose_alloc_blocks_traps_instead_of_recursing() {
+  let library = || {
+    let mut alloc = call_block();
+    alloc.push(Instruction::I32Const(1024));
+    Parts {
+      alloc,
+      ..Parts::default()
+    }
+    .build()
+  };
+  for error in trap_on_both(library, INVOKE_HI) {
+    assert!(
+      error.contains("pocket_v1.block from inside its allocator"),
+      "{error}"
+    );
+  }
+}

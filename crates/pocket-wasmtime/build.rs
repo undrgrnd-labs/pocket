@@ -18,6 +18,11 @@ const PRECOMPILED_ENGINE_PATH_ENV: &str = "POCKET_QUICKJS_PRECOMPILED_ENGINE_PAT
 const ENGINE_DIGEST_PATH_ENV: &str = "POCKET_QUICKJS_ENGINE_DIGEST_PATH";
 const ENGINE_PATH_ENV: &str = "POCKET_QUICKJS_ENGINE_PATH";
 const TARGET_ENV: &str = "POCKET_QUICKJS_TARGET";
+/// Where rquickjs-sys looks for the wasi-sdk it compiles `QuickJS` with. Unset,
+/// it downloads one with no checksum, so the engine build always sets it.
+const WASI_SDK_ENV: &str = "WASI_SDK";
+/// Prints the checksum-verified wasi-sdk, installing it on first use.
+const WASI_SDK_SCRIPT: &str = "scripts/wasi-sdk.sh";
 /// libpocket's own symbols, which the engine exports but its host never uses.
 const LIBPOCKET: [&str; 3] = ["__pocket_v1", "__pocket_chdir", "__pocket_getcwd"];
 
@@ -40,6 +45,7 @@ fn main() -> Result<()> {
     "vendor/llrt_modules",
     "Cargo.lock",
     "Cargo.toml",
+    WASI_SDK_SCRIPT,
   ] {
     println!(
       "cargo::rerun-if-changed={}",
@@ -192,12 +198,65 @@ fn bridge(error: &wasmtime::Error) -> anyhow::Error {
   anyhow::anyhow!("{error:#}")
 }
 
+/// The wasi-sdk the engine's C code (`QuickJS`, via rquickjs-sys) is compiled
+/// with: `WASI_SDK` if the builder set it, else the one `scripts/wasi-sdk.sh`
+/// verifies by SHA-256 and installs (which honours `WASI_SDK_PATH`).
+///
+/// rquickjs-sys downloads its own SDK when `WASI_SDK` is unset, with no
+/// checksum, and runs its clang; this never lets it get that far.
+fn wasi_sdk(workspace_dir: &Path) -> Result<PathBuf> {
+  println!("cargo::rerun-if-env-changed={WASI_SDK_ENV}");
+  println!("cargo::rerun-if-env-changed=WASI_SDK_PATH");
+
+  let sdk = match env::var_os(WASI_SDK_ENV) {
+    Some(sdk) if !sdk.is_empty() => PathBuf::from(sdk),
+    _ => {
+      let script = workspace_dir.join(WASI_SDK_SCRIPT);
+      let output = Command::new("sh")
+        .arg(&script)
+        .current_dir(workspace_dir)
+        .stderr(Stdio::inherit())
+        .output()
+        .with_context(|| format!("failed to run {}", script.display()))?;
+      if !output.status.success() {
+        bail!(
+          "{} exited with {}; the engine needs a verified wasi-sdk. Fix the error \
+           above, or set {WASI_SDK_ENV} to an installed wasi-sdk",
+          script.display(),
+          output.status
+        );
+      }
+      let path = String::from_utf8(output.stdout)
+        .with_context(|| format!("{} printed a non-UTF-8 path", script.display()))?;
+      PathBuf::from(path.trim_end())
+    }
+  };
+
+  if !sdk.join("bin/clang").is_file() || !sdk.join("share/wasi-sysroot").is_dir() {
+    bail!(
+      "{} is not a wasi-sdk (no bin/clang or share/wasi-sysroot); set {WASI_SDK_ENV} to \
+       one, or unset it to use {WASI_SDK_SCRIPT}'s",
+      sdk.display()
+    );
+  }
+  Ok(sdk)
+}
+
 fn build_engine(workspace_dir: &Path) -> Result<PathBuf> {
+  let sdk = wasi_sdk(workspace_dir)?;
   let cargo = env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
   let mut child = Command::new(cargo)
     .current_dir(workspace_dir)
+    .env(WASI_SDK_ENV, &sdk)
+    // Opting out of the SDK would compile QuickJS with whatever `cc` finds.
+    .env_remove("RQUICKJS_SYS_NO_WASI_SDK")
     .args([
       "build",
+      // Build from exactly the versions in Cargo.lock, never a fresh
+      // resolution. Building this workspace, the outer cargo has already
+      // brought the lockfile up to date; as a git dependency, it is the
+      // committed one.
+      "--locked",
       "-p",
       ENGINE_PACKAGE,
       "--target",

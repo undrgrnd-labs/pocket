@@ -11,6 +11,11 @@ use pocket_vfs::{Attr, FILE_READ_CHUNK};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+/// The most one `Read` returns, so that the length a guest asks for doesn't
+/// decide how much the host allocates. A read may return less than asked
+/// anyway, and a guest that wants more reads again.
+pub(crate) const MAX_READ: u32 = FILE_READ_CHUNK;
+
 impl Inner {
   pub(super) fn unlocked(&self) -> SysResult<()> {
     for file in self.state().fds.values() {
@@ -429,14 +434,26 @@ impl Inner {
     to: &str,
     no_replace: bool,
   ) -> SysResult<()> {
-    let bytes = self.read_all(source, metadata.size).await?;
+    // The file goes across a chunk at a time, so the host holds one chunk
+    // however big the file is. The first is read before the destination is
+    // opened and truncated, and a destination that is the source itself
+    // isn't written at all.
+    let fs = self.world.vfs.fs(source);
+    let mut chunk = fs.read(source.node, 0, FILE_READ_CHUNK).await?;
     let flags = OpenFlags {
       exclusive: no_replace,
       ..OpenFlags::create_truncate()
     };
     let (destination, _) = self.open_node(base, to, flags, metadata.mode).await?;
-    self.truncate_open(destination, flags).await?;
-    self.write_all(destination, 0, bytes).await?;
+    let existing = self.world.vfs.stat(destination).await?;
+    if (existing.dev, existing.ino) != (metadata.dev, metadata.ino) {
+      self.truncate_open(destination, flags).await?;
+      let mut offset = 0;
+      while !chunk.is_empty() {
+        offset += self.write_all(destination, offset, chunk).await?;
+        chunk = fs.read(source.node, offset, FILE_READ_CHUNK).await?;
+      }
+    }
     self
       .world
       .vfs
@@ -516,6 +533,7 @@ impl Inner {
     offset: Option<u64>,
     len: u32,
   ) -> SysResult<Reply> {
+    let len = len.min(MAX_READ);
     let file = self.file(fd)?;
     let (target, position, readable) = {
       let file = lock(&file);

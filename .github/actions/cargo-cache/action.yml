@@ -35,13 +35,14 @@ runs:
     # The key carries the exact rustc. rust-toolchain.toml pins one version,
     # but a job can override it (the msrv job does), and a toolchain change
     # rebuilds everything, so it must not restore under the old key and then
-    # never save. v4 marks the pruned layout.
+    # never save. v5 marks the pruned layout, with libquickjs built by
+    # scripts/wasi-sdk.sh's SDK rather than rquickjs-sys's own download.
     - name: Compute the cache key
       id: key
       shell: bash
       run: |
         rustc=$(rustc -vV | sha256sum | cut -c1-16)
-        prefix="cargo-${{ inputs.name }}-v4-${{ runner.os }}-$rustc-"
+        prefix="cargo-${{ inputs.name }}-v5-${{ runner.os }}-$rustc-"
         echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
         echo "key=${prefix}${{ hashFiles('Cargo.lock', '.github/scripts/prune-cargo-target.sh') }}" >> "$GITHUB_OUTPUT"
 

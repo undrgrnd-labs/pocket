@@ -1919,3 +1919,87 @@ fn a_successful_pin_survives_concurrent_pruning() {
     }
   }
 }
+
+#[test]
+fn names_that_differ_only_in_case_never_share_a_context() {
+  let dir = tempfile::tempdir().expect("tempdir");
+  let (store, alice, sandbox) = open(dir.path(), "alice");
+  write(&sandbox, "/secret.txt", "alice's key");
+  sandbox.commit().expect("commit");
+
+  // On a case-insensitive filesystem each of these would reach alice's
+  // directory, under a name her leases don't match.
+  for name in ["ALICE", "Alice", "alicE"] {
+    assert_eq!(
+      store.manifests(name).expect_err("mixed case").errno,
+      Errno::Einval,
+      "{name}"
+    );
+    assert_eq!(
+      alice.fork(name).expect_err("mixed case").errno,
+      Errno::Einval,
+      "{name}"
+    );
+  }
+  alice.keep("main", 1).expect("keep");
+  assert_eq!(
+    alice.keep("Main", 1).expect_err("mixed case").errno,
+    Errno::Einval
+  );
+  assert_eq!(
+    alice.release("MAIN").expect_err("mixed case").errno,
+    Errno::Einval
+  );
+  assert_eq!(
+    alice.release_at("Main", 1).expect_err("mixed case").errno,
+    Errno::Einval
+  );
+  let memory = MemoryManifests::new("alice");
+  assert_eq!(
+    memory.keep("Main", 0).expect_err("mixed case").errno,
+    Errno::Einval
+  );
+
+  assert_eq!(alice.generations().expect("generations"), [1]);
+  assert_eq!(read(&sandbox, "/secret.txt").expect("read"), "alice's key");
+}
+
+#[test]
+fn mixed_case_names_a_store_made_before_lowercase_still_keep_their_data() {
+  let dir = tempfile::tempdir().expect("tempdir");
+  let (_, log, sandbox) = open(dir.path(), "legacy");
+  write(&sandbox, "/notes.txt", "one");
+  sandbox.commit().expect("commit");
+  write(&sandbox, "/notes.txt", "two");
+  sandbox.commit().expect("commit");
+  log.keep("milestone", 1).expect("keep");
+  drop((log, sandbox));
+  let objects_before = objects(dir.path());
+  // Stand-ins for names an older store accepted.
+  let handles = dir.path().join("contexts/legacy/handles");
+  std::fs::rename(handles.join("milestone"), handles.join("Milestone")).expect("rename");
+  let contexts = dir.path().join("contexts");
+  std::fs::rename(contexts.join("legacy"), contexts.join("Legacy")).expect("rename");
+
+  let store = DirStore::open(dir.path()).expect("store");
+  age(dir.path());
+  store.collect_with_grace(NOW).expect("collect");
+  assert_eq!(objects(dir.path()), objects_before);
+
+  // Copied back under a name the store takes, the old handle still pins
+  // generation 1 through a prune.
+  std::fs::rename(contexts.join("Legacy"), contexts.join("legacy")).expect("rename");
+  let log = store.manifests("legacy").expect("manifests");
+  assert_eq!(
+    log
+      .handles()
+      .expect("handles")
+      .into_iter()
+      .collect::<Vec<_>>(),
+    [("Milestone".to_owned(), 1)]
+  );
+  log
+    .prune(pocket_sandbox::Retention::last(0))
+    .expect("prune");
+  assert_eq!(log.generations().expect("generations"), [1, 2]);
+}

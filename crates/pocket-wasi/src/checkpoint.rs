@@ -136,6 +136,18 @@ pub(crate) struct Checkpoint {
   /// The fuel set aside while an unwind runs on [`UNWIND_FUEL`], given back
   /// once it's out of `_start`.
   pub(crate) unwind_reserve: u64,
+  /// Set while one of Asyncify's control exports runs. Binaryen's only move
+  /// the stack in and out of the buffer, so a module whose control calls an
+  /// import isn't Binaryen's, and the import traps; see
+  /// [`control`](crate::control).
+  pub(crate) control: bool,
+  /// Set while an import runs. The only wasm an import calls is a control
+  /// export, which may not call imports, so an import that finds this set
+  /// was reached from inside another import, and traps. Wasmtime runs each
+  /// call into wasm from the host on a fiber of its own, with a fresh stack
+  /// limit, so nothing else would stop a module that recursed this way from
+  /// nesting fibers until the host ran out of memory.
+  pub(crate) in_import: bool,
 }
 
 impl Checkpoint {

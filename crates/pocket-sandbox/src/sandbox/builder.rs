@@ -307,10 +307,13 @@ impl Builder {
       let clock = runtime_clock.function();
       Arc::new(move || clock(Clock::Realtime))
     };
+    // Every blocking mount of this sandbox takes its turn in the one share
+    // of the threads that all sandboxes run on.
+    let pool = BlockingPool::shared().limited(self.limits.blocking);
     let offload = |fs: Arc<dyn Txn>| -> Arc<dyn Txn> {
       fs.set_clock(Arc::clone(&realtime));
       if fs.blocking() {
-        Arc::new(Offload::shared(fs, BlockingPool::shared().clone()))
+        Arc::new(Offload::shared(fs, pool.clone()))
       } else {
         fs
       }

@@ -166,6 +166,14 @@ impl Inner {
         if metadata.kind == Kind::Directory {
           return Err(SysError::is_directory(&path.path));
         }
+        // A guest reads no more at once than its calls may hold, however
+        // big a sparse file says it is; it can read a larger one in parts.
+        let max = if self.pid == crate::process::HOST {
+          *max
+        } else {
+          let most = self.world.limits.call_bytes as u64;
+          Some(max.map_or(most, |max| max.min(most)))
+        };
         if max.is_some_and(|max| metadata.size > max) {
           return Err(SysError::new(
             Errno::Efbig,

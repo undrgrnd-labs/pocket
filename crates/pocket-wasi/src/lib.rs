@@ -52,7 +52,9 @@ use std::sync::Arc;
 use pocket_abi::preview1::{code, open_root};
 use pocket_abi::{Fd, Gate, Kernel, Kind, RemoveKind, SysResult};
 use serde::{Deserialize, Serialize};
-use wasmtime::{Caller, Extern, Linker, WasmParams};
+use wasmtime::{
+  AsContextMut, Caller, Extern, Linker, TypedFunc, WasmParams, WasmResults,
+};
 
 use crate::checkpoint::{ASYNCIFY_UNWINDING, Checkpoint, Phase, UNWIND_FUEL};
 use crate::guest::{FAULT, Guest, NOSYS};
@@ -210,41 +212,48 @@ macro_rules! imports {
           $name,
           |mut caller: Caller<'_, T>, ($($arg,)*): ($($ty,)*)| {
             Box::new(async move {
-              if caller.data_mut().wasi().0.checkpoint.phase == Phase::Unwinding {
-                // Asyncify's unwind returns straight out of every frame, so
-                // the stack never got to call anything.
-                return Err(wasmtime::Error::msg(
-                  "the module called an import while it should have been unwinding",
-                ));
+              let checkpoint = &mut caller.data_mut().wasi().0.checkpoint;
+              if let Some(why) = reentered(checkpoint) {
+                return Err(wasmtime::Error::msg(why));
               }
-              let rewound = caller.data_mut().wasi().0.checkpoint.rewinding();
-              if rewound {
-                asyncify(&mut caller, "asyncify_stop_rewind", ()).await?;
-              }
-              let Some(memory) = caller.get_export("memory").and_then(Extern::into_memory)
-              else {
-                return Ok(i32::from(FAULT));
-              };
-              let (code, unwind) = {
-                let (memory, data) = memory.data_and_store_mut(&mut caller);
-                let gate = data.gate();
-                let (wasi, kernel) = data.wasi();
-                wasi.checkpoint.enter(rewound);
-                let mut $guest = Guest {
-                  memory,
-                  wasi,
-                  kernel,
-                  gate,
+              checkpoint.in_import = true;
+              let result = async {
+                let rewound = caller.data_mut().wasi().0.checkpoint.rewinding();
+                if rewound {
+                  // Out of `Rewinding` first, so that nothing the stop export
+                  // does is taken for the rewound import's own call.
+                  caller.data_mut().wasi().0.checkpoint.phase = Phase::Running;
+                  asyncify(&mut caller, "asyncify_stop_rewind", ()).await?;
+                }
+                let Some(memory) =
+                  caller.get_export("memory").and_then(Extern::into_memory)
+                else {
+                  return Ok(i32::from(FAULT));
                 };
-                let code = code($body);
-                (code, $guest.wasi.checkpoint.unwinding())
-              };
-              if let Some(buffer) = unwind {
-                start_unwind(&mut caller, buffer.start.cast_signed()).await?;
-                // Asyncify ignores what an unwinding import returns.
-                return Ok(0);
+                let (code, unwind) = {
+                  let (memory, data) = memory.data_and_store_mut(&mut caller);
+                  let gate = data.gate();
+                  let (wasi, kernel) = data.wasi();
+                  wasi.checkpoint.enter(rewound);
+                  let mut $guest = Guest {
+                    memory,
+                    wasi,
+                    kernel,
+                    gate,
+                  };
+                  let code = code($body);
+                  (code, $guest.wasi.checkpoint.unwinding())
+                };
+                if let Some(buffer) = unwind {
+                  start_unwind(&mut caller, buffer.start.cast_signed()).await?;
+                  // Asyncify ignores what an unwinding import returns.
+                  return Ok(0);
+                }
+                Ok(code)
               }
-              Ok(code)
+              .await;
+              caller.data_mut().wasi().0.checkpoint.in_import = false;
+              result
             })
           },
         )?;
@@ -254,11 +263,52 @@ macro_rules! imports {
   };
 }
 
+/// Why an import may not run now, if it may not: the module called it from
+/// where Binaryen's Asyncify never would, which would otherwise let it nest
+/// calls between the host and wasm without limit (see
+/// [`Checkpoint::in_import`]).
+fn reentered(checkpoint: &Checkpoint) -> Option<&'static str> {
+  if checkpoint.phase == Phase::Unwinding {
+    // Asyncify's unwind returns straight out of every frame, so the stack
+    // never gets to call anything.
+    return Some("the module called an import while it should have been unwinding");
+  }
+  if checkpoint.control {
+    return Some("the module called an import from inside one of its Asyncify controls");
+  }
+  if checkpoint.in_import {
+    return Some("the module called an import from inside another import");
+  }
+  None
+}
+
+/// Calls `func`, one of Asyncify's control exports, marking the command as
+/// inside it, so that an import it calls traps.
+pub(crate) async fn control<T, P, R>(
+  mut store: impl AsContextMut<Data = T>,
+  func: &TypedFunc<P, R>,
+  params: P,
+) -> wasmtime::Result<R>
+where
+  T: WasiView + Send + 'static,
+  P: WasmParams + Sync,
+  R: WasmResults + Sync,
+{
+  fn set<T: WasiView + 'static>(mut store: impl AsContextMut<Data = T>, on: bool) {
+    let mut context = store.as_context_mut();
+    context.data_mut().wasi().0.checkpoint.control = on;
+  }
+  set(&mut store, true);
+  let result = func.call_async(&mut store, params).await;
+  set(&mut store, false);
+  result
+}
+
 /// Starts Asyncify's unwind from inside an import, on at most
 /// [`UNWIND_FUEL`]: the rest is set aside until the command is out of
 /// `_start`. A module whose `asyncify_get_state` doesn't then say it's
 /// unwinding fails.
-async fn start_unwind<T: WasiView + Send>(
+async fn start_unwind<T: WasiView + Send + 'static>(
   caller: &mut Caller<'_, T>,
   buffer: i32,
 ) -> wasmtime::Result<()> {
@@ -272,10 +322,8 @@ async fn start_unwind<T: WasiView + Send>(
     .get_export("asyncify_get_state")
     .and_then(Extern::into_func)
   {
-    let state = get_state
-      .typed::<(), i32>(&*caller)?
-      .call_async(&mut *caller, ())
-      .await?;
+    let get_state = get_state.typed::<(), i32>(&*caller)?;
+    let state = control(&mut *caller, &get_state, ()).await?;
     if state != ASYNCIFY_UNWINDING {
       return Err(wasmtime::Error::msg(format!(
         "asyncify_get_state is {state} after asyncify_start_unwind, not \
@@ -287,7 +335,7 @@ async fn start_unwind<T: WasiView + Send>(
 }
 
 /// Calls Asyncify's control export `name` from inside an import.
-async fn asyncify<T: Send, P: WasmParams + Send + Sync>(
+async fn asyncify<T: WasiView + Send + 'static, P: WasmParams + Send + Sync>(
   caller: &mut Caller<'_, T>,
   name: &str,
   params: P,
@@ -295,11 +343,9 @@ async fn asyncify<T: Send, P: WasmParams + Send + Sync>(
   let func = caller
     .get_export(name)
     .and_then(Extern::into_func)
-    .ok_or_else(|| wasmtime::Error::msg(format!("the module does not export {name}")))?;
-  func
-    .typed::<P, ()>(&*caller)?
-    .call_async(caller, params)
-    .await
+    .ok_or_else(|| wasmtime::Error::msg(format!("the module does not export {name}")))?
+    .typed::<P, ()>(&*caller)?;
+  control(caller, &func, params).await
 }
 
 fn fixed<T: WasiView + 'static>(linker: &mut Linker<T>) -> wasmtime::Result<()> {

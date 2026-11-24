@@ -18,6 +18,8 @@ pub struct Limits {
   /// own copy. One call that carries more than this still goes ahead when
   /// the process has nothing else in flight, since it may finish at once; so
   /// the most a process holds is the larger of this and its biggest call.
+  /// It also caps what one guest `ReadFile` returns: a larger file fails
+  /// with `EFBIG`, and the guest can read it in parts instead.
   pub call_bytes: usize,
   /// Processes the sandbox has at once, the root, running children and
   /// children nobody has waited for yet. The host's own context doesn't
@@ -30,6 +32,12 @@ pub struct Limits {
   /// taking the output ([`Sandbox::take_stdout`](crate::Sandbox::take_stdout))
   /// empties the buffer and so makes room.
   pub stdio_bytes: usize,
+  /// Operations on blocking mounts, such as host directories, that the
+  /// sandbox has queued or running on the threads every sandbox shares. One
+  /// past it waits for an earlier one to finish, so a busy sandbox slows
+  /// itself and not the others. An operation keeps its place until its work
+  /// is done, even when the call it was for is canceled.
+  pub blocking: usize,
 }
 
 impl Default for Limits {
@@ -39,6 +47,7 @@ impl Default for Limits {
       call_bytes: 64 << 20,
       processes: 256,
       stdio_bytes: 16 << 20,
+      blocking: 16,
     }
   }
 }

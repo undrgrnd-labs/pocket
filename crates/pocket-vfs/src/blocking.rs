@@ -1,10 +1,13 @@
 use pocket_abi::time::{Duration, Instant};
 use std::any::Any;
 use std::cell::Cell;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::task::{Context, Poll, Waker};
 
 use futures_channel::oneshot;
 use pocket_abi::{
@@ -119,8 +122,13 @@ impl Threads {
   }
 }
 
+/// Where an owner's jobs go: a pool's threads, and the owner's share of
+/// them, if it has one (see [`BlockingPool::limited`]).
 #[derive(Clone)]
-pub struct BlockingPool(Arc<Spawn>);
+pub struct BlockingPool {
+  spawn: Arc<Spawn>,
+  share: Option<Arc<Share>>,
+}
 
 impl fmt::Debug for BlockingPool {
   fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -132,7 +140,11 @@ static SHARED: OnceLock<BlockingPool> = OnceLock::new();
 
 impl BlockingPool {
   pub(crate) fn new<R>(spawn: impl Fn(BlockingJob) -> R + Send + Sync + 'static) -> Self {
-    Self(Arc::new(move |job| drop(spawn(job))))
+    Self::from_spawn(Arc::new(move |job| drop(spawn(job))))
+  }
+
+  fn from_spawn(spawn: Arc<Spawn>) -> Self {
+    Self { spawn, share: None }
   }
 
   /// Runs jobs on the calling thread, as web pools do.
@@ -160,19 +172,46 @@ impl BlockingPool {
       max: max.max(1),
       idle_for,
     });
-    Self(Arc::new(move |job| threads.spawn(job)))
+    Self::from_spawn(Arc::new(move |job| threads.spawn(job)))
   }
 
   pub fn shared() -> &'static Self {
     SHARED.get_or_init(|| Self::bounded(MAX_THREADS, IDLE_FOR))
   }
 
+  /// The same threads, for an owner that may have at most `max` jobs queued
+  /// or running on them at once, so that one owner can't take every thread
+  /// and leave others waiting behind its queue. Clones share the places.
+  ///
+  /// A job keeps its place until it finishes, even once nobody waits for
+  /// its result, so dropping an operation doesn't make room for another
+  /// while its work still runs. An operation past the share does nothing
+  /// until a place is free, and nothing at all if it's dropped first.
+  #[must_use]
+  pub fn limited(&self, max: usize) -> Self {
+    Self {
+      spawn: Arc::clone(&self.spawn),
+      share: Some(Arc::new(Share {
+        max: max.max(1),
+        places: Mutex::default(),
+      })),
+    }
+  }
+
   pub(crate) fn on_pool() -> bool {
     ON_POOL.get()
   }
 
+  /// Runs `job` on the pool. It counts against the owner's share like any
+  /// other job, but never waits for a place: nothing waits for it to start.
   pub fn spawn(&self, job: BlockingJob) {
-    (self.0)(Box::new(move || {
+    let place = self.share.as_ref().map(Share::force);
+    self.start(place, job);
+  }
+
+  fn start(&self, place: Option<Place>, job: BlockingJob) {
+    (self.spawn)(Box::new(move || {
+      let _place = place;
       let _on_pool = OnPool::enter();
       job();
     }));
@@ -185,12 +224,36 @@ impl BlockingPool {
     if Self::on_pool() {
       return Op::Ready(work());
     }
+    let Some(share) = &self.share else {
+      return self.run_in(None, work);
+    };
+    if let Some(place) = share.take() {
+      return self.run_in(Some(place), work);
+    }
+    let (pool, wait) = (self.clone(), share.wait());
+    Op::later(async move {
+      let place = wait.await;
+      pool.run_in(Some(place), work).await
+    })
+  }
+
+  /// Runs `work` in `place`, which it gives back as soon as it finishes,
+  /// whether or not anyone still wants the result.
+  fn run_in<T: Send + 'static>(
+    &self,
+    place: Option<Place>,
+    work: impl FnOnce() -> SysResult<T> + Send + 'static,
+  ) -> Op<T> {
     let (sender, mut receiver) = oneshot::channel();
-    self.spawn(Box::new(move || {
-      let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
-        .unwrap_or_else(|payload| Err(panicked(payload.as_ref())));
-      let _ = sender.send(result);
-    }));
+    self.start(
+      None,
+      Box::new(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+          .unwrap_or_else(|payload| Err(panicked(payload.as_ref())));
+        drop(place);
+        let _ = sender.send(result);
+      }),
+    );
     let until = Instant::now() + WAIT;
     loop {
       match receiver.try_recv() {
@@ -208,6 +271,111 @@ impl BlockingPool {
     work: impl FnOnce() -> Op<T> + Send + 'static,
   ) -> Op<T> {
     self.run(move || work().wait())
+  }
+}
+
+/// An owner's share of a pool's threads: how many places it has, and who
+/// is waiting for one.
+struct Share {
+  max: usize,
+  places: Mutex<Places>,
+}
+
+#[derive(Default)]
+struct Places {
+  taken: usize,
+  next: u64,
+  /// The operations waiting for a place, oldest first.
+  waiting: BTreeMap<u64, Waker>,
+}
+
+impl Share {
+  fn places(&self) -> MutexGuard<'_, Places> {
+    lock(&self.places)
+  }
+
+  /// A place, if one is free and nobody is waiting for it already.
+  fn take(self: &Arc<Self>) -> Option<Place> {
+    let mut places = self.places();
+    if places.taken >= self.max || !places.waiting.is_empty() {
+      return None;
+    }
+    places.taken += 1;
+    Some(Place(Arc::clone(self)))
+  }
+
+  /// A place, past the share if it must be.
+  fn force(self: &Arc<Self>) -> Place {
+    self.places().taken += 1;
+    Place(Arc::clone(self))
+  }
+
+  fn wait(self: &Arc<Self>) -> Wait {
+    Wait {
+      share: Arc::clone(self),
+      ticket: None,
+    }
+  }
+
+  /// Wakes the oldest waiter, now that a place may be free.
+  fn wake_next(mut places: MutexGuard<'_, Places>) {
+    let next = places.waiting.pop_first();
+    drop(places);
+    if let Some((_, waker)) = next {
+      waker.wake();
+    }
+  }
+}
+
+/// A job's place in its owner's share, given back when the job is done.
+struct Place(Arc<Share>);
+
+impl Drop for Place {
+  fn drop(&mut self) {
+    let mut places = self.0.places();
+    places.taken -= 1;
+    Share::wake_next(places);
+  }
+}
+
+/// Waits for a place in a share, in turn with the others waiting.
+struct Wait {
+  share: Arc<Share>,
+  /// Where this waits in `waiting`, once it has polled and found no place.
+  ticket: Option<u64>,
+}
+
+impl Future for Wait {
+  type Output = Place;
+
+  fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Place> {
+    let share = Arc::clone(&self.share);
+    let mut places = share.places();
+    if let Some(ticket) = self.ticket.take() {
+      places.waiting.remove(&ticket);
+    }
+    if places.taken < share.max {
+      places.taken += 1;
+      return Poll::Ready(Place(Arc::clone(&share)));
+    }
+    let ticket = places.next;
+    places.next += 1;
+    places.waiting.insert(ticket, context.waker().clone());
+    self.ticket = Some(ticket);
+    Poll::Pending
+  }
+}
+
+impl Drop for Wait {
+  fn drop(&mut self) {
+    let Some(ticket) = self.ticket else {
+      return;
+    };
+    let mut places = self.share.places();
+    // Woken for a place it won't take now, so the next waiter gets it.
+    if places.waiting.remove(&ticket).is_none() && places.taken < self.share.max {
+      Share::wake_next(places);
+    }
   }
 }
 
@@ -541,7 +709,7 @@ mod tests {
       max: 0,
       idle_for: IDLE_FOR,
     });
-    let pool = BlockingPool(Arc::new(move |job| threads.spawn(job)));
+    let pool = BlockingPool::from_spawn(Arc::new(move |job| threads.spawn(job)));
     let (done, finished) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
       let caller = std::thread::current().id();

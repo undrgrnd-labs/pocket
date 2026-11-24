@@ -44,11 +44,16 @@ for build in "$target"/*/build "$target"/*/*/build "$target"/*/*/*/build; do
   done
 done
 
-# rquickjs-sys downloads the whole WASI SDK (a 108 MB tarball and ~360 MB
-# unpacked) into its build-script output for each wasm32 profile, and needs it
-# only while that build script runs. Cargo doesn't rerun the script when the
-# directory is gone, and if something else makes it rerun it downloads again.
-rm -rf "$target"/*/build/rquickjs-sys/*/out/wasi-sdk "$target"/*/*/build/rquickjs-sys/*/out/wasi-sdk
+# target/toolchains holds the wasi-sdk scripts/wasi-sdk.sh verified and
+# unpacked. pocket-wasmtime's build script needs it on every run (it reruns on
+# every fresh checkout), so the current one stays; any other is a superseded
+# version.
+if [ -d "$target/toolchains" ]; then
+  current=$(basename "$(scripts/wasi-sdk.sh)")
+  for sdk in "$target"/toolchains/*; do
+    [ "${sdk##*/}" = "$current" ] || rm -rf "$sdk"
+  done
+fi
 
 rm -rf "$target/tmp" "$target/nextest"
 rm -f "$keep"

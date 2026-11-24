@@ -302,3 +302,32 @@ fn output_is_bounded_and_taking_it_empties_the_buffer() {
   assert_eq!(sandbox.take_stdout(), b"");
   assert_eq!(sandbox.take_stderr(), b"");
 }
+
+#[test]
+fn a_call_id_in_flight_cannot_be_submitted_again() {
+  let sandbox = Sandbox::builder()
+    .limits(Limits {
+      calls: 4,
+      ..Limits::default()
+    })
+    .build()
+    .expect("sandbox");
+  let mut root = sandbox.root();
+  let (reader, _writer) = pipe(&mut root);
+  assert!(root.submit(10, read(reader)).is_none());
+  for _ in 0..100 {
+    assert_eq!(errno(root.submit(10, read(reader))), Errno::Ebusy);
+  }
+  assert_eq!(root.in_flight().len(), 1);
+
+  // The id is free again once its reply is taken.
+  assert!(matches!(
+    root.submit(11, Request::Cancel { call: 10 }),
+    Some(Ok(Reply::Unit))
+  ));
+  let replies = root.wait(None);
+  assert_eq!(replies.len(), 1);
+  assert_eq!(replies[0].id, 10);
+  assert_eq!(root.in_flight().len(), 0);
+  assert!(root.submit(10, read(reader)).is_none());
+}

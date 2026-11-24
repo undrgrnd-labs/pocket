@@ -1900,6 +1900,15 @@ impl Inner {
   }
 
   fn refused(&self, request: &Request) -> Option<SysError> {
+    // What a request carries can end up in a manifest or a draft, which must
+    // read back: see `MAX_NESTING`.
+    if request.nesting() > pocket_abi::buffers::MAX_NESTING {
+      return Some(SysError::invalid(format!(
+        "{} nests JSON more than {} levels deep",
+        request.name(),
+        pocket_abi::buffers::MAX_NESTING
+      )));
+    }
     (self.cut.cutoff() == Some(Cutoff::All) && !survives(request))
       .then(|| canceled(request.name()))
   }

@@ -67,6 +67,57 @@ pub fn decode<T: DeserializeOwned>(
   value
 }
 
+/// The deepest a guest's request may nest JSON arrays and objects, counting
+/// the request's own. Whatever the sandbox records of a request, such as a
+/// tool call's arguments, sits a few levels deeper inside a manifest or a
+/// draft, and `serde_json` won't read anything nested past 128, so this
+/// leaves plenty of room.
+pub const MAX_NESTING: usize = 64;
+
+/// How deeply `json` nests arrays and objects: 0 for a scalar, 1 for `[]`.
+/// It counts brackets outside strings and doesn't check that `json` is
+/// valid, so it's for refusing a header before it's parsed.
+pub fn nesting(json: &[u8]) -> usize {
+  let (mut depth, mut deepest) = (0_usize, 0_usize);
+  let (mut string, mut escaped) = (false, false);
+  for &byte in json {
+    if string {
+      if escaped {
+        escaped = false;
+      } else if byte == b'\\' {
+        escaped = true;
+      } else if byte == b'"' {
+        string = false;
+      }
+      continue;
+    }
+    match byte {
+      b'"' => string = true,
+      b'[' | b'{' => {
+        depth += 1;
+        deepest = deepest.max(depth);
+      }
+      b']' | b'}' => depth = depth.saturating_sub(1),
+      _ => {}
+    }
+  }
+  deepest
+}
+
+/// [`decode`] for a header a guest wrote: one that nests deeper than
+/// [`MAX_NESTING`] is refused before it's parsed.
+pub fn decode_guest<T: DeserializeOwned>(
+  header: &[u8],
+  buffers: Vec<Vec<u8>>,
+) -> serde_json::Result<T> {
+  if nesting(header) > MAX_NESTING {
+    return Err(de::Error::custom(format!(
+      "a request nests JSON more than {MAX_NESTING} levels deep"
+    )));
+  }
+  decode(header, buffers)
+}
+
 pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
   let index = SCOPE.with_borrow_mut(|slot| match slot {
     Some(Scope::Encoding(buffers)) => {
@@ -140,8 +191,40 @@ impl<'de> Visitor<'de> for Bytes {
 
 #[cfg(test)]
 mod tests {
-  use super::decode;
+  use super::{MAX_NESTING, decode, decode_guest, nesting};
   use crate::Request;
+
+  fn call(depth: usize) -> String {
+    format!(
+      r#"{{"op":"call","name":"t","arguments":{}{}}}"#,
+      "[".repeat(depth),
+      "]".repeat(depth)
+    )
+  }
+
+  #[test]
+  fn nesting_counts_brackets_outside_strings() {
+    assert_eq!(nesting(b"1"), 0);
+    assert_eq!(nesting(b"[]"), 1);
+    assert_eq!(nesting(br#"{"a":[{"b":[]}],"c":{}}"#), 4);
+    assert_eq!(nesting(br#"["[[[{{\"]]"]"#), 1);
+    assert_eq!(nesting(br#"["\\",[1]]"#), 2);
+    let value: serde_json::Value =
+      serde_json::from_str(r#"{"a":[{"b":[]}],"c":{}}"#).expect("json");
+    assert_eq!(crate::json_nesting(&value), 4);
+    assert_eq!(crate::json_nesting(&serde_json::Value::Null), 0);
+  }
+
+  #[test]
+  fn guest_headers_nested_too_deep_are_refused() {
+    let fits = call(MAX_NESTING - 1);
+    assert!(decode_guest::<Request>(fits.as_bytes(), Vec::new()).is_ok());
+    let deep = call(MAX_NESTING);
+    assert!(decode::<Request>(deep.as_bytes(), Vec::new()).is_ok());
+    let error =
+      decode_guest::<Request>(deep.as_bytes(), Vec::new()).expect_err("refused");
+    assert!(error.to_string().contains("levels deep"), "{error}");
+  }
 
   fn write(data: Vec<u8>) -> Request {
     Request::Write {

@@ -47,6 +47,13 @@ pub struct Limits {
   /// itself and not the others. An operation keeps its place until its work
   /// is done, even when the call it was for is canceled.
   pub blocking: usize,
+  /// Bytes of files that were deleted while still open that one checkpoint
+  /// or draft may carry. Such a file has no name to commit it under, so a
+  /// checkpoint or draft copies its contents into the manifest or draft
+  /// itself, and holds them in memory while it does. Past this the
+  /// checkpoint or draft fails with `EFBIG`, however large the files say
+  /// they are, until the guest closes them.
+  pub orphan_bytes: usize,
 }
 
 impl Default for Limits {
@@ -57,6 +64,7 @@ impl Default for Limits {
       processes: 256,
       stdio_bytes: 16 << 20,
       blocking: 16,
+      orphan_bytes: 64 << 20,
     }
   }
 }

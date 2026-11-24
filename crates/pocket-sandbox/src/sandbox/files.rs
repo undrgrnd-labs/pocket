@@ -141,10 +141,6 @@ impl Inner {
     }
   }
 
-  pub(super) async fn read_all(&self, loc: Loc, size: u64) -> SysResult<Vec<u8>> {
-    self.read_up_to(loc, size, usize::MAX).await
-  }
-
   /// Reads the whole of `loc`, failing with `EFBIG` as soon as it holds more
   /// than `max` bytes, however big its reported `size` said it was.
   pub(super) async fn read_up_to(

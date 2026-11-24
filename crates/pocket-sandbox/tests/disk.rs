@@ -3,7 +3,7 @@ use std::path::Path;
 use pocket_abi::{Errno, MountCaps, Reply, Request, SysResult};
 use pocket_sandbox::{
   DirManifests, DirStore, FsDraft, Manifest, Manifests, MemoryManifests, OutboxEntry,
-  ProcessImage, Sandbox,
+  ProcessImage, Sandbox, SavedReply,
 };
 use pocket_vfs::{MemoryStore, Objects, Op};
 use serde_json::json;
@@ -945,6 +945,81 @@ fn save_effect_draft(log: &DirManifests) {
     .expect("draft");
   draft.effects.push(effect("external"));
   log.save_draft(draft).wait().expect("save draft");
+}
+
+/// A JSON value nested `depth` arrays deep, deeper than `serde_json` reads
+/// back once it sits inside a manifest or a draft.
+fn nested(depth: usize) -> serde_json::Value {
+  (0..depth).fold(json!(null), |value, _| json!([value]))
+}
+
+#[test]
+fn a_generation_that_would_not_read_back_is_refused_and_the_store_still_collects() {
+  let dir = tempfile::tempdir().expect("tempdir");
+  let store = DirStore::open(dir.path()).expect("store");
+  let log = store.manifests("agent").expect("log");
+  swap(&log, None, manifest(1)).expect("base");
+  let entry = OutboxEntry {
+    sequence: 1,
+    tool: "notes.post".to_owned(),
+    arguments: nested(126),
+    receipt: json!(null),
+    key: None,
+  };
+  let deep = Manifest {
+    outbox: vec![entry],
+    ..manifest(2)
+  };
+  let error = swap(&log, Some(1), deep).expect_err("unreadable");
+  assert_eq!(error.errno, Errno::Einval, "{error}");
+  assert!(error.message.contains("read back"), "{error}");
+  assert_eq!(
+    log.head().wait().expect("head").map(|head| head.generation),
+    Some(1)
+  );
+  store.collect().expect("collect");
+  swap(&log, Some(1), manifest(2)).expect("a readable one still links");
+}
+
+#[test]
+fn a_draft_or_reply_that_would_not_read_back_is_refused_and_the_slot_keeps_what_it_had() {
+  let dir = tempfile::tempdir().expect("tempdir");
+  let store = DirStore::open(dir.path()).expect("store");
+  let log = store.manifests("agent").expect("log");
+  let sandbox = Sandbox::builder()
+    .manifests(log.clone())
+    .build()
+    .expect("sandbox");
+  let draft = sandbox
+    .draft(vec![ProcessImage::root("image")])
+    .expect("draft");
+
+  let mut deep = draft.clone();
+  deep.effects.push(pocket_sandbox::EffectRecord {
+    input: Some(nested(126)),
+    ..effect("notes.post")
+  });
+  let error = log.save_draft(deep).wait().expect_err("unreadable");
+  assert_eq!(error.errno, Errno::Einval, "{error}");
+  assert_eq!(log.draft().wait().expect("draft"), Some(draft.clone()));
+
+  let reply = SavedReply {
+    pid: 1,
+    call: 7,
+    result: Ok(Reply::Json(nested(126))),
+  };
+  let error = log
+    .save_reply(&draft.id, reply)
+    .wait()
+    .expect_err("unreadable");
+  assert_eq!(error.errno, Errno::Einval, "{error}");
+  assert_eq!(log.draft().wait().expect("draft"), Some(draft.clone()));
+  // Nor is a directory of replies left behind.
+  let replies = dir.path().join("contexts/agent/draft-replies");
+  if let Ok(mut entries) = std::fs::read_dir(replies) {
+    assert!(entries.next().is_none());
+  }
+  store.collect().expect("collect");
 }
 
 #[test]

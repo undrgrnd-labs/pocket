@@ -696,6 +696,33 @@ fn open_ticket(sandbox: &Sandbox, title: &str) {
     .expect("staged call");
 }
 
+#[test]
+fn a_call_whose_arguments_nest_too_deep_is_refused_before_anything_records_it() {
+  let manifests = MemoryManifests::new("deep");
+  let sandbox = Sandbox::builder()
+    .manifests(manifests)
+    .host(Tickets::default())
+    .build()
+    .expect("sandbox");
+  let call = |depth: usize| Request::Call {
+    name: "tickets.create".to_owned(),
+    arguments: (0..depth).fold(json!(null), |value, _| json!([value])),
+    effect: None,
+  };
+  let limit = pocket_abi::buffers::MAX_NESTING;
+  sandbox.request(call(limit)).expect("deep enough");
+  let error = sandbox.request(call(limit + 1)).expect_err("too deep");
+  assert_eq!(error.errno, Errno::Einval, "{error}");
+  let mut root = sandbox.root();
+  let error = root
+    .submit(1, call(limit + 1))
+    .expect("answered at once")
+    .expect_err("too deep");
+  assert_eq!(error.errno, Errno::Einval, "{error}");
+  let manifest = sandbox.commit().expect("commit");
+  assert_eq!(manifest.outbox.len(), 1);
+}
+
 struct Pager;
 
 impl Host for Pager {

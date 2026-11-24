@@ -56,7 +56,7 @@ pub use errno::{Errno, SysError, SysResult};
 pub use kernel::{Kernel, Library};
 pub use random::splitmix64;
 pub use reply::Reply;
-pub use request::{READ_CHUNK, READDIR_PAGE, Request};
+pub use request::{READ_CHUNK, READDIR_PAGE, Request, json_nesting};
 pub use sync::lock;
 pub use transaction::{RecoveryAction, RecoveryIssue, TransactionOutcome};
 pub use types::{

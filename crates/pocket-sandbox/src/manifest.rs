@@ -30,6 +30,12 @@ pub struct MountVersion {
 
 /// A call a [`Policy`](crate::Policy) held for the host's approval, which
 /// hasn't run.
+///
+/// The host approves or refuses it by passing the whole record back to
+/// [`Sandbox::release`](crate::Sandbox::release) or
+/// [`Sandbox::reject`](crate::Sandbox::reject), not by the engine's id
+/// alone: the guest picks that id and can reuse it once the call is
+/// answered, so only the record says which request the host reviewed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HeldCall {
@@ -37,6 +43,11 @@ pub struct HeldCall {
   pub pid: Pid,
   /// The engine's id for the call.
   pub call: CallId,
+  /// The sandbox's own number for this hold, which no later hold in the
+  /// process reuses, so a request submitted again under the same id is a
+  /// different held call. Records written before it existed read as 0.
+  #[serde(default)]
+  pub ticket: u64,
   /// The request, which hasn't run.
   pub request: Request,
 }

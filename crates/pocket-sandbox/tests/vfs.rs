@@ -1151,7 +1151,7 @@ fn held_controls_still_need_effect_admission_after_release() {
     assert_eq!(*gated.controls.lock().unwrap(), BTreeMap::new());
     let held = sandbox.held();
     assert_eq!(held.len(), 1);
-    sandbox.release(held[0].pid, held[0].call).unwrap();
+    sandbox.release(&held[0]).unwrap();
     let ready = guest.ready();
     assert_eq!(ready.len(), 1);
     assert_eq!(ready[0].id, 7);
@@ -1289,7 +1289,7 @@ fn released_guest_controls_cannot_mark_content_addressed_memory() {
     );
     let held = sandbox.held();
     assert_eq!(held.len(), 1);
-    sandbox.release(held[0].pid, held[0].call).unwrap();
+    sandbox.release(&held[0]).unwrap();
     let ready = guest.ready();
     assert_eq!(ready.len(), 1);
     assert_eq!(ready[0].id, 7);

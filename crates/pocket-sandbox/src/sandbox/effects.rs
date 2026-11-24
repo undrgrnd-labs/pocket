@@ -610,9 +610,7 @@ impl Inner {
     self.admit(request, effect)?;
     self.record(request, effect);
     self.admitted(call, effect);
-    let caller = crate::host::caller(Process {
-      inner: Arc::clone(self),
-    });
+    let caller = crate::host::caller(Process::unowned(Arc::clone(self)));
     let value = host.call(&caller, name, arguments.clone(), effect).await?;
     if effect == Effect::Staged {
       self.stage(name, arguments.clone(), value.clone())?;

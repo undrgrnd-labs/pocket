@@ -1,11 +1,13 @@
-use super::files::{endpoint, stream_metadata};
+use super::files::{MAX_READ, endpoint, stream_metadata};
 use super::spawn::Spawn;
 use super::{Inner, OpenFile, Opened, Target, unsupported};
 use crate::pipe::pipe;
+use crate::vfs::Loc;
 use pocket_abi::{
-  CallId, Errno, Kind, Metadata, OpenFlags, Reply, Request, SysError, SysResult, lock,
+  CallId, Errno, Kind, Metadata, OpenFlags, READDIR_PAGE, Reply, Request, SysError,
+  SysResult, lock,
 };
-use pocket_vfs::Attr;
+use pocket_vfs::{Attr, FILE_READ_CHUNK};
 use std::sync::{Arc, Mutex};
 
 /// The most random bytes one `Random` request returns. A request for more is
@@ -39,8 +41,15 @@ impl Inner {
           .vfs
           .directory(self.base(path.at)?, &path.path)
           .await?;
-        // A page holds at least one entry, which every backend relies on.
-        let limit = (*limit).max(1);
+        // A page holds at least one entry, which every backend relies on,
+        // and a guest's holds no more than the usual page, so the length it
+        // asks for doesn't decide how much the host builds.
+        let limit = if self.pid == crate::process::HOST {
+          *limit
+        } else {
+          (*limit).min(READDIR_PAGE)
+        };
+        let limit = limit.max(1);
         let (entries, next) = self.world.vfs.readdir(dir, cursor.clone(), limit).await?;
         Ok(Reply::Entries { entries, next })
       }
@@ -183,7 +192,7 @@ impl Inner {
         let max =
           max.map_or(usize::MAX, |max| usize::try_from(max).unwrap_or(usize::MAX));
         Ok(Reply::Bytes(
-          self.read_up_to(loc, metadata.size, max).await?,
+          self.read_reserved(loc, metadata.size, max, call).await?,
         ))
       }
       Request::WriteFile { .. } => self.write_file(request).await,
@@ -257,6 +266,11 @@ impl Inner {
       }
       Request::Read { fd, offset, len } => {
         self.pipe_call(*fd, call, &request);
+        // A pipe holds little and gives what it has, but a file read can
+        // fill all it asks for.
+        if matches!(self.target(*fd), Ok(Target::Node(_))) {
+          self.reserve(call, (*len).min(MAX_READ) as usize)?;
+        }
         self.read(*fd, *offset, *len).await
       }
       Request::Write { .. } => self.write_fd(request, call, true).await,
@@ -290,6 +304,7 @@ impl Inner {
         fds,
       } => {
         let spawn = Spawn {
+          call,
           program,
           args,
           env,
@@ -473,5 +488,54 @@ impl Inner {
       self.wrote(&request, loc);
     }
     Ok(reply)
+  }
+}
+impl Inner {
+  /// Reads the whole file at `loc`, of about `size` bytes, failing with
+  /// `EFBIG` past `max`, as [`read_up_to`](Self::read_up_to) does for the
+  /// submitted `call`. It sets aside room in the process's
+  /// [`Limits::call_bytes`](crate::Limits::call_bytes) for what it reads
+  /// before it reads it, so that many reads at once can't make the host
+  /// hold more than that, and fails with `EAGAIN` if there isn't room.
+  async fn read_reserved(
+    &self,
+    loc: Loc,
+    size: u64,
+    max: usize,
+    call: Option<CallId>,
+  ) -> SysResult<Vec<u8>> {
+    if call.is_none() {
+      return self.read_up_to(loc, size, max).await;
+    }
+    let mut reserved = usize::try_from(size).unwrap_or(usize::MAX).min(max);
+    self.reserve(call, reserved)?;
+    let fs = self.world.vfs.fs(loc);
+    let mut bytes = Vec::with_capacity(reserved.min(FILE_READ_CHUNK as usize));
+    loop {
+      // Up to what's set aside; past it, one byte says whether the file grew
+      // since its size was read, and if it did, more is set aside first.
+      let room = reserved.saturating_sub(bytes.len());
+      let len = u32::try_from(room)
+        .unwrap_or(u32::MAX)
+        .clamp(1, FILE_READ_CHUNK);
+      let chunk = fs.read(loc.node, bytes.len() as u64, len).await?;
+      if chunk.is_empty() {
+        return Ok(bytes);
+      }
+      if bytes.len().saturating_add(chunk.len()) > max {
+        return Err(SysError::new(
+          Errno::Efbig,
+          format!("the file is larger than {max} bytes"),
+        ));
+      }
+      bytes.extend_from_slice(&chunk);
+      if bytes.len() > reserved {
+        reserved = bytes
+          .len()
+          .saturating_add(FILE_READ_CHUNK as usize)
+          .min(max);
+        self.reserve(call, reserved)?;
+      }
+    }
   }
 }

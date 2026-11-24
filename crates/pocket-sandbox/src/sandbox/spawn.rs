@@ -7,8 +7,8 @@ use crate::pipe::pipe;
 use crate::process::{Executable, Image, Launched, too_many};
 use crate::vfs::Loc;
 use pocket_abi::{
-  Clock, Errno, ExitStatus, Fd, Interest, Kind, MAX_SCRIPT_BYTES, MAX_WASM_BYTES, Pid,
-  Reply, Signal, Stdio, SysError, SysResult, Timestamp, lock,
+  CallId, Clock, Errno, ExitStatus, Fd, Interest, Kind, MAX_SCRIPT_BYTES, MAX_WASM_BYTES,
+  Pid, Reply, Signal, Stdio, SysError, SysResult, Timestamp, lock,
 };
 use std::collections::BTreeMap;
 use std::future::poll_fn;
@@ -20,6 +20,9 @@ use std::task::Poll;
 const HEAD: u32 = 4;
 
 pub(super) struct Spawn<'a> {
+  /// The submitted call this is, if it is one, whose share of the call
+  /// budget the program's image takes while it's read.
+  pub(super) call: Option<CallId>,
   pub(super) program: &'a str,
   pub(super) args: &'a [String],
   pub(super) env: &'a [(String, String)],
@@ -94,6 +97,18 @@ impl Inner {
       (files, state.cwd, code)
     };
     drop(files);
+    // Nothing will take the replies of the calls still in flight, and each
+    // call's future holds this process, so they go now; otherwise neither
+    // would ever be freed, nor the pipe ends and files the calls hold.
+    let futures = {
+      let mut pending = lock(&self.pending);
+      pending.closed = true;
+      pending.held.clear();
+      let futures = pending.drain();
+      pending.calls.clear();
+      futures
+    };
+    drop(futures);
     self.world.vfs.fs(cwd).forget(cwd.node);
     lock(&self.world.processes).remove(&self.pid);
     let mut table = lock(&self.world.table);
@@ -132,6 +147,7 @@ impl Inner {
     &self,
     mut argv: Vec<String>,
     path: &str,
+    call: Option<CallId>,
   ) -> SysResult<(Executable, Vec<String>)> {
     let mut program = argv[0].clone();
     for _ in 0..SCRIPT_DEPTH {
@@ -163,6 +179,9 @@ impl Inner {
       if metadata.size > max as u64 {
         return Err(too_big());
       }
+      // The image stays in memory until the child runs, so it takes its
+      // place among what the process's calls hold.
+      self.reserve(call, max.min(usize::try_from(metadata.size).unwrap_or(max)))?;
       let bytes = self
         .read_up_to(loc, metadata.size, max)
         .await
@@ -258,7 +277,7 @@ impl Inner {
     let path = search_path(spawn.env, &environ);
     let mut argv = vec![spawn.program.to_owned()];
     argv.extend(spawn.args.iter().cloned());
-    let (executable, argv) = self.executable(argv, &path).await?;
+    let (executable, argv) = self.executable(argv, &path, spawn.call).await?;
     let cwd = match spawn.cwd {
       Some(dir) => self.world.vfs.directory(self.base(None)?, dir).await?,
       None => self.state().cwd,
@@ -320,24 +339,23 @@ impl Inner {
         return Err(error);
       }
     };
-    let child = Process {
-      inner: Arc::new(Inner {
-        world: Arc::clone(&self.world),
-        pid,
-        state: Mutex::new(State {
-          cwd,
-          umask,
-          args: argv,
-          environ: spawn.env.to_vec(),
-          fds,
-          exit: None,
-          finished: false,
-        }),
-        pending: Mutex::new(Pending::default()),
-        driver: Mutex::default(),
-        cut: Arc::default(),
+    let child = Process::owned(Arc::new(Inner {
+      world: Arc::clone(&self.world),
+      pid,
+      state: Mutex::new(State {
+        cwd,
+        umask,
+        args: argv,
+        environ: spawn.env.to_vec(),
+        fds,
+        exit: None,
+        finished: false,
       }),
-    };
+      pending: Mutex::new(Pending::default()),
+      driver: Mutex::default(),
+      cut: Arc::default(),
+      owner: Mutex::default(),
+    }));
     self.world.register(&child.inner);
     if let Err(error) = launcher.launch(executable, Launched::new(child)) {
       lock(&self.world.table).remove(pid);

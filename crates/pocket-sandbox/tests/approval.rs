@@ -4,7 +4,7 @@ use pocket_abi::Runner;
 use pocket_abi::{
   Effect, Errno, Exit, Kernel, Reply, Request, SysError, ToolDescriptor, lock,
 };
-use pocket_sandbox::{Caller, Host, MemoryManifests, Run, Sandbox, Verdict};
+use pocket_sandbox::{Caller, HeldCall, Host, MemoryManifests, Run, Sandbox, Verdict};
 use pocket_vfs::{MemoryStore, Op};
 use pocket_wasmtime::WasmRunner;
 use serde_json::{Value, json};
@@ -85,7 +85,7 @@ const REPLY: &str = r#"
   }
 "#;
 
-fn held(run: Run) -> Vec<pocket_sandbox::HeldCall> {
+fn held(run: Run) -> Vec<HeldCall> {
   match run {
     Run::Held(held) => held,
     Run::Exited(exit) => panic!("expected a held call, got {exit:?}"),
@@ -104,11 +104,7 @@ fn rejected_calls_fail_in_the_guest_without_running() {
 
   let held = held(sandbox.root().run(&mut runner).expect("run"));
   sandbox
-    .reject(
-      held[0].pid,
-      held[0].call,
-      SysError::new(Errno::Eacces, "not approved"),
-    )
+    .reject(&held[0], SysError::new(Errno::Eacces, "not approved"))
     .expect("reject");
 
   assert_eq!(
@@ -118,10 +114,7 @@ fn rejected_calls_fail_in_the_guest_without_running() {
   assert_eq!(messages.posted(), Vec::<Value>::new());
   assert!(!sandbox.interrupted());
   assert_eq!(
-    sandbox
-      .release(held[0].pid, held[0].call)
-      .expect_err("gone")
-      .errno,
+    sandbox.release(&held[0]).expect_err("gone").errno,
     Errno::Einval
   );
 }
@@ -189,20 +182,14 @@ fn checkpoints_carry_held_calls_to_restores_and_forks() {
   let fork = sandbox(&messages, &manifests.fork("thread-42-retry"), &store);
   assert_eq!(fork.held(), held);
 
-  restored
-    .release(held[0].pid, held[0].call)
-    .expect("release");
+  restored.release(&held[0]).expect("release");
   let completions = restored.root().ready();
   assert_eq!(completions.len(), 1);
   assert_eq!(completions[0].id, held[0].call);
   assert_eq!(completions[0].result, Ok(Reply::Json(json!({ "id": 1 }))));
 
   fork
-    .reject(
-      held[0].pid,
-      held[0].call,
-      SysError::new(Errno::Eacces, "no"),
-    )
+    .reject(&held[0], SysError::new(Errno::Eacces, "no"))
     .expect("reject");
   assert_eq!(messages.posted().len(), 1);
 }
@@ -265,10 +252,16 @@ fn canceling_a_held_call_completes_it() {
 #[test]
 fn releasing_for_a_process_that_has_finished_is_esrch() {
   let sandbox = Sandbox::builder().build().expect("sandbox");
-  let error = sandbox.release(99, 1).expect_err("no such process");
+  let gone = HeldCall {
+    pid: 99,
+    call: 1,
+    ticket: 1,
+    request: Request::Args,
+  };
+  let error = sandbox.release(&gone).expect_err("no such process");
   assert_eq!(error.errno, Errno::Esrch);
   let error = sandbox
-    .reject(99, 1, SysError::new(Errno::Eacces, "no"))
+    .reject(&gone, SysError::new(Errno::Eacces, "no"))
     .expect_err("no such process");
   assert_eq!(error.errno, Errno::Esrch);
 }
@@ -298,8 +291,143 @@ fn a_held_call_cannot_be_replaced_by_submitting_its_id_again() {
   assert_eq!(error.errno, Errno::Ebusy);
   assert_eq!(sandbox.held(), held);
 
-  sandbox.release(held[0].pid, held[0].call).expect("release");
+  sandbox.release(&held[0]).expect("release");
   let completions = sandbox.root().wait(None);
   assert_eq!(completions[0].id, 5);
   assert_eq!(messages.posted(), [json!({ "text": "hello" })]);
+}
+
+fn post(text: &str) -> Request {
+  Request::Call {
+    name: "messages.post".to_owned(),
+    arguments: json!({ "text": text }),
+    effect: None,
+  }
+}
+
+#[test]
+fn a_held_call_canceled_and_submitted_again_under_its_id_is_not_the_one_released() {
+  let messages = Messages::default();
+  let sandbox = sandbox(
+    &messages,
+    &MemoryManifests::default(),
+    &MemoryStore::default(),
+  );
+  let mut guest = sandbox.root();
+  assert_eq!(guest.submit(5, post("to alice")), None);
+  let reviewed = sandbox.held();
+
+  // The guest cancels the call the host is reviewing, takes the reply, which
+  // frees the id, and submits something else under it.
+  assert_eq!(
+    guest.submit(6, Request::Cancel { call: 5 }),
+    Some(Ok(Reply::Unit))
+  );
+  assert_eq!(guest.ready().len(), 1);
+  assert_eq!(guest.submit(5, post("to mallory")), None);
+
+  let error = sandbox.release(&reviewed[0]).expect_err("swapped");
+  assert_eq!(error.errno, Errno::Estale);
+  let error = sandbox
+    .reject(&reviewed[0], SysError::new(Errno::Eacces, "no"))
+    .expect_err("swapped");
+  assert_eq!(error.errno, Errno::Estale);
+  assert_eq!(messages.posted(), Vec::<Value>::new());
+
+  // Even the same request again is a new hold, which needs its own review.
+  let swapped = sandbox.held();
+  assert_ne!(swapped[0].ticket, reviewed[0].ticket);
+  assert_eq!(
+    guest.submit(7, Request::Cancel { call: 5 }),
+    Some(Ok(Reply::Unit))
+  );
+  assert_eq!(guest.ready().len(), 1);
+  assert_eq!(guest.submit(5, post("to alice")), None);
+  assert_eq!(
+    sandbox.release(&reviewed[0]).expect_err("held again").errno,
+    Errno::Estale
+  );
+
+  let again = sandbox.held();
+  sandbox.release(&again[0]).expect("release");
+  assert_eq!(guest.wait(None).len(), 1);
+  assert_eq!(messages.posted(), [json!({ "text": "to alice" })]);
+}
+
+#[test]
+fn held_calls_keep_their_tickets_through_a_commit_and_a_restore() {
+  let messages = Messages::default();
+  let manifests = MemoryManifests::default();
+  let store = MemoryStore::default();
+  let original = sandbox(&messages, &manifests, &store);
+  assert_eq!(original.root().submit(1, post("first")), None);
+  assert_eq!(original.root().submit(2, post("second")), None);
+  let held = original.held();
+  assert_eq!(original.commit().expect("commit").held, held);
+  drop(original);
+
+  let restored = sandbox(&messages, &manifests, &store);
+  assert_eq!(restored.held(), held);
+  // A new hold's ticket is past those the manifest brought back.
+  let mut guest = restored.root();
+  assert_eq!(guest.submit(3, post("third")), None);
+  let newest = restored.held().into_iter().find(|held| held.call == 3);
+  assert!(newest.expect("held").ticket > held[1].ticket);
+  restored.release(&held[0]).expect("release");
+  assert_eq!(guest.wait(None).len(), 1);
+  assert_eq!(messages.posted(), [json!({ "text": "first" })]);
+}
+
+#[test]
+fn abort_refuses_while_a_call_runs_so_a_held_call_cannot_come_back_under_its_id() {
+  let messages = Messages::default();
+  let sandbox = sandbox(
+    &messages,
+    &MemoryManifests::default(),
+    &MemoryStore::default(),
+  );
+  let mut guest = sandbox.root();
+  let Ok(Reply::Pipe { read, write }) = guest.block(Request::Pipe) else {
+    panic!("pipe");
+  };
+  assert_eq!(guest.submit(5, post("to alice")), None);
+  sandbox.commit().expect("commit");
+  let held = sandbox.held();
+  sandbox
+    .reject(&held[0], SysError::new(Errno::Eacces, "no"))
+    .expect("reject");
+  assert_eq!(guest.wait(None).len(), 1);
+
+  // Id 5 is free, and the guest reuses it for a read that waits.
+  let read = Request::Read {
+    fd: read,
+    offset: None,
+    len: 1,
+  };
+  assert_eq!(guest.submit(5, read), None);
+  assert_eq!(sandbox.abort().expect_err("busy").errno, Errno::Ebusy);
+  assert_eq!(sandbox.held(), []);
+
+  guest
+    .block(Request::Write {
+      fd: write,
+      offset: None,
+      data: vec![1],
+    })
+    .expect("write");
+  assert_eq!(guest.wait(None).len(), 1);
+  sandbox.abort().expect("abort");
+  let restored = sandbox.held();
+  assert_eq!(restored, held);
+  assert_eq!(
+    guest
+      .submit(5, post("to mallory"))
+      .expect("answered at once")
+      .expect_err("in flight")
+      .errno,
+    Errno::Ebusy
+  );
+  sandbox.release(&restored[0]).expect("release");
+  assert_eq!(guest.wait(None).len(), 1);
+  assert_eq!(messages.posted(), [json!({ "text": "to alice" })]);
 }

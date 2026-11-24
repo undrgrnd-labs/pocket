@@ -22,7 +22,7 @@
 //! [`Manifests::save_reply`]: crate::Manifests::save_reply
 //! [`Manifests::take_draft`]: crate::Manifests::take_draft
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -469,26 +469,16 @@ impl Future for Keeper {
 impl Sandbox {
   /// Drops every call in flight without answering it, and forgets the
   /// engines' timers, for a sandbox whose agent has been swapped out. Each
-  /// call's future holds its process, so without this a sandbox dropped
-  /// with calls in flight would stay in memory until they finished, and
-  /// a call nobody polls never finishes. Held calls stay held.
+  /// call's future holds its process, so without this a sandbox kept with
+  /// calls in flight would stay in memory until they finished, and a call
+  /// nobody polls never finishes; dropping the last handle on a process
+  /// does the same for its calls. Held calls stay held.
   ///
   /// Only do this once the engine is gone too: it would wait forever for
   /// the replies.
   pub fn abandon(&self) {
     for process in self.root.inner.world.live() {
-      let (futures, aborts) = {
-        let mut pending = lock(&process.inner.pending);
-        pending.calls.retain(|_, record| record.held);
-        pending.timer = None;
-        (
-          std::mem::take(&mut pending.futures),
-          std::mem::take(&mut pending.aborts),
-        )
-      };
-      for abort in aborts.values() {
-        abort.abort();
-      }
+      let futures = lock(&process.inner.pending).drain();
       drop(futures);
     }
   }
@@ -615,13 +605,7 @@ impl Process {
     if let Some(kernel) = &draft.kernel {
       self.inner.restore_kernel(kernel).await?;
     }
-    let calls: BTreeMap<_, _> = draft
-      .held
-      .iter()
-      .filter(|held| held.pid == self.inner.pid)
-      .map(|held| (held.call, held.request.clone()))
-      .collect();
-    lock(&self.inner.pending).hold(self.inner.pid, calls);
+    lock(&self.inner.pending).hold(self.inner.pid, draft.held.clone());
     let mut common = self.inner.common();
     common.outbox.clone_from(&draft.outbox);
     common.sequence = common.sequence.max(draft.sequence);

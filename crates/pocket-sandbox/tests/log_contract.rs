@@ -431,6 +431,7 @@ fn cancellation_tombstones_reject_invalid_formats_and_executable_state() {
   invalid.held.push(pocket_sandbox::HeldCall {
     pid: 1,
     call: 1,
+    ticket: 1,
     request: pocket_abi::Request::Call {
       name: "messages.post".into(),
       arguments: serde_json::json!({}),

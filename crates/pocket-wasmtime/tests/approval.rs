@@ -113,7 +113,7 @@ fn a_sandbox_held_for_approval_resumes_from_disk_in_a_fresh_engine() {
 
   let held = sandbox.held();
   assert_eq!(held.len(), 1);
-  sandbox.release(held[0].pid, held[0].call).expect("approve");
+  sandbox.release(&held[0]).expect("approve");
   assert_eq!(
     sandbox.root().run(&mut runner).expect("resume"),
     Run::Exited(Exit::Done(r#""1700000000.000100 48 false""#.to_owned()))

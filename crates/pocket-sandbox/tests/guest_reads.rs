@@ -4,7 +4,7 @@
 
 use pocket_abi::{Errno, Kernel, OpenFlags, Reply, Request, SysResult};
 use pocket_sandbox::{Limits, Sandbox};
-use pocket_vfs::FILE_READ_CHUNK;
+use pocket_vfs::{FILE_READ_CHUNK, HostDir};
 
 const MIB: usize = 1 << 20;
 
@@ -152,4 +152,56 @@ fn copying_a_file_onto_itself_leaves_it_as_it_was() {
       "copied onto {to}"
     );
   }
+}
+
+#[test]
+fn copying_a_host_file_onto_itself_through_another_mount_leaves_it_whole() {
+  // `/data` and `/sub` show the same host directory twice, so nothing in the
+  // sandbox can tell that `/data/sub/report` and `/sub/report` are one file.
+  let host = tempfile::tempdir().expect("tempdir");
+  std::fs::create_dir(host.path().join("sub")).expect("mkdir");
+  let data = pattern(3 * FILE_READ_CHUNK as usize);
+  std::fs::write(host.path().join("sub/report"), &data).expect("write");
+  let sandbox = Sandbox::builder()
+    .mount("/data", HostDir::writable(host.path()).expect("data"))
+    .mount(
+      "/sub",
+      HostDir::writable(host.path().join("sub")).expect("sub"),
+    )
+    .build()
+    .expect("sandbox");
+  ok(sandbox.request(Request::Copy {
+    from: "/data/sub/report".into(),
+    to: "/sub/report".into(),
+    recursive: false,
+    no_replace: false,
+  }));
+  assert_eq!(
+    std::fs::read(host.path().join("sub/report")).expect("read"),
+    data
+  );
+  let names: Vec<_> = std::fs::read_dir(host.path().join("sub"))
+    .expect("list")
+    .map(|entry| entry.expect("entry").file_name())
+    .collect();
+  assert_eq!(names, ["report"], "no copy is left beside it");
+}
+
+#[test]
+fn a_copy_over_a_file_on_another_mount_replaces_it() {
+  let host = tempfile::tempdir().expect("tempdir");
+  std::fs::write(host.path().join("old"), b"old contents").expect("write");
+  let sandbox = Sandbox::builder()
+    .mount("/host", HostDir::writable(host.path()).expect("host"))
+    .build()
+    .expect("sandbox");
+  let data = pattern(FILE_READ_CHUNK as usize + 7);
+  ok(sandbox.request(write("/new", data.clone())));
+  ok(sandbox.request(Request::Copy {
+    from: "/new".into(),
+    to: "/host/old".into(),
+    recursive: false,
+    no_replace: false,
+  }));
+  assert_eq!(std::fs::read(host.path().join("old")).expect("read"), data);
 }

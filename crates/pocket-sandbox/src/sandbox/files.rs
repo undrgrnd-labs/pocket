@@ -435,20 +435,38 @@ impl Inner {
     // opened and truncated, and a destination that is the source itself
     // isn't written at all.
     let fs = self.world.vfs.fs(source);
-    let mut chunk = fs.read(source.node, 0, FILE_READ_CHUNK).await?;
+    let chunk = fs.read(source.node, 0, FILE_READ_CHUNK).await?;
     let flags = OpenFlags {
       exclusive: no_replace,
       ..OpenFlags::create_truncate()
     };
-    let (destination, _) = self.open_node(base, to, flags, metadata.mode).await?;
+    let (destination, entry) = self.open_node(base, to, flags, metadata.mode).await?;
     let existing = self.world.vfs.stat(destination).await?;
-    if (existing.dev, existing.ino) != (metadata.dev, metadata.ino) {
-      self.truncate_open(destination, flags).await?;
-      let mut offset = 0;
-      while !chunk.is_empty() {
-        offset += self.write_all(destination, offset, chunk).await?;
-        chunk = fs.read(source.node, offset, FILE_READ_CHUNK).await?;
+    if (existing.dev, existing.ino) == (metadata.dev, metadata.ino) {
+      // Copying a file onto itself leaves it as it was.
+    } else if existing.dev != metadata.dev && existing.size > 0 {
+      // On another mount, the destination may still be the source: two
+      // mounts can show one host directory, and nothing here can tell. So
+      // the copy goes to a new file beside the destination, which then
+      // replaces it, and the source is never truncated under the copy.
+      match entry.filter(|(dir, _)| dir.mount == destination.mount) {
+        Some((dir, name)) => {
+          self
+            .copy_beside(source, chunk, dir, &name, metadata)
+            .await?;
+        }
+        // The destination is a mount's root, which can't be replaced.
+        None => {
+          return Err(SysError::new(
+            Errno::Ebusy,
+            format!("{to}: is a mount point"),
+          ));
+        }
       }
+      return Ok(());
+    } else {
+      self.truncate_open(destination, flags).await?;
+      self.copy_into(source, chunk, destination).await?;
     }
     self
       .world
@@ -462,6 +480,68 @@ impl Inner {
         },
       )
       .await
+  }
+
+  /// Writes `source` to `destination` from the start, a chunk at a time,
+  /// beginning with `chunk`, which the caller has read already.
+  async fn copy_into(
+    &self,
+    source: Loc,
+    mut chunk: Vec<u8>,
+    destination: Loc,
+  ) -> SysResult<()> {
+    let fs = self.world.vfs.fs(source);
+    let mut offset = 0;
+    while !chunk.is_empty() {
+      offset += self.write_all(destination, offset, chunk).await?;
+      chunk = fs.read(source.node, offset, FILE_READ_CHUNK).await?;
+    }
+    Ok(())
+  }
+
+  /// Copies `source` into a new file in `dir` and renames it over `name`, so
+  /// the old `name` isn't touched until the whole copy is written. If the
+  /// copy fails, the new file is removed and `name` stays as it was.
+  async fn copy_beside(
+    &self,
+    source: Loc,
+    chunk: Vec<u8>,
+    dir: Loc,
+    name: &str,
+    metadata: &Metadata,
+  ) -> SysResult<()> {
+    static COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let copy = COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temporary = format!(".{name}.copy-{copy}");
+    let fs = self.world.vfs.fs(dir);
+    let node = fs
+      .create(dir.node, &temporary, Kind::File, metadata.mode, true)
+      .await?;
+    let written = self
+      .copy_into(
+        source,
+        chunk,
+        Loc {
+          mount: dir.mount,
+          node,
+        },
+      )
+      .await;
+    let renamed = match written {
+      Ok(()) => {
+        fs.rename(
+          (dir.node, &temporary),
+          (dir.node, name),
+          RenameMode::Replace,
+        )
+        .await
+      }
+      Err(error) => Err(error),
+    };
+    if renamed.is_err() {
+      let _ = fs.unlink(dir.node, &temporary, RemoveKind::File).await;
+    }
+    renamed
   }
 
   /// Fails with `EINVAL` if `to` is the directory at `tree` or something

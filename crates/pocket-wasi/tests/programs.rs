@@ -307,3 +307,19 @@ fn a_module_with_an_enormous_table_does_not_start() {
     .expect_err("the table is over the limit");
   assert!(error.message.contains("table"), "{error:?}");
 }
+
+#[test]
+fn a_module_with_a_start_function_is_refused() {
+  // A start function runs on every instantiation, restores included, outside
+  // any slice or fuel limit, so one that loops would hold the caller's thread.
+  let mut module = walrus::Module::from_buffer(common::probe()).expect("parse probe");
+  let mut spin = walrus::FunctionBuilder::new(&mut module.types, &[], &[]);
+  spin.func_body().loop_(None, |body| {
+    let again = body.id();
+    body.br(again);
+  });
+  let spin = spin.finish(Vec::new(), &mut module.funcs);
+  module.start = Some(spin);
+  let error = Program::new(&module.emit_wasm()).expect_err("refused");
+  assert!(error.message.contains("start function"), "{error:?}");
+}

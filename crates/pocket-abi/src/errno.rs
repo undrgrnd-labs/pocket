@@ -2,122 +2,71 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-/// The POSIX error codes a call can fail with. They serialize as their C
-/// names, such as `"ENOENT"`, and [`wasi`](Errno::wasi) gives their WASI
-/// preview1 numbers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum Errno {
-  Enoent,
-  Eexist,
-  Enotdir,
-  Eisdir,
-  Enotempty,
-  Eloop,
-  Enametoolong,
-  Ebadf,
-  Einval,
-  Espipe,
-  Epipe,
-  Eacces,
-  Erofs,
-  Exdev,
-  Ebusy,
-  Estale,
-  Efbig,
-  Edquot,
-  /// Too many open descriptors: the process is at its descriptor cap.
-  Emfile,
-  Etimedout,
-  Econnrefused,
-  Econnreset,
-  Ehostunreach,
-  Ecanceled,
-  Echild,
-  Esrch,
-  Enoexec,
-  /// Out of memory: a memory limit refused the allocation.
-  Enomem,
-  Enosys,
-  Eio,
-  /// Try again: a limit is reached, and the call can succeed once
-  /// something finishes.
-  Eagain,
+/// Declares [`Errno`] from one table: each code's variant, its C name and
+/// its WASI preview1 number, so the three can't drift apart.
+macro_rules! errnos {
+  ($($(#[$doc:meta])* $variant:ident = $name:literal, $wasi:literal;)*) => {
+    /// The POSIX error codes a call can fail with. They serialize as their C
+    /// names, such as `"ENOENT"`, and [`wasi`](Errno::wasi) gives their WASI
+    /// preview1 numbers.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    pub enum Errno {
+      $($(#[$doc])* #[serde(rename = $name)] $variant,)*
+    }
+
+    impl Errno {
+      pub fn name(self) -> &'static str {
+        match self {
+          $(Self::$variant => $name,)*
+        }
+      }
+
+      /// The errno's number in WASI preview1, which a WASI guest sees.
+      pub const fn wasi(self) -> u16 {
+        match self {
+          $(Self::$variant => $wasi,)*
+        }
+      }
+    }
+  };
 }
 
-impl Errno {
-  pub fn name(self) -> &'static str {
-    match self {
-      Self::Enoent => "ENOENT",
-      Self::Eexist => "EEXIST",
-      Self::Enotdir => "ENOTDIR",
-      Self::Eisdir => "EISDIR",
-      Self::Enotempty => "ENOTEMPTY",
-      Self::Eloop => "ELOOP",
-      Self::Enametoolong => "ENAMETOOLONG",
-      Self::Ebadf => "EBADF",
-      Self::Einval => "EINVAL",
-      Self::Espipe => "ESPIPE",
-      Self::Epipe => "EPIPE",
-      Self::Eacces => "EACCES",
-      Self::Erofs => "EROFS",
-      Self::Exdev => "EXDEV",
-      Self::Ebusy => "EBUSY",
-      Self::Estale => "ESTALE",
-      Self::Efbig => "EFBIG",
-      Self::Edquot => "EDQUOT",
-      Self::Emfile => "EMFILE",
-      Self::Etimedout => "ETIMEDOUT",
-      Self::Econnrefused => "ECONNREFUSED",
-      Self::Econnreset => "ECONNRESET",
-      Self::Ehostunreach => "EHOSTUNREACH",
-      Self::Ecanceled => "ECANCELED",
-      Self::Echild => "ECHILD",
-      Self::Esrch => "ESRCH",
-      Self::Enoexec => "ENOEXEC",
-      Self::Enomem => "ENOMEM",
-      Self::Enosys => "ENOSYS",
-      Self::Eio => "EIO",
-      Self::Eagain => "EAGAIN",
-    }
-  }
-
-  /// The errno's number in WASI preview1, which a WASI guest sees.
-  pub const fn wasi(self) -> u16 {
-    match self {
-      Self::Eacces => 2,
-      Self::Eagain => 6,
-      Self::Ebadf => 8,
-      Self::Ebusy => 10,
-      Self::Ecanceled => 11,
-      Self::Echild => 12,
-      Self::Econnrefused => 14,
-      Self::Econnreset => 15,
-      Self::Edquot => 19,
-      Self::Eexist => 20,
-      Self::Efbig => 22,
-      Self::Ehostunreach => 23,
-      Self::Einval => 28,
-      Self::Eio => 29,
-      Self::Eisdir => 31,
-      Self::Eloop => 32,
-      Self::Emfile => 33,
-      Self::Enametoolong => 37,
-      Self::Enoent => 44,
-      Self::Enoexec => 45,
-      Self::Enomem => 48,
-      Self::Enosys => 52,
-      Self::Enotdir => 54,
-      Self::Enotempty => 55,
-      Self::Epipe => 64,
-      Self::Erofs => 69,
-      Self::Espipe => 70,
-      Self::Esrch => 71,
-      Self::Estale => 72,
-      Self::Etimedout => 73,
-      Self::Exdev => 75,
-    }
-  }
+errnos! {
+  Enoent = "ENOENT", 44;
+  Eexist = "EEXIST", 20;
+  Enotdir = "ENOTDIR", 54;
+  Eisdir = "EISDIR", 31;
+  Enotempty = "ENOTEMPTY", 55;
+  Eloop = "ELOOP", 32;
+  Enametoolong = "ENAMETOOLONG", 37;
+  Ebadf = "EBADF", 8;
+  Einval = "EINVAL", 28;
+  Espipe = "ESPIPE", 70;
+  Epipe = "EPIPE", 64;
+  Eacces = "EACCES", 2;
+  Erofs = "EROFS", 69;
+  Exdev = "EXDEV", 75;
+  Ebusy = "EBUSY", 10;
+  Estale = "ESTALE", 72;
+  Efbig = "EFBIG", 22;
+  Edquot = "EDQUOT", 19;
+  /// Too many open descriptors: the process is at its descriptor cap.
+  Emfile = "EMFILE", 33;
+  Etimedout = "ETIMEDOUT", 73;
+  Econnrefused = "ECONNREFUSED", 14;
+  Econnreset = "ECONNRESET", 15;
+  Ehostunreach = "EHOSTUNREACH", 23;
+  Ecanceled = "ECANCELED", 11;
+  Echild = "ECHILD", 12;
+  Esrch = "ESRCH", 71;
+  Enoexec = "ENOEXEC", 45;
+  /// Out of memory: a memory limit refused the allocation.
+  Enomem = "ENOMEM", 48;
+  Enosys = "ENOSYS", 52;
+  Eio = "EIO", 29;
+  /// Try again: a limit is reached, and the call can succeed once
+  /// something finishes.
+  Eagain = "EAGAIN", 6;
 }
 
 /// A call that failed: an [`Errno`] for the program to act on, and a message

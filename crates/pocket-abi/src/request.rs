@@ -381,110 +381,76 @@ impl Request {
       _ => 0,
     }
   }
+}
 
-  pub fn opcode(&self) -> u16 {
-    match self {
-      Self::Cancel { .. } => 0x0001,
-      Self::Stat { .. } => 0x0101,
-      Self::Readdir { .. } => 0x0102,
-      Self::Mkdir { .. } => 0x0103,
-      Self::Remove { .. } => 0x0104,
-      Self::Rename { .. } => 0x0105,
-      Self::Copy { .. } => 0x0106,
-      Self::Symlink { .. } => 0x0107,
-      Self::Readlink { .. } => 0x0108,
-      Self::Link { .. } => 0x0109,
-      Self::SetAttr { .. } => 0x010A,
-      Self::Access { .. } => 0x010B,
-      Self::ReadFile { .. } => 0x010C,
-      Self::WriteFile { .. } => 0x010D,
-      Self::Mounts => 0x010E,
-      Self::Watch { .. } => 0x010F,
-      Self::Control { .. } => 0x0110,
-      Self::Open { .. } => 0x0201,
-      Self::Close { .. } => 0x0202,
-      Self::Read { .. } => 0x0203,
-      Self::Write { .. } => 0x0204,
-      Self::Seek { .. } => 0x0205,
-      Self::Fstat { .. } => 0x0206,
-      Self::Sync { .. } => 0x0207,
-      Self::Dup { .. } => 0x0208,
-      Self::Pipe => 0x0209,
-      Self::Poll { .. } => 0x020A,
-      Self::Shutdown { .. } => 0x020B,
-      Self::Lock { .. } => 0x020C,
-      Self::Unlock { .. } => 0x020D,
-      Self::Fetch { .. } => 0x0301,
-      Self::FetchHead { .. } => 0x0302,
-      Self::Now { .. } => 0x0401,
-      Self::Sleep { .. } => 0x0402,
-      Self::Random { .. } => 0x0501,
-      Self::Args => 0x0601,
-      Self::Environ => 0x0602,
-      Self::Cwd => 0x0603,
-      Self::Chdir { .. } => 0x0604,
-      Self::Umask { .. } => 0x0605,
-      Self::Spawn { .. } => 0x0701,
-      Self::Wait { .. } => 0x0702,
-      Self::Kill { .. } => 0x0703,
-      Self::Exit { .. } => 0x0704,
-      Self::Yield => 0x0705,
-      Self::Call { .. } => 0x0801,
-      Self::List { .. } => 0x0802,
-    }
-  }
+/// Gives each [`Request`] variant its opcode and name from one table. The
+/// names are the serde `op` tags, which the checked-in wire vectors pin.
+macro_rules! requests {
+  ($($variant:ident = $opcode:literal, $name:literal;)*) => {
+    impl Request {
+      pub fn opcode(&self) -> u16 {
+        match self {
+          $(Self::$variant { .. } => $opcode,)*
+        }
+      }
 
-  pub fn name(&self) -> &'static str {
-    match self {
-      Self::Cancel { .. } => "cancel",
-      Self::Stat { .. } => "stat",
-      Self::Readdir { .. } => "readdir",
-      Self::Mkdir { .. } => "mkdir",
-      Self::Remove { .. } => "remove",
-      Self::Rename { .. } => "rename",
-      Self::Copy { .. } => "copy",
-      Self::Symlink { .. } => "symlink",
-      Self::Readlink { .. } => "readlink",
-      Self::Link { .. } => "link",
-      Self::SetAttr { .. } => "setAttr",
-      Self::Access { .. } => "access",
-      Self::ReadFile { .. } => "readFile",
-      Self::WriteFile { .. } => "writeFile",
-      Self::Mounts => "mounts",
-      Self::Watch { .. } => "watch",
-      Self::Control { .. } => "control",
-      Self::Open { .. } => "open",
-      Self::Close { .. } => "close",
-      Self::Read { .. } => "read",
-      Self::Write { .. } => "write",
-      Self::Seek { .. } => "seek",
-      Self::Fstat { .. } => "fstat",
-      Self::Sync { .. } => "sync",
-      Self::Dup { .. } => "dup",
-      Self::Pipe => "pipe",
-      Self::Poll { .. } => "poll",
-      Self::Shutdown { .. } => "shutdown",
-      Self::Lock { .. } => "lock",
-      Self::Unlock { .. } => "unlock",
-      Self::Fetch { .. } => "fetch",
-      Self::FetchHead { .. } => "fetchHead",
-      Self::Now { .. } => "now",
-      Self::Sleep { .. } => "sleep",
-      Self::Random { .. } => "random",
-      Self::Args => "args",
-      Self::Environ => "environ",
-      Self::Cwd => "cwd",
-      Self::Chdir { .. } => "chdir",
-      Self::Umask { .. } => "umask",
-      Self::Spawn { .. } => "spawn",
-      Self::Wait { .. } => "wait",
-      Self::Kill { .. } => "kill",
-      Self::Exit { .. } => "exit",
-      Self::Yield => "yield",
-      Self::Call { .. } => "call",
-      Self::List { .. } => "list",
+      pub fn name(&self) -> &'static str {
+        match self {
+          $(Self::$variant { .. } => $name,)*
+        }
+      }
     }
-  }
+  };
+}
+
+requests! {
+  Cancel = 0x0001, "cancel";
+  Stat = 0x0101, "stat";
+  Readdir = 0x0102, "readdir";
+  Mkdir = 0x0103, "mkdir";
+  Remove = 0x0104, "remove";
+  Rename = 0x0105, "rename";
+  Copy = 0x0106, "copy";
+  Symlink = 0x0107, "symlink";
+  Readlink = 0x0108, "readlink";
+  Link = 0x0109, "link";
+  SetAttr = 0x010A, "setAttr";
+  Access = 0x010B, "access";
+  ReadFile = 0x010C, "readFile";
+  WriteFile = 0x010D, "writeFile";
+  Mounts = 0x010E, "mounts";
+  Watch = 0x010F, "watch";
+  Control = 0x0110, "control";
+  Open = 0x0201, "open";
+  Close = 0x0202, "close";
+  Read = 0x0203, "read";
+  Write = 0x0204, "write";
+  Seek = 0x0205, "seek";
+  Fstat = 0x0206, "fstat";
+  Sync = 0x0207, "sync";
+  Dup = 0x0208, "dup";
+  Pipe = 0x0209, "pipe";
+  Poll = 0x020A, "poll";
+  Shutdown = 0x020B, "shutdown";
+  Lock = 0x020C, "lock";
+  Unlock = 0x020D, "unlock";
+  Fetch = 0x0301, "fetch";
+  FetchHead = 0x0302, "fetchHead";
+  Now = 0x0401, "now";
+  Sleep = 0x0402, "sleep";
+  Random = 0x0501, "random";
+  Args = 0x0601, "args";
+  Environ = 0x0602, "environ";
+  Cwd = 0x0603, "cwd";
+  Chdir = 0x0604, "chdir";
+  Umask = 0x0605, "umask";
+  Spawn = 0x0701, "spawn";
+  Wait = 0x0702, "wait";
+  Kill = 0x0703, "kill";
+  Exit = 0x0704, "exit";
+  Yield = 0x0705, "yield";
+  Call = 0x0801, "call";
+  List = 0x0802, "list";
 }
 
 /// How deeply `value` nests arrays and objects: 0 for a scalar, 1 for `[]`,

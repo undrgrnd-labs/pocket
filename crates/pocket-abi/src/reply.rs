@@ -56,81 +56,35 @@ impl Reply {
   fn mismatch(&self, wanted: &str) -> SysError {
     SysError::io(format!("expected a {wanted} reply, got {self:?}"))
   }
+}
 
-  pub fn unit(self) -> SysResult<()> {
-    match self {
-      Self::Unit => Ok(()),
-      other => Err(other.mismatch("unit")),
+/// The accessors that take the reply a caller expects, each named after the
+/// kind it wants, and fail with `EIO` on any other.
+macro_rules! accessors {
+  ($($name:ident -> $type:ty: $pattern:pat => $value:expr;)*) => {
+    impl Reply {
+      $(
+        pub fn $name(self) -> SysResult<$type> {
+          match self {
+            $pattern => Ok($value),
+            other => Err(other.mismatch(stringify!($name))),
+          }
+        }
+      )*
     }
-  }
+  };
+}
 
-  pub fn bytes(self) -> SysResult<Vec<u8>> {
-    match self {
-      Self::Bytes(bytes) => Ok(bytes),
-      other => Err(other.mismatch("bytes")),
-    }
-  }
-
-  pub fn metadata(self) -> SysResult<Metadata> {
-    match self {
-      Self::Metadata(metadata) => Ok(metadata),
-      other => Err(other.mismatch("metadata")),
-    }
-  }
-
-  pub fn fd(self) -> SysResult<Fd> {
-    match self {
-      Self::Fd(fd) => Ok(fd),
-      other => Err(other.mismatch("fd")),
-    }
-  }
-
-  pub fn count(self) -> SysResult<u64> {
-    match self {
-      Self::Count(count) => Ok(count),
-      other => Err(other.mismatch("count")),
-    }
-  }
-
-  pub fn path(self) -> SysResult<String> {
-    match self {
-      Self::Path(path) => Ok(path),
-      other => Err(other.mismatch("path")),
-    }
-  }
-
-  pub fn time(self) -> SysResult<Timestamp> {
-    match self {
-      Self::Time(time) => Ok(time),
-      other => Err(other.mismatch("time")),
-    }
-  }
-
-  pub fn entries(self) -> SysResult<(Vec<DirEntry>, Option<String>)> {
-    match self {
-      Self::Entries { entries, next } => Ok((entries, next)),
-      other => Err(other.mismatch("entries")),
-    }
-  }
-
-  pub fn spawned(self) -> SysResult<(Pid, [Option<Fd>; 3])> {
-    match self {
-      Self::Spawned { pid, pipes } => Ok((pid, pipes)),
-      other => Err(other.mismatch("spawned")),
-    }
-  }
-
-  pub fn waited(self) -> SysResult<Option<(Pid, ExitStatus)>> {
-    match self {
-      Self::Waited(waited) => Ok(waited),
-      other => Err(other.mismatch("waited")),
-    }
-  }
-
-  pub fn json(self) -> SysResult<serde_json::Value> {
-    match self {
-      Self::Json(value) => Ok(value),
-      other => Err(other.mismatch("json")),
-    }
-  }
+accessors! {
+  unit -> (): Self::Unit => ();
+  bytes -> Vec<u8>: Self::Bytes(bytes) => bytes;
+  metadata -> Metadata: Self::Metadata(metadata) => metadata;
+  fd -> Fd: Self::Fd(fd) => fd;
+  count -> u64: Self::Count(count) => count;
+  path -> String: Self::Path(path) => path;
+  time -> Timestamp: Self::Time(time) => time;
+  entries -> (Vec<DirEntry>, Option<String>): Self::Entries { entries, next } => (entries, next);
+  spawned -> (Pid, [Option<Fd>; 3]): Self::Spawned { pid, pipes } => (pid, pipes);
+  waited -> Option<(Pid, ExitStatus)>: Self::Waited(waited) => waited;
+  json -> serde_json::Value: Self::Json(value) => value;
 }

@@ -607,7 +607,7 @@ impl Process {
     }
     lock(&self.inner.pending).hold(self.inner.pid, draft.held.clone());
     let mut common = self.inner.common();
-    common.outbox.clone_from(&draft.outbox);
+    common.replace_outbox(draft.outbox.clone(), &self.inner.world.budget);
     common.sequence = common.sequence.max(draft.sequence);
     for effect in &draft.effects {
       common.record_effect(effect.clone());
@@ -715,7 +715,12 @@ impl Process {
         continue;
       }
       let reply = match &record.request {
-        Some(request) if record.reissuable() => self.dispatch(call, request.clone()),
+        Some(request) if record.reissuable() => {
+          // The call was let in before the swap, so it's counted whatever
+          // the limit now.
+          let charge = lock(&self.inner.pending).kept(request.payload_bytes());
+          self.dispatch(call, request.clone(), charge)
+        }
         _ => {
           unknown.push(record.clone());
           Some(Err(SysError::new(

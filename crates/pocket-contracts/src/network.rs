@@ -1,6 +1,6 @@
 use pocket_abi::{Effect, Errno, SysError, SysResult};
 
-use crate::Op;
+use crate::{Budget, Op};
 
 /// An HTTP request a process made, as the sandbox hands it to a [`Network`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,5 +79,13 @@ pub trait Network: Send + Sync {
   /// Makes the request and returns the response, whatever its status. An
   /// `Err` means no response came back. A staged fetch being delivered
   /// carries an `idempotency-key` header, the same on every attempt at it.
-  fn fetch(&self, request: FetchRequest) -> Op<FetchResponse>;
+  ///
+  /// The response's headers and body are read against `budget`, the bytes
+  /// the process that made the fetch may still have the host keep: the
+  /// network charges them to it as they arrive, and fails with what
+  /// [`Charge::grow`](crate::Charge::grow) returns, `EAGAIN`, once they don't fit, rather than
+  /// read further. It drops the charge with the response, which the sandbox
+  /// then counts as the call's reply. A fetch the host makes for itself,
+  /// such as delivering the outbox, gets [`Budget::unlimited`].
+  fn fetch(&self, request: FetchRequest, budget: Budget) -> Op<FetchResponse>;
 }

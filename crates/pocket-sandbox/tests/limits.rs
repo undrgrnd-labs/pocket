@@ -1,14 +1,20 @@
 //! What a sandbox lets its guests hold on the host: calls in flight, the
-//! data those calls keep, child processes, and buffered output.
+//! data those calls keep, the outbox, child processes, and buffered output.
 
 use std::collections::HashMap;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
 use pocket_abi::{
-  CallId, Errno, Fd, Kernel, OpenFlags, Pid, Reply, Request, Stdio, SysError, SysResult,
+  CallId, Effect, Errno, Fd, Kernel, OpenFlags, Pid, Reply, Request, Stdio, SysError,
+  SysResult, ToolDescriptor,
 };
-use pocket_sandbox::{Executable, Image, Launched, Launcher, Limits, Sandbox};
+use pocket_sandbox::{
+  Budget, Caller, Executable, FetchRequest, FetchResponse, Host, Image, Launched,
+  Launcher, Limits, Network, Policy, Sandbox, Verdict,
+};
+use pocket_vfs::Op;
+use serde_json::{Value, json};
 
 const MIB: usize = 1 << 20;
 
@@ -138,12 +144,6 @@ fn one_call_larger_than_the_limit_runs_when_nothing_else_is_in_flight() {
 
 #[test]
 fn held_calls_count_against_the_limits() {
-  struct Hold;
-  impl pocket_sandbox::Policy for Hold {
-    fn check(&self, _: &Request) -> pocket_sandbox::Verdict {
-      pocket_sandbox::Verdict::Hold
-    }
-  }
   let sandbox = Sandbox::builder()
     .policy(Hold)
     .limits(Limits {
@@ -156,6 +156,169 @@ fn held_calls_count_against_the_limits() {
   assert!(root.submit(10, Request::Yield).is_none());
   assert!(root.submit(11, Request::Yield).is_none());
   assert_eq!(errno(root.submit(12, Request::Yield)), Errno::Eagain);
+}
+
+struct Hold;
+
+impl Policy for Hold {
+  fn check(&self, _: &Request) -> Verdict {
+    Verdict::Hold
+  }
+}
+
+fn tool_call(bytes: usize) -> Request {
+  Request::Call {
+    name: "notes.add".to_owned(),
+    arguments: json!({ "text": "x".repeat(bytes) }),
+    effect: None,
+  }
+}
+
+#[test]
+fn a_held_tool_call_counts_its_arguments_until_it_is_rejected() {
+  let sandbox = Sandbox::builder()
+    .policy(Hold)
+    .limits(Limits {
+      call_bytes: 3 * MIB,
+      ..Limits::default()
+    })
+    .build()
+    .expect("sandbox");
+  let mut root = sandbox.root();
+  assert!(root.submit(10, tool_call(2 * MIB)).is_none(), "held");
+  assert_eq!(
+    errno(root.submit(11, tool_call(2 * MIB))),
+    Errno::Eagain,
+    "the held call's arguments take up the room"
+  );
+  let held = sandbox.held();
+  assert_eq!(held.len(), 1);
+  sandbox
+    .reject(&held[0], SysError::denied("no"))
+    .expect("reject");
+  assert_eq!(root.wait(None).len(), 1);
+  assert!(
+    root.submit(12, tool_call(2 * MIB)).is_none(),
+    "the rejected call gave its bytes back"
+  );
+}
+
+/// A host with one tool, `notes.add`, whose calls are staged.
+struct Notes;
+
+impl Host for Notes {
+  fn tools(&self) -> Vec<ToolDescriptor> {
+    vec![ToolDescriptor::new("notes.add", [Effect::Staged])]
+  }
+
+  fn call(&self, _: &Caller, _: &str, _: Value, _: Effect) -> Op<Value> {
+    Op::ok(json!({ "ok": true }))
+  }
+}
+
+#[test]
+fn the_outbox_counts_against_the_sandbox_and_a_commit_makes_room() {
+  let sandbox = Sandbox::builder()
+    .host(Notes)
+    .limits(Limits {
+      // Two entries, and room for a third call's arguments while it runs,
+      // but not for staging them too.
+      sandbox_bytes: 7 * MIB / 2,
+      ..Limits::default()
+    })
+    .build()
+    .expect("sandbox");
+  let mut root = sandbox.root();
+  for call in 10..12 {
+    let reply = root.submit(call, tool_call(MIB));
+    assert!(matches!(reply, Some(Ok(Reply::Json(_)))), "{reply:?}");
+  }
+  assert_eq!(sandbox.outbox().len(), 2);
+  assert!(
+    sandbox.resident() >= 2 * MIB as u64,
+    "resident() counts the outbox: {}",
+    sandbox.resident()
+  );
+  let refused = root.submit(12, tool_call(MIB));
+  assert_eq!(errno(refused), Errno::Eagain, "the outbox is full");
+  assert_eq!(sandbox.outbox().len(), 2, "a refused call isn't staged");
+
+  // The sandbox's budget covers every call, not only staged ones: with the
+  // process holding nothing, a write still doesn't fit beside the outbox.
+  let (_reader, writer) = pipe(&mut root);
+  assert_eq!(
+    errno(root.submit(20, write(writer, 2 * MIB))),
+    Errno::Eagain
+  );
+
+  sandbox.commit().expect("commit");
+  assert_eq!(sandbox.outbox().len(), 0);
+  let reply = root.submit(13, tool_call(MIB));
+  assert!(matches!(reply, Some(Ok(Reply::Json(_)))), "{reply:?}");
+}
+
+/// A network whose responses are `size` bytes, read against the budget it's
+/// given as a real one reads them.
+struct Sized(usize);
+
+impl Network for Sized {
+  fn fetch(&self, _: FetchRequest, budget: Budget) -> Op<FetchResponse> {
+    let size = self.0;
+    Op::later(async move {
+      let _charge = budget.take(size)?;
+      Ok(FetchResponse {
+        status: 200,
+        headers: Vec::new(),
+        body: vec![0; size],
+      })
+    })
+  }
+}
+
+fn get() -> Request {
+  Request::Fetch {
+    method: "GET".to_owned(),
+    url: "https://example.com/".to_owned(),
+    headers: Vec::new(),
+    body: pocket_abi::Body::Empty,
+    response: pocket_abi::ResponseMode::Buffered,
+    effect: None,
+  }
+}
+
+#[test]
+fn a_fetch_reads_its_response_against_the_process_budget() {
+  let sandbox = Sandbox::builder()
+    .network(Sized(2 * MIB))
+    .limits(Limits {
+      call_bytes: 3 * MIB,
+      ..Limits::default()
+    })
+    .build()
+    .expect("sandbox");
+  let mut root = sandbox.root();
+  let (_reader, writer) = pipe(&mut root);
+  assert!(matches!(
+    root.submit(10, write(writer, MIB)),
+    Some(Ok(Reply::Count(_)))
+  ));
+  // The pipe is full, so this one waits with its 2 MiB.
+  assert!(root.submit(11, write(writer, 2 * MIB)).is_none());
+  assert_eq!(
+    errno(root.submit(12, get())),
+    Errno::Eagain,
+    "no room for the body beside the waiting write"
+  );
+
+  // Alone, the response fits.
+  let canceled = root.submit(13, Request::Cancel { call: 11 });
+  assert!(matches!(canceled, Some(Ok(Reply::Unit))));
+  assert_eq!(root.wait(None).len(), 1);
+  let reply = root.submit(14, get());
+  assert!(
+    matches!(reply, Some(Ok(Reply::Response { .. }))),
+    "{reply:?}"
+  );
 }
 
 type Guest = Box<dyn FnOnce() -> i32 + Send>;

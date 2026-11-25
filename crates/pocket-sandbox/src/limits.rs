@@ -2,27 +2,30 @@
 /// guest that reaches a limit gets `EAGAIN` from the call that would pass it,
 /// and can retry once something finishes.
 ///
-/// These bound particular resources, not the sandbox's total use of host
-/// memory. Most are per process, so a sandbox can hold up to
-/// [`processes`](Self::processes) times as much, and some things aren't
-/// counted at all: [`call_bytes`](Self::call_bytes) counts the data of
-/// writes and fetch bodies and of replies, not other requests' arguments or
-/// a tool call's JSON, and pipe buffers and open files are bounded by their
-/// own fixed caps rather than here.
+/// Guest data the host keeps is counted against two budgets: each
+/// process's, [`call_bytes`](Self::call_bytes), and the whole sandbox's,
+/// [`sandbox_bytes`](Self::sandbox_bytes), which every process's budget is
+/// inside and the outbox is charged to. Standard output, deleted open files
+/// in a checkpoint, pipe buffers and open files are bounded by their own
+/// caps instead: [`stdio_bytes`](Self::stdio_bytes),
+/// [`orphan_bytes`](Self::orphan_bytes) and fixed ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
   /// Calls in flight per process, held ones included. A call is in flight
   /// from the moment its process submits it until its reply is taken.
   pub calls: usize,
-  /// Bytes of guest data that a process's calls in flight keep: what pending
-  /// writes and fetch bodies hold on the host after the guest let go of its
-  /// own copy, and each reply from when it's ready until it's taken. A file
-  /// read, a `ReadFile` and a spawn's image set their room aside before they
-  /// read, and fail with `EAGAIN` if there isn't any; a fetch's response and
-  /// a directory page are counted once the sandbox has them. One call that
-  /// carries more than this still goes ahead when the process has nothing
-  /// else in flight, since it may finish at once; so the most a process
-  /// holds is the larger of this and its biggest call. One batch of replies
+  /// Bytes of guest data that a process's calls in flight keep: what each
+  /// request carries (see
+  /// [`Request::payload_bytes`](pocket_abi::Request::payload_bytes)), from
+  /// when it's submitted, held ones included, until it's done with; and
+  /// each reply, until it's taken. A file read, a `ReadFile` and a spawn's
+  /// image set their room aside before they read, and a fetch's response is
+  /// counted as it arrives, so each fails with `EAGAIN` once there's no
+  /// room rather than read further; a directory page is counted once the
+  /// sandbox has it. One call that carries more than this still goes ahead
+  /// when the process has nothing else in flight, since it may finish at
+  /// once; so the most a process holds is the larger of this and its
+  /// biggest call. One batch of replies
   /// ([`Process::ready`](crate::Process::ready),
   /// [`Process::wait`](crate::Process::wait)) holds no more than this either,
   /// or one reply if that's larger.
@@ -30,6 +33,14 @@ pub struct Limits {
   /// It also caps what one guest `ReadFile` returns: a larger file fails
   /// with `EFBIG`, and the guest can read it in parts instead.
   pub call_bytes: usize,
+  /// Bytes of guest data the whole sandbox keeps: every process's calls
+  /// (each up to [`call_bytes`](Self::call_bytes)) and the outbox, which
+  /// holds staged fetches and tool calls until a commit moves them into a
+  /// generation. Past it a call fails with `EAGAIN`, as it does past
+  /// `call_bytes`, and so does a staged fetch or tool call, before it runs.
+  /// Like `call_bytes`, one thing larger than this goes ahead when nothing
+  /// else is kept.
+  pub sandbox_bytes: usize,
   /// Processes the sandbox has at once, the root, running children and
   /// children nobody has waited for yet. The host's own context doesn't
   /// count. A spawn past it fails with `EAGAIN`.
@@ -61,6 +72,7 @@ impl Default for Limits {
     Self {
       calls: 1024,
       call_bytes: 64 << 20,
+      sandbox_bytes: 256 << 20,
       processes: 256,
       stdio_bytes: 16 << 20,
       blocking: 16,

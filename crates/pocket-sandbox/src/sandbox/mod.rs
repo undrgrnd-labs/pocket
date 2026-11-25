@@ -27,7 +27,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::future::poll_fn;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 
@@ -58,6 +58,7 @@ pub use capture::Capture;
 pub use draft::{Keeper, OUTCOME_UNKNOWN};
 pub use driver::ProcessDriver;
 use files::severed;
+use pocket_contracts::{Budget, Charge};
 pub use writeback::{WritebackPolicy, WritebackTicks};
 
 /// How many fds one process can have open at once; an open past it fails with
@@ -160,6 +161,9 @@ struct Common {
   /// takes in what came before.
   recorded: usize,
   outbox: Vec<OutboxEntry>,
+  /// What each entry of `outbox` holds against the sandbox's budget, by
+  /// index.
+  staged: Vec<Charge>,
   sequence: u64,
   /// The id of the last draft this sandbox took or swapped in. Its effects
   /// are among `effects` already, so a commit that supersedes it mustn't
@@ -175,6 +179,45 @@ struct Common {
 }
 
 impl Common {
+  /// Adds `entry` to the outbox, with what it holds against the sandbox's
+  /// budget.
+  fn stage(&mut self, entry: OutboxEntry, charge: Charge) {
+    self.outbox.push(entry);
+    self.staged.push(charge);
+  }
+
+  /// Takes the first `count` entries out of the outbox, once a generation
+  /// holds them, and gives back what they held.
+  fn unstage(&mut self, count: usize) {
+    self.outbox.drain(..count);
+    self.staged.drain(..count);
+  }
+
+  /// Empties the outbox.
+  fn clear_outbox(&mut self) {
+    self.outbox.clear();
+    self.staged.clear();
+  }
+
+  /// Makes `entries` the outbox, counting them against `budget` whatever
+  /// its limit, since they're here already.
+  fn replace_outbox(&mut self, entries: Vec<OutboxEntry>, budget: &Budget) {
+    self.staged = entries
+      .iter()
+      .map(|entry| {
+        let mut charge = budget.charge();
+        charge.set(effects::entry_bytes(entry));
+        charge
+      })
+      .collect();
+    self.outbox = entries;
+  }
+
+  /// The bytes the outbox holds.
+  fn outbox_bytes(&self) -> usize {
+    self.staged.iter().map(Charge::size).sum()
+  }
+
   fn next_sequence(&mut self) -> SysResult<u64> {
     self.sequence = self
       .sequence
@@ -184,7 +227,6 @@ impl Common {
   }
 }
 
-#[derive(Default)]
 struct Pending {
   futures: FuturesUnordered<BoxFuture<'static, Completion>>,
   aborts: HashMap<CallId, AbortHandle>,
@@ -192,10 +234,13 @@ struct Pending {
   /// The last [`HeldCall::ticket`] this process gave out or took back from
   /// a manifest or draft, so the next hold's is new.
   tickets: u64,
-  /// The bytes each running or answered call keeps on the host for its
-  /// reply, by call, until the reply is taken: what a read set aside before
-  /// it read, and then what the reply holds. Each is in `bytes` too.
-  replies: HashMap<CallId, usize>,
+  /// What each running or answered call keeps on the host for its reply,
+  /// by call, until the reply is taken: what a read set aside before it
+  /// read, and then what the reply holds.
+  replies: HashMap<CallId, Charge>,
+  /// What each held call's request holds, by call, until it's released,
+  /// rejected or canceled.
+  holding: HashMap<CallId, Charge>,
   /// Set when the process has finished, or nothing can take its replies any
   /// more: futures that come back from polling are dropped, not kept.
   closed: bool,
@@ -219,45 +264,48 @@ struct Pending {
   /// Held by whoever polls `futures`, so only one thread at a time does, and
   /// a second poller waits for the first instead of seeing an empty set.
   poller: Arc<Mutex<()>>,
-  /// The guest data that calls in flight hold, in bytes: each running call
-  /// adds its request's [`Charge`] while it runs, and its entry in `replies`
-  /// until its reply is taken. Held calls aren't in it, since `held` keeps
-  /// their requests, which can be counted from there.
-  bytes: Arc<AtomicUsize>,
+  /// The guest data this process's calls keep on the host, inside the
+  /// sandbox's budget (see [`Limits::call_bytes`]): each running call's
+  /// request, in a [`Charge`] its future holds and drops when it ends; each
+  /// held call's, in `holding`; and each reply, in `replies`.
+  budget: Budget,
 }
 
-/// A running call's share of [`Pending::bytes`], given back when the call's
-/// future is dropped, which happens when its reply is taken, when it's
-/// canceled and wherever else the future ends.
-struct Charge {
-  bytes: Arc<AtomicUsize>,
-  size: usize,
-}
-
-impl Charge {
-  fn new(bytes: &Arc<AtomicUsize>, size: usize) -> Self {
-    bytes.fetch_add(size, Ordering::Relaxed);
-    Self {
-      bytes: Arc::clone(bytes),
-      size,
-    }
-  }
-}
-
-impl Drop for Charge {
-  fn drop(&mut self) {
-    self.bytes.fetch_sub(self.size, Ordering::Relaxed);
+/// For the host's own context, which no budget limits.
+impl Default for Pending {
+  fn default() -> Self {
+    Self::new(Budget::unlimited())
   }
 }
 
 impl Pending {
+  fn new(budget: Budget) -> Self {
+    Self {
+      futures: FuturesUnordered::new(),
+      aborts: HashMap::new(),
+      held: BTreeMap::new(),
+      tickets: 0,
+      replies: HashMap::new(),
+      holding: HashMap::new(),
+      closed: false,
+      calls: BTreeMap::new(),
+      timer: None,
+      waker: None,
+      blocker: None,
+      taken: 0,
+      poller: Arc::default(),
+      budget,
+    }
+  }
+
   /// Refuses a call that would take this process past `limits`: one more
-  /// call in flight than it may have, or more guest data than it may keep
-  /// (see [`Limits::call_bytes`]). It also refuses a `call` id that's still in
-  /// flight, held ones included: the id names one request until its reply is
-  /// delivered, so a second submit can't replace a request the host already
-  /// reviewed, or run outside the count.
-  fn admit(&self, call: CallId, request: &Request, limits: &Limits) -> SysResult<()> {
+  /// call in flight than it may have, or more guest data than it, or the
+  /// sandbox, may keep (see [`Limits::call_bytes`]). It also refuses a
+  /// `call` id that's still in flight, held ones included: the id names one
+  /// request until its reply is delivered, so a second submit can't replace
+  /// a request the host already reviewed, or run outside the count. What it
+  /// returns holds the request's data until the call is done with it.
+  fn admit(&self, call: CallId, request: &Request, limits: &Limits) -> SysResult<Charge> {
     if self.calls.contains_key(&call) {
       return Err(SysError::new(
         Errno::Ebusy,
@@ -270,48 +318,32 @@ impl Pending {
         self.calls.len()
       )));
     }
-    self.fits(request.payload_bytes(), 0, limits)
+    self.budget.take(request.payload_bytes())
   }
 
-  /// Refuses `size` more bytes past [`Limits::call_bytes`], given that
-  /// `own` of what's kept already is the asking call's and goes away with
-  /// it. Something that alone is larger than the limit fits when nothing
-  /// else is kept.
-  fn fits(&self, size: usize, own: usize, limits: &Limits) -> SysResult<()> {
-    if size == 0 {
-      return Ok(());
-    }
-    let held: usize = self
-      .held
-      .values()
-      .map(|held| held.request.payload_bytes())
-      .sum();
-    let kept = (self.bytes.load(Ordering::Relaxed) + held).saturating_sub(own);
-    if kept > 0 && kept.saturating_add(size) > limits.call_bytes {
-      return Err(SysError::again(format!(
-        "calls in flight already hold {kept} bytes of data, and {size} more \
-         would pass the limit of {}: wait for some to finish",
-        limits.call_bytes
-      )));
-    }
-    Ok(())
+  /// A charge of `size` bytes, whatever the limit, for a request that's
+  /// here already: one a manifest or a draft brought back.
+  fn kept(&self, size: usize) -> Charge {
+    let mut charge = self.budget.charge();
+    charge.set(size);
+    charge
   }
 
   /// Sets aside `size` bytes for `call`'s reply before the call reads that
   /// much, in place of what it set aside before, or refuses with `EAGAIN`
-  /// if that would take the process past [`Limits::call_bytes`]. A call
-  /// that isn't in flight any more, as when a draft's keeper runs it, sets
-  /// nothing aside.
-  fn reserve(&mut self, call: CallId, size: usize, limits: &Limits) -> SysResult<()> {
+  /// if that would take the process past [`Limits::call_bytes`] or the
+  /// sandbox past [`Limits::sandbox_bytes`]. A call that isn't in flight any
+  /// more, as when a draft's keeper runs it, sets nothing aside.
+  fn reserve(&mut self, call: CallId, size: usize) -> SysResult<()> {
     if !self.calls.contains_key(&call) {
       return Ok(());
     }
-    let own = self.replies.get(&call).copied().unwrap_or_default();
-    if size > own {
-      self.fits(size - own, own, limits)?;
-    }
-    self.charge(call, size);
-    Ok(())
+    let budget = &self.budget;
+    self
+      .replies
+      .entry(call)
+      .or_insert_with(|| budget.charge())
+      .resize(size)
   }
 
   /// Counts `size` bytes for `call`'s reply from now until it's taken, in
@@ -321,25 +353,22 @@ impl Pending {
     if !self.calls.contains_key(&call) {
       return;
     }
-    let was = if size == 0 {
-      self.replies.remove(&call)
-    } else {
-      self.replies.insert(call, size)
-    };
-    let was = was.unwrap_or_default();
-    if size > was {
-      self.bytes.fetch_add(size - was, Ordering::Relaxed);
-    } else {
-      self.bytes.fetch_sub(was - size, Ordering::Relaxed);
+    if size == 0 {
+      self.replies.remove(&call);
+      return;
     }
+    let budget = &self.budget;
+    self
+      .replies
+      .entry(call)
+      .or_insert_with(|| budget.charge())
+      .set(size);
   }
 
   /// Forgets what `call` kept for its reply, once the reply is taken or the
   /// call is dropped.
   fn uncharge(&mut self, call: CallId) {
-    if let Some(size) = self.replies.remove(&call) {
-      self.bytes.fetch_sub(size, Ordering::Relaxed);
-    }
+    self.replies.remove(&call);
   }
 
   /// The next hold's ticket.
@@ -357,6 +386,7 @@ impl Pending {
     let was = std::mem::take(&mut self.held);
     for call in was.keys() {
       self.calls.remove(call);
+      self.holding.remove(call);
     }
     for held in held.into_iter().filter(|held| held.pid == pid) {
       if self.calls.contains_key(&held.call) {
@@ -367,6 +397,8 @@ impl Pending {
         held.call,
         CallRecord::new(pid, held.call, &held.request, true),
       );
+      let charge = self.kept(held.request.payload_bytes());
+      self.holding.insert(held.call, charge);
       self.held.insert(held.call, held);
     }
   }
@@ -378,9 +410,7 @@ impl Pending {
     for (_, abort) in self.aborts.drain() {
       abort.abort();
     }
-    for size in std::mem::take(&mut self.replies).into_values() {
-      self.bytes.fetch_sub(size, Ordering::Relaxed);
-    }
+    self.replies.clear();
     self.calls.retain(|_, record| record.held);
     self.timer = None;
     std::mem::take(&mut self.futures)
@@ -524,6 +554,10 @@ struct World {
   granted: Mutex<BTreeSet<String>>,
   terminal: Terminal,
   limits: Limits,
+  /// What the sandbox keeps for its guests, up to
+  /// [`Limits::sandbox_bytes`]: each process's budget is inside it, and the
+  /// outbox is charged to it.
+  budget: Budget,
   common: Mutex<Common>,
   table: Mutex<Table>,
   /// Every process that hasn't finished, so the host can reach its held calls.
@@ -772,14 +806,18 @@ impl Sandbox {
     self.root.vfs()
   }
 
-  /// Approximate resident bytes in mounts and retained effect history.
+  /// Approximate resident bytes in mounts, retained effect history and
+  /// the outbox.
   pub fn resident(&self) -> u64 {
     let effects = {
       let common = self.root.inner.common();
-      common.effect_bytes.saturating_add(
-        (common.effects.capacity() as u64)
-          .saturating_mul(size_of::<EffectRecord>() as u64),
-      )
+      common
+        .effect_bytes
+        .saturating_add(
+          (common.effects.capacity() as u64)
+            .saturating_mul(size_of::<EffectRecord>() as u64),
+        )
+        .saturating_add(common.outbox_bytes() as u64)
     };
     self
       .distinct_mounts()
@@ -1238,7 +1276,7 @@ impl Process {
     // The trees are checked out already, so a failure to forget what they
     // staged only keeps it longer.
     let _ = self.inner.world.manifests.unstaged().wait();
-    self.inner.common().outbox.clear();
+    self.inner.common().clear_outbox();
     self.inner.world.manifests.clear_filesystem_draft().wait()?;
     self.inner.world.dirty_bytes.store(0, Ordering::Release);
     lock(&self.inner.pending).hold(self.inner.pid, held_calls(Some(manifest)));
@@ -1271,7 +1309,7 @@ impl Process {
     // What a failed commit staged is gone from the working trees. Failing to
     // forget it only keeps it longer.
     let _ = self.inner.world.manifests.unstaged().wait();
-    self.inner.common().outbox.clear();
+    self.inner.common().clear_outbox();
     self.inner.world.manifests.clear_filesystem_draft().wait()?;
     self.inner.world.dirty_bytes.store(0, Ordering::Release);
     lock(&self.inner.world.filesystem_recovered).clear();
@@ -1288,8 +1326,8 @@ impl Process {
   pub(crate) fn release(&self, held: &HeldCall) -> SysResult<()> {
     let _admission = self.inner.world.capture.admit()?;
     let call = held.call;
-    let request = self.unhold(call, Some(held))?;
-    match self.dispatch(call, request) {
+    let (request, charge) = self.unhold(call, Some(held))?;
+    match self.dispatch(call, request, charge) {
       Some(result) => self.complete(call, result),
       None => self.nudge(),
     }
@@ -1316,7 +1354,11 @@ impl Process {
 
   /// Takes `call` out of the held calls, if `reviewed`, the record the host
   /// decided on, is still what's held under its id.
-  fn unhold(&self, call: CallId, reviewed: Option<&HeldCall>) -> SysResult<Request> {
+  fn unhold(
+    &self,
+    call: CallId,
+    reviewed: Option<&HeldCall>,
+  ) -> SysResult<(Request, Charge)> {
     let mut pending = lock(&self.inner.pending);
     let held = pending
       .held
@@ -1332,10 +1374,11 @@ impl Process {
       ));
     }
     let held = pending.held.remove(&call).expect("looked up above");
+    let charge = pending.holding.remove(&call).unwrap_or_default();
     if let Some(record) = pending.calls.get_mut(&call) {
       record.held = false;
     }
-    Ok(held.request)
+    Ok((held.request, charge))
   }
 
   fn complete(&self, call: CallId, result: SysResult<Reply>) {
@@ -1669,8 +1712,12 @@ impl Process {
   /// Starts `request` as `call`, keeping a record of it until its reply is
   /// delivered. The reply comes back here if it's ready at once, and then
   /// whoever takes it decides what becomes of the record.
-  fn dispatch(&self, call: CallId, request: Request) -> Option<SysResult<Reply>> {
-    let size = request.payload_bytes();
+  fn dispatch(
+    &self,
+    call: CallId,
+    request: Request,
+    charge: Charge,
+  ) -> Option<SysResult<Reply>> {
     lock(&self.inner.pending)
       .calls
       .insert(call, CallRecord::new(self.inner.pid, call, &request, false));
@@ -1682,7 +1729,6 @@ impl Process {
 
     let (handle, registration) = AbortHandle::new_pair();
     let mut pending = lock(&self.inner.pending);
-    let charge = Charge::new(&pending.bytes, size);
     let task = Abortable::new(future, registration).map(move |outcome| {
       drop(charge);
       Completion {
@@ -1738,12 +1784,13 @@ impl Kernel for Process {
       return Some(Err(error));
     }
     let limits = &self.inner.world.limits;
-    if let Err(error) = lock(&self.inner.pending).admit(call, &request, limits) {
-      return Some(Err(error));
-    }
+    let charge = match lock(&self.inner.pending).admit(call, &request, limits) {
+      Ok(charge) => charge,
+      Err(error) => return Some(Err(error)),
+    };
     match self.verdict(&request) {
       Verdict::Allow => {
-        let reply = self.dispatch(call, request);
+        let reply = self.dispatch(call, request, charge);
         if reply.is_some() {
           // Answered at once, so the engine has the reply already.
           let mut pending = lock(&self.inner.pending);
@@ -1758,6 +1805,7 @@ impl Kernel for Process {
         let record = CallRecord::new(self.inner.pid, call, &request, true);
         pending.calls.insert(call, record);
         let ticket = pending.ticket();
+        pending.holding.insert(call, charge);
         pending.held.insert(
           call,
           HeldCall {
@@ -1885,7 +1933,7 @@ impl Inner {
   /// submitted call, which its caller waits for, sets nothing aside.
   fn reserve(&self, call: Option<CallId>, size: usize) -> SysResult<()> {
     match call {
-      Some(call) => lock(&self.pending).reserve(call, size, &self.world.limits),
+      Some(call) => lock(&self.pending).reserve(call, size),
       None => Ok(()),
     }
   }
@@ -2051,6 +2099,12 @@ impl Process {
 }
 
 impl World {
+  /// A new process's record of its calls, with a budget of its own inside
+  /// the sandbox's.
+  fn pending(&self) -> Pending {
+    Pending::new(self.budget.child("process", self.limits.call_bytes))
+  }
+
   /// Whether a process may exec `wasm`: the builder allows it, or the host
   /// trusted it since.
   fn allows_wasm(&self, wasm: &[u8]) -> bool {

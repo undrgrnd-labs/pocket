@@ -93,8 +93,8 @@ pub use manifest::{
   MountVersion, ProcessImage, Promotion, Retention, SavedReply,
 };
 pub use pocket_contracts::{
-  Caller, Calling, FetchRequest, FetchResponse, Host, Network, OutboxEntry, Policy,
-  Verdict, method_effect,
+  Budget, Caller, Calling, Charge, FetchRequest, FetchResponse, Host, Network,
+  OutboxEntry, Policy, Verdict, method_effect,
 };
 pub use process::{Executable, Image, Launched, Launcher, signaled};
 pub use reach::{Reachable, Stored};

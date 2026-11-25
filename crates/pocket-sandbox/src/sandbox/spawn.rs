@@ -1,7 +1,6 @@
 use super::files::{endpoint, null, too_many_files};
 use super::{
-  DEFAULT_PATH, Inner, MAX_FDS, Pending, Process, SCRIPT_DEPTH, STDIN, State, Target,
-  WASM_MAGIC,
+  DEFAULT_PATH, Inner, MAX_FDS, Process, SCRIPT_DEPTH, STDIN, State, Target, WASM_MAGIC,
 };
 use crate::pipe::pipe;
 use crate::process::{Executable, Image, Launched, too_many};
@@ -351,7 +350,7 @@ impl Inner {
         exit: None,
         finished: false,
       }),
-      pending: Mutex::new(Pending::default()),
+      pending: Mutex::new(self.world.pending()),
       driver: Mutex::default(),
       cut: Arc::default(),
       owner: Mutex::default(),

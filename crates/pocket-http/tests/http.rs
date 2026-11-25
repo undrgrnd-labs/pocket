@@ -14,7 +14,7 @@ use axum::routing::any;
 use pocket_abi::testing::eventually;
 use pocket_abi::{Errno, SysError, SysResult};
 use pocket_contracts::Op;
-use pocket_contracts::{FetchRequest, FetchResponse, Network};
+use pocket_contracts::{Budget, FetchRequest, FetchResponse, Network};
 use pocket_http::{Exchange, Http};
 use serde_json::{Value, json};
 
@@ -239,7 +239,7 @@ fn request(
 }
 
 fn fetch(http: &Http, request: FetchRequest) -> SysResult<FetchResponse> {
-  http.fetch(request).wait()
+  http.fetch(request, Budget::unlimited()).wait()
 }
 
 fn json_body(response: &FetchResponse) -> Value {
@@ -512,6 +512,28 @@ fn large_bodies_and_slow_servers_fail_cleanly() {
 }
 
 #[test]
+fn a_body_past_the_budget_fails_and_is_not_retried() {
+  let http = fast().allow(server()).build();
+  let budget = Budget::new("process", 1_000);
+  let _held = budget.take(10).expect("room");
+  let error = http
+    .fetch(request("GET", "/big", &[], ""), budget.clone())
+    .wait()
+    .expect_err("over the budget");
+  assert_eq!(error.errno, Errno::Eagain, "{error}");
+  assert_eq!(http.stats().retries, 0);
+  assert_eq!(budget.used(), 10, "the refused body gave its bytes back");
+  let response = http
+    .fetch(
+      request("GET", "/big", &[], ""),
+      Budget::new("process", 1_000),
+    )
+    .wait()
+    .expect("alone, one response may pass the budget");
+  assert!(response.body.len() > 1_000);
+}
+
+#[test]
 fn the_gate_can_refuse_after_the_rules_admit() {
   let left = Mutex::new(2_usize);
   let http = Http::builder()
@@ -709,7 +731,12 @@ fn until_held(key: &str, count: usize) {
 fn held(callers: &[&Http], key: &str) -> Vec<Op<FetchResponse>> {
   callers
     .iter()
-    .map(|caller| caller.fetch(request("GET", &format!("/hold/{key}"), &[], "")))
+    .map(|caller| {
+      caller.fetch(
+        request("GET", &format!("/hold/{key}"), &[], ""),
+        Budget::unlimited(),
+      )
+    })
     .collect()
 }
 
@@ -783,7 +810,10 @@ fn a_cancelled_fetch_stops_retrying() {
       ));
     })
     .build();
-  let op = http.fetch(request("GET", "/overloaded/cancelled", &[], ""));
+  let op = http.fetch(
+    request("GET", "/overloaded/cancelled", &[], ""),
+    Budget::unlimited(),
+  );
   wait_for_hits("cancelled", 1);
   assert_eq!(http.stats().in_flight, 1);
   drop(op);
@@ -808,7 +838,10 @@ fn a_cancelled_fetch_stops_retrying() {
 #[test]
 fn a_fetch_dropped_before_it_is_polled_is_cancelled_too() {
   let http = Http::builder().allow(server()).build();
-  drop(http.fetch(request("GET", "/hold/never-polled", &[], "")));
+  drop(http.fetch(
+    request("GET", "/hold/never-polled", &[], ""),
+    Budget::unlimited(),
+  ));
   eventually("the dropped fetch to be counted", || {
     let stats = http.stats();
     (stats.in_flight, stats.failures) == (0, 1)

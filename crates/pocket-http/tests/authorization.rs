@@ -2,7 +2,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::time::Duration;
 
-use pocket_contracts::{FetchRequest, Network};
+use pocket_contracts::{Budget, FetchRequest, Network};
 use pocket_http::Http;
 
 #[test]
@@ -34,12 +34,15 @@ fn injected_authorization_replaces_url_userinfo_authorization() {
     .timeout(Duration::from_secs(5))
     .build();
   let reply = http
-    .fetch(FetchRequest {
-      method: "GET".into(),
-      url: format!("http://guest:chosen@{address}/allowed"),
-      headers: vec![("Authorization".into(), "Bearer direct-guest-header".into())],
-      body: Vec::new(),
-    })
+    .fetch(
+      FetchRequest {
+        method: "GET".into(),
+        url: format!("http://guest:chosen@{address}/allowed"),
+        headers: vec![("Authorization".into(), "Bearer direct-guest-header".into())],
+        body: Vec::new(),
+      },
+      Budget::unlimited(),
+    )
     .wait()
     .expect("fetch");
   assert_eq!(reply.status, 200);

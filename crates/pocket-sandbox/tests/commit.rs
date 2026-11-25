@@ -5,7 +5,7 @@ use pocket_abi::{
   SysError, SysResult, ToolDescriptor, lock,
 };
 use pocket_sandbox::{
-  Caller, FetchRequest, FetchResponse, Host, Manifests, MemoryManifests, Network,
+  Budget, Caller, FetchRequest, FetchResponse, Host, Manifests, MemoryManifests, Network,
   OutboxEntry, ProcessImage, Sandbox,
 };
 use pocket_vfs::{HostDir, Memory, MemoryObjects, MemoryStore, Op, Version};
@@ -623,7 +623,7 @@ fn checkpoint_refuses_while_calls_are_pending_but_commit_does_not() {
   struct Never;
 
   impl Network for Never {
-    fn fetch(&self, _request: FetchRequest) -> Op<FetchResponse> {
+    fn fetch(&self, _request: FetchRequest, _budget: Budget) -> Op<FetchResponse> {
       Op::later(std::future::pending::<SysResult<FetchResponse>>())
     }
   }
@@ -892,7 +892,7 @@ fn staged_fetches_are_sent_after_commit_with_an_idempotency_key() {
       Ok(Effect::Staged)
     }
 
-    fn fetch(&self, request: FetchRequest) -> Op<FetchResponse> {
+    fn fetch(&self, request: FetchRequest, _budget: Budget) -> Op<FetchResponse> {
       self.sent.lock().expect("lock").push(request);
       Op::ok(FetchResponse {
         status: 201,
@@ -1362,7 +1362,7 @@ impl Network for Answers {
     Ok(Effect::Staged)
   }
 
-  fn fetch(&self, _request: FetchRequest) -> Op<FetchResponse> {
+  fn fetch(&self, _request: FetchRequest, _budget: Budget) -> Op<FetchResponse> {
     Op::ok(FetchResponse {
       status: *self.answer.lock().expect("lock"),
       headers: Vec::new(),

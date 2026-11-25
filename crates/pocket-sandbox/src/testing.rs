@@ -11,7 +11,7 @@ use pocket_abi::{Effect, ToolDescriptor, lock};
 use pocket_vfs::{Blobs, Op};
 use serde_json::{Value, json};
 
-use crate::{Caller, FetchRequest, FetchResponse, Host, Network};
+use crate::{Budget, Caller, FetchRequest, FetchResponse, Host, Network};
 
 /// A host with one tool, `messages.post`, an immediate effect that isn't
 /// idempotent. It replies `{ "posted": <arguments> }`.
@@ -90,7 +90,7 @@ impl Default for GatedNetwork {
 }
 
 impl Network for GatedNetwork {
-  fn fetch(&self, request: FetchRequest) -> Op<FetchResponse> {
+  fn fetch(&self, request: FetchRequest, _budget: Budget) -> Op<FetchResponse> {
     let number = self.0.fetches.fetch_add(1, Ordering::SeqCst) + 1;
     let gate = Arc::clone(&self.0);
     Op::later(async move {
@@ -366,7 +366,7 @@ pub fn cancellation_draft(log: Arc<dyn crate::Manifests>) -> crate::Draft {
       Ok(Effect::Staged)
     }
 
-    fn fetch(&self, _request: FetchRequest) -> Op<FetchResponse> {
+    fn fetch(&self, _request: FetchRequest, _budget: Budget) -> Op<FetchResponse> {
       panic!("a staged request must not run before delivery");
     }
   }

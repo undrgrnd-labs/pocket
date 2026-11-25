@@ -52,7 +52,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use pocket_abi::{Errno, SysError, SysResult};
-use pocket_contracts::Op;
+use pocket_contracts::{Budget, Op};
 use pocket_contracts::{FetchRequest, FetchResponse, Network, method_effect};
 use reqwest::{Method, Url};
 use tokio::runtime::{Handle, Runtime};
@@ -775,7 +775,7 @@ impl Network for Http {
   ///   certificate; the message carries the cause.
   ///
   /// An HTTP error status isn't a failure: it comes back as a response.
-  fn fetch(&self, mut request: FetchRequest) -> Op<FetchResponse> {
+  fn fetch(&self, mut request: FetchRequest, budget: Budget) -> Op<FetchResponse> {
     let inner = Arc::clone(&self.inner);
     let layer = Arc::clone(&self.layer);
     let checked = layer
@@ -792,7 +792,13 @@ impl Network for Http {
     let mut flight = Flight::begin(layer, request);
     let mut task = AbortOnDrop(inner.handle.clone().spawn(async move {
       let outcome = inner
-        .exchange(&flight.layer, &flight.request, &mut flight.attempts, target)
+        .exchange(
+          &flight.layer,
+          &flight.request,
+          &mut flight.attempts,
+          target,
+          &budget,
+        )
         .await;
       flight.finish(outcome)
     }));
@@ -851,6 +857,7 @@ impl Inner {
     request: &FetchRequest,
     attempts: &mut u32,
     target: Target,
+    budget: &Budget,
   ) -> SysResult<FetchResponse> {
     // A caller's own cap first, so a caller waiting on it doesn't hold one
     // of the client's places meanwhile.
@@ -870,7 +877,7 @@ impl Inner {
       *attempts += 1;
       layer.add(|c| &c.bytes_sent, request.body.len() as u64);
       let result = self
-        .attempt(request, &target.url, target.method.clone())
+        .attempt(request, &target.url, target.method.clone(), budget)
         .await;
       let retry = *attempts <= self.retries
         && match &result {
@@ -882,7 +889,9 @@ impl Inner {
           // An unknown host or a refused connection never sent anything.
           Err(error) => match error.errno {
             Errno::Enoent | Errno::Econnrefused | Errno::Ehostunreach => true,
-            Errno::Efbig => false,
+            // Too large, for the client or for the process's budget: the
+            // same response would be again.
+            Errno::Efbig | Errno::Eagain => false,
             _ => safe,
           },
         };
@@ -906,6 +915,7 @@ impl Inner {
     request: &FetchRequest,
     url: &Url,
     method: Method,
+    budget: &Budget,
   ) -> SysResult<(FetchResponse, Option<Duration>)> {
     let mut outgoing = self
       .client
@@ -941,7 +951,12 @@ impl Inner {
       .await
       .map_err(|error| transport(url, &error))?;
     let status = response.status().as_u16();
-    let headers = response
+    // What this attempt reads counts against the process's budget until the
+    // response is handed back, when the sandbox counts it as the reply.
+    let mut charge = budget.charge();
+    let over =
+      |error: SysError| SysError::new(error.errno, format!("{url}: {}", error.message));
+    let headers: Vec<(String, String)> = response
       .headers()
       .iter()
       .map(|(name, value)| {
@@ -951,6 +966,14 @@ impl Inner {
         )
       })
       .collect();
+    charge
+      .grow(
+        headers
+          .iter()
+          .map(|(name, value)| name.len() + value.len())
+          .sum(),
+      )
+      .map_err(over)?;
     let retry_after = response
       .headers()
       .get(reqwest::header::RETRY_AFTER)
@@ -963,6 +986,7 @@ impl Inner {
       .await
       .map_err(|error| transport(url, &error))?
     {
+      charge.grow(chunk.len()).map_err(over)?;
       if body.len() + chunk.len() > self.max_response_bytes {
         return Err(SysError::new(
           Errno::Efbig,

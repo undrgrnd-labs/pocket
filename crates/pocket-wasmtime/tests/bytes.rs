@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use pocket_abi::{Exit, Runner, lock};
-use pocket_sandbox::{FetchRequest, FetchResponse, Network, Run, Sandbox};
+use pocket_sandbox::{Budget, FetchRequest, FetchResponse, Network, Run, Sandbox};
 use pocket_vfs::{BlobFs, Blobs, Op};
 use pocket_wasmtime::WasmRunner;
 
@@ -50,7 +50,7 @@ impl Blobs for Slow {
 struct Echo(Arc<Mutex<Vec<Vec<u8>>>>);
 
 impl Network for Echo {
-  fn fetch(&self, request: FetchRequest) -> Op<FetchResponse> {
+  fn fetch(&self, request: FetchRequest, _budget: Budget) -> Op<FetchResponse> {
     lock(&self.0).push(request.body);
     later(FetchResponse {
       status: 200,

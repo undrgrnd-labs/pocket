@@ -5,7 +5,9 @@ use pocket_abi::{
   Body, Effect, Errno, Exit, Kernel, Reply, Request, ResponseMode, SysResult,
   ToolDescriptor,
 };
-use pocket_sandbox::{Caller, FetchRequest, FetchResponse, Host, Network, Sandbox};
+use pocket_sandbox::{
+  Budget, Caller, FetchRequest, FetchResponse, Host, Network, Sandbox,
+};
 use pocket_vfs::Op;
 use pocket_wasmtime::WasmRunner;
 use serde_json::{Value, json};
@@ -16,7 +18,7 @@ struct Recorder {
 }
 
 impl Network for Recorder {
-  fn fetch(&self, request: FetchRequest) -> Op<FetchResponse> {
+  fn fetch(&self, request: FetchRequest, _budget: Budget) -> Op<FetchResponse> {
     let body = format!("{} {}", request.method, request.url).into_bytes();
     self.requests.lock().expect("lock").push(request);
     Op::ok(FetchResponse {
@@ -33,7 +35,7 @@ impl Network for Recorder {
 struct Never;
 
 impl Network for Never {
-  fn fetch(&self, _request: FetchRequest) -> Op<FetchResponse> {
+  fn fetch(&self, _request: FetchRequest, _budget: Budget) -> Op<FetchResponse> {
     Op::later(std::future::pending::<SysResult<FetchResponse>>())
   }
 }

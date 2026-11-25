@@ -3,11 +3,11 @@ use crate::kernel::base64;
 use crate::manifest::{
   Delivery, HeldCall, Manifest, MountVersion, ProcessImage, delivery_key,
 };
-use crate::{EffectRecord, OutboxEntry};
+use crate::{Budget, Charge, EffectRecord, OutboxEntry};
 use crate::{FetchRequest, FetchResponse};
 use pocket_abi::{
   Body, CallId, Effect, Errno, RecoveryAction, RecoveryIssue, Reply, Request,
-  ResponseMode, SysError, SysResult, TransactionOutcome,
+  ResponseMode, SysError, SysResult, TransactionOutcome, lock,
 };
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -34,28 +34,27 @@ impl Common {
           .as_ref()
           .map_or(0, |tool| tool.capacity() as u64),
       )
-      .saturating_add(record.input.as_ref().map_or(0, json_heap));
+      .saturating_add(
+        record
+          .input
+          .as_ref()
+          .map_or(0, |input| pocket_abi::json_bytes(input) as u64),
+      );
     self.effects.push(record);
   }
 }
 
-fn json_heap(value: &Value) -> u64 {
-  match value {
-    Value::Null | Value::Bool(_) | Value::Number(_) => 0,
-    Value::String(value) => value.capacity() as u64,
-    Value::Array(values) => values.iter().fold(
-      (values.capacity() as u64).saturating_mul(size_of::<Value>() as u64),
-      |bytes, value| bytes.saturating_add(json_heap(value)),
-    ),
-    Value::Object(values) => values.iter().fold(
-      (values.len() as u64).saturating_mul(size_of::<(String, Value)>() as u64),
-      |bytes, (key, value)| {
-        bytes
-          .saturating_add(key.capacity() as u64)
-          .saturating_add(json_heap(value))
-      },
-    ),
-  }
+/// About how many bytes an outbox entry holds in memory.
+pub(super) fn entry_bytes(entry: &OutboxEntry) -> usize {
+  entry_size(&entry.tool, &entry.arguments, &entry.receipt)
+    .saturating_add(entry.key.as_ref().map_or(0, String::len))
+}
+
+fn entry_size(tool: &str, arguments: &Value, receipt: &Value) -> usize {
+  size_of::<OutboxEntry>()
+    .saturating_add(tool.len())
+    .saturating_add(pocket_abi::json_bytes(arguments))
+    .saturating_add(pocket_abi::json_bytes(receipt))
 }
 
 /// Why a checkpoint can't commit: `path` moved from the version its program
@@ -243,7 +242,7 @@ impl Inner {
           // The generation holds the outbox and the effects now, whatever
           // happens to the working trees below: a later commit mustn't take
           // them in again, or they'd be delivered twice.
-          self.common().outbox.drain(..outbox.len());
+          self.common().unstage(outbox.len());
           self.recorded(recorded);
           let recovery = self
             .move_onto(&mounted, &staged, manifest.generation, &manifest.mounts)
@@ -251,7 +250,7 @@ impl Inner {
           return self.committed_result(manifest, recovery);
         }
         Err(mut error) if self.is_visible_generation(&error, generation) => {
-          self.common().outbox.drain(..outbox.len());
+          self.common().unstage(outbox.len());
           self.recorded(recorded);
           let mut outcome = *error.transaction.take().expect("a linked generation");
           outcome.extend(
@@ -496,7 +495,8 @@ impl Inner {
       headers,
       body: body_from_json(field("body")).map_err(decode)?,
     };
-    network.fetch(request).await
+    // The host delivers the outbox for itself, not for a process.
+    network.fetch(request, Budget::unlimited()).await
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -542,7 +542,12 @@ impl Inner {
         "headers": fetch.headers,
         "body": body_to_json(fetch.body),
       });
-      self.stage(FETCH_TOOL, arguments, Value::Null)?;
+      let charge = self
+        .world
+        .budget
+        .take(entry_size(FETCH_TOOL, &arguments, &Value::Null))
+        .map_err(outbox_full)?;
+      self.stage(FETCH_TOOL, arguments, Value::Null, charge)?;
       return Ok(Reply::Response {
         status: 202,
         headers: Vec::new(),
@@ -550,7 +555,8 @@ impl Inner {
       });
     }
 
-    let response = network.fetch(fetch).await?;
+    let budget = lock(&self.pending).budget.clone();
+    let response = network.fetch(fetch, budget).await?;
     Ok(Reply::Response {
       status: response.status,
       headers: response.headers,
@@ -569,16 +575,26 @@ impl Inner {
     Ok(())
   }
 
-  fn stage(&self, tool: &str, arguments: Value, receipt: Value) -> SysResult<()> {
+  /// Adds an entry to the outbox, which `charge` holds the bytes of.
+  fn stage(
+    &self,
+    tool: &str,
+    arguments: Value,
+    receipt: Value,
+    charge: Charge,
+  ) -> SysResult<()> {
     let mut common = self.common();
     let sequence = common.next_sequence()?;
-    common.outbox.push(OutboxEntry {
-      sequence,
-      tool: tool.to_owned(),
-      arguments,
-      receipt,
-      key: None,
-    });
+    common.stage(
+      OutboxEntry {
+        sequence,
+        tool: tool.to_owned(),
+        arguments,
+        receipt,
+        key: None,
+      },
+      charge,
+    );
     Ok(())
   }
 
@@ -608,15 +624,39 @@ impl Inner {
       )));
     }
     self.admit(request, effect)?;
+    // A staged call goes in the outbox once the host answers it, so the room
+    // for its arguments is taken first: past the limit it doesn't run.
+    let charge = if effect == Effect::Staged {
+      Some(
+        self
+          .world
+          .budget
+          .take(entry_size(name, arguments, &Value::Null))
+          .map_err(outbox_full)?,
+      )
+    } else {
+      None
+    };
     self.record(request, effect);
     self.admitted(call, effect);
     let caller = crate::host::caller(Process::unowned(Arc::clone(self)));
     let value = host.call(&caller, name, arguments.clone(), effect).await?;
-    if effect == Effect::Staged {
-      self.stage(name, arguments.clone(), value.clone())?;
+    if let Some(mut charge) = charge {
+      // The receipt comes from the host, so it's counted whatever the limit.
+      charge.set(entry_size(name, arguments, &value));
+      self.stage(name, arguments.clone(), value.clone(), charge)?;
     }
     Ok(Reply::Json(value))
   }
+}
+
+/// What a staged call that doesn't fit gets: the sandbox's budget is full,
+/// and a commit, which moves the outbox into a generation, makes room.
+fn outbox_full(mut error: SysError) -> SysError {
+  error
+    .message
+    .push_str("; a commit moves the outbox out of memory and makes room");
+  error
 }
 
 /// A staged fetch's body as it's kept in the outbox: text if it's UTF-8, as

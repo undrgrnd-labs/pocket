@@ -9,7 +9,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
 
 use pocket_abi::{Body, Kernel, Request, ResponseMode, SysResult, Timestamp};
-use pocket_sandbox::{FetchRequest, FetchResponse, Network, Process, Sandbox};
+use pocket_sandbox::{Budget, FetchRequest, FetchResponse, Network, Process, Sandbox};
 use pocket_vfs::Op;
 
 #[derive(Clone, Default)]
@@ -52,7 +52,7 @@ struct Gated {
 }
 
 impl Network for Gated {
-  fn fetch(&self, _request: FetchRequest) -> Op<FetchResponse> {
+  fn fetch(&self, _request: FetchRequest, _budget: Budget) -> Op<FetchResponse> {
     let latch = self.latch.clone();
     let poked = Arc::clone(&self.poked);
     Op::later(async move {

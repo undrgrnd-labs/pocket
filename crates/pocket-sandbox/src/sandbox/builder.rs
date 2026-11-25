@@ -3,6 +3,7 @@ use super::{
   Builder, Common, GuestWasm, Inner, OpenFile, Pending, Process, STDERR, STDIN, STDOUT,
   Sandbox, State, Target, Terminal, World, check_out, held_calls,
 };
+use crate::Budget;
 use crate::Host;
 use crate::Network;
 use crate::Policy;
@@ -353,6 +354,7 @@ impl Builder {
     vfs.fs(top).open(top.node).wait()?;
 
     let (table, pid) = Table::root();
+    let budget = Budget::new("sandbox", self.limits.sandbox_bytes);
     let inner = Arc::new(Inner {
       world: Arc::new(World {
         capture: Arc::default(),
@@ -380,12 +382,14 @@ impl Builder {
         ),
         terminal,
         limits: self.limits,
+        budget: budget.clone(),
         common: Mutex::new(Common {
           entropy: self.entropy,
           effects: Vec::new(),
           effect_bytes: 0,
           recorded: 0,
           outbox: Vec::new(),
+          staged: Vec::new(),
           sequence: 0,
           drafted: None,
           committed: BTreeMap::new(),
@@ -405,7 +409,7 @@ impl Builder {
         finished: false,
       }),
       pending: Mutex::new({
-        let mut pending = Pending::default();
+        let mut pending = Pending::new(budget.child("process", self.limits.call_bytes));
         pending.hold(pid, held_calls(head));
         pending
       }),

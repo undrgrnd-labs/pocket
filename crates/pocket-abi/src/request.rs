@@ -330,17 +330,42 @@ impl Request {
     }
   }
 
-  /// How many bytes of guest data the request carries: what a write, a file
-  /// write or a fetch body keeps in memory for as long as the call is in
-  /// flight.
+  /// About how many bytes of guest data the request keeps in host memory
+  /// for as long as the call is in flight: a write's or a file write's data;
+  /// a fetch's URL, headers and body; a tool call's arguments and a
+  /// control's value; and a spawn's program, arguments and environment.
+  /// Paths and other small fields aren't counted.
   pub fn payload_bytes(&self) -> usize {
+    let pairs = |pairs: &[(String, String)]| -> usize {
+      pairs
+        .iter()
+        .map(|(name, value)| name.len() + value.len())
+        .sum()
+    };
     match self {
-      Self::Write { data, .. }
-      | Self::WriteFile { data, .. }
-      | Self::Fetch {
-        body: Body::Bytes(data),
+      Self::Write { data, .. } | Self::WriteFile { data, .. } => data.len(),
+      Self::Fetch {
+        method,
+        url,
+        headers,
+        body,
         ..
-      } => data.len(),
+      } => {
+        let body = match body {
+          Body::Bytes(data) => data.len(),
+          _ => 0,
+        };
+        method.len() + url.len() + pairs(headers) + body
+      }
+      Self::Call {
+        name, arguments, ..
+      } => name.len() + json_bytes(arguments),
+      Self::Control { name, value, .. } => {
+        name.len() + value.as_ref().map_or(0, json_bytes)
+      }
+      Self::Spawn {
+        program, args, env, ..
+      } => program.len() + args.iter().map(String::len).sum::<usize>() + pairs(env),
       _ => 0,
     }
   }
@@ -480,4 +505,36 @@ pub fn json_nesting(value: &serde_json::Value) -> usize {
     stack.extend(children.map(|child| (child, depth + 1)));
   }
   deepest
+}
+
+/// About how many bytes of host memory a JSON `value` takes: its strings,
+/// and a [`Value`](serde_json::Value) for every element of its arrays and
+/// objects. Like [`json_nesting`] it walks without recursing.
+pub fn json_bytes(value: &serde_json::Value) -> usize {
+  use serde_json::Value;
+  let slot = size_of::<Value>();
+  let mut bytes = 0_usize;
+  let mut stack = vec![value];
+  while let Some(value) = stack.pop() {
+    bytes = bytes.saturating_add(match value {
+      Value::Null | Value::Bool(_) | Value::Number(_) => 0,
+      Value::String(text) => text.len(),
+      Value::Array(items) => {
+        stack.extend(items);
+        items.len().saturating_mul(slot)
+      }
+      Value::Object(map) => {
+        stack.extend(map.values());
+        map
+          .keys()
+          .map(|key| {
+            slot
+              .saturating_add(size_of::<String>())
+              .saturating_add(key.len())
+          })
+          .fold(0, usize::saturating_add)
+      }
+    });
+  }
+  bytes
 }

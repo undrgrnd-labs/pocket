@@ -331,3 +331,203 @@ fn a_call_id_in_flight_cannot_be_submitted_again() {
   assert_eq!(root.in_flight().len(), 0);
   assert!(root.submit(10, read(reader)).is_none());
 }
+
+fn install(sandbox: &Sandbox, path: &str, data: Vec<u8>) {
+  sandbox
+    .request(Request::WriteFile {
+      path: path.into(),
+      data,
+      flags: OpenFlags {
+        write: true,
+        create: true,
+        ..OpenFlags::default()
+      },
+      mode: 0o755,
+      atomic: false,
+    })
+    .expect("install");
+}
+
+/// A sandbox whose calls may keep `call_bytes`, with a pipe whose writer
+/// waits holding `held` bytes, so that much of the budget is taken.
+fn with_writer_waiting(
+  call_bytes: usize,
+  held: usize,
+) -> (Sandbox, pocket_sandbox::Process, Fd) {
+  let sandbox = Sandbox::builder()
+    .limits(Limits {
+      call_bytes,
+      ..Limits::default()
+    })
+    .build()
+    .expect("sandbox");
+  let mut root = sandbox.root();
+  let (reader, writer) = pipe(&mut root);
+  // The first write fills the pipe and is answered at once; the next waits.
+  assert!(matches!(
+    root.submit(10, write(writer, 64 << 10)),
+    Some(Ok(Reply::Count(_)))
+  ));
+  assert!(root.submit(11, write(writer, held)).is_none());
+  (sandbox, root, reader)
+}
+
+#[test]
+fn a_read_file_takes_its_reply_out_of_the_byte_limit() {
+  let (sandbox, mut root, reader) = with_writer_waiting(2 * MIB, 2 * MIB);
+  install(&sandbox, "/file", vec![1; MIB]);
+  install(&sandbox, "/empty", Vec::new());
+  assert_eq!(
+    errno(root.submit(20, Request::read_file("/file"))),
+    Errno::Eagain,
+    "a megabyte more passes the limit"
+  );
+  assert!(matches!(
+    root.submit(21, Request::read_file("/empty")),
+    Some(Ok(Reply::Bytes(bytes))) if bytes.is_empty()
+  ));
+
+  // Once the write finishes and its reply is taken, there's room.
+  while root.in_flight().iter().any(|call| call.call == 11) {
+    root.submit(30, read(reader));
+    root.wait(None);
+  }
+  assert!(matches!(
+    root.submit(22, Request::read_file("/file")),
+    Some(Ok(Reply::Bytes(bytes))) if bytes.len() == MIB
+  ));
+}
+
+#[test]
+fn a_file_read_takes_its_length_out_of_the_byte_limit_and_a_pipe_read_doesnt() {
+  let (sandbox, mut root, _reader) = with_writer_waiting(2 * MIB, 2 * MIB);
+  install(&sandbox, "/file", vec![1; MIB]);
+  let Some(Ok(Reply::Fd(fd))) = root.submit(
+    20,
+    Request::Open {
+      path: "/file".into(),
+      flags: OpenFlags::read_only(),
+      mode: 0,
+    },
+  ) else {
+    panic!("open");
+  };
+  assert_eq!(errno(root.submit(21, read(fd))), Errno::Eagain);
+  let small = Request::Read {
+    fd,
+    offset: None,
+    len: 0,
+  };
+  assert!(matches!(root.submit(22, small), Some(Ok(_))));
+  let (other, _writer) = pipe(&mut root);
+  assert!(root.submit(23, read(other)).is_none(), "waits, not refused");
+}
+
+#[test]
+fn one_batch_of_replies_holds_no_more_than_the_byte_limit() {
+  let sandbox = Sandbox::builder()
+    .limits(Limits {
+      call_bytes: 100 << 10,
+      ..Limits::default()
+    })
+    .build()
+    .expect("sandbox");
+  let mut root = sandbox.root();
+  let mut writers = Vec::new();
+  for call in 0..4 {
+    let (reader, writer) = pipe(&mut root);
+    assert!(root.submit(10 + call, read(reader)).is_none());
+    writers.push(writer);
+  }
+  for writer in writers {
+    let wrote = root.block(write(writer, 40 << 10)).expect("write");
+    assert_eq!(wrote, Reply::Count(40 << 10));
+  }
+  let mut batches = Vec::new();
+  while !root.in_flight().is_empty() {
+    batches.push(root.wait(None).len());
+  }
+  // 40 KiB, 80 KiB, then a third reaches 120 KiB, past 100 KiB, and ends it.
+  assert_eq!(batches, [3, 1]);
+}
+
+#[test]
+fn a_sandbox_dropped_with_a_call_in_flight_is_freed() {
+  let fs: Arc<dyn pocket_vfs::Txn> = Arc::new(pocket_vfs::Memory::new());
+  let mount = Arc::downgrade(&fs);
+  let sandbox = Sandbox::builder()
+    .mount_shared("/data", fs)
+    .build()
+    .expect("sandbox");
+  let mut root = sandbox.root();
+  let (reader, _writer) = pipe(&mut root);
+  assert!(root.submit(10, read(reader)).is_none());
+  let clone = root.clone();
+  drop(root);
+  drop(sandbox);
+  assert!(mount.upgrade().is_some(), "a handle on the root keeps it");
+  drop(clone);
+  assert!(
+    mount.upgrade().is_none(),
+    "the call in flight kept the sandbox"
+  );
+}
+
+/// Starts each child with a read of its standard input in flight, which
+/// nobody writes, and has it exit at once.
+struct ExitsReading;
+
+impl Launcher for ExitsReading {
+  fn launch(&self, _: Executable, launched: Launched) -> SysResult<()> {
+    let mut child = launched.process().clone();
+    assert!(child.submit(7, read(0)).is_none());
+    drop(child);
+    launched.exit(0);
+    Ok(())
+  }
+}
+
+#[test]
+fn a_child_that_exits_with_a_call_in_flight_does_not_keep_the_sandbox() {
+  let fs: Arc<dyn pocket_vfs::Txn> = Arc::new(pocket_vfs::Memory::new());
+  let mount = Arc::downgrade(&fs);
+  let sandbox = Sandbox::builder()
+    .mount_shared("/data", fs)
+    .launcher(ExitsReading)
+    .build()
+    .expect("sandbox");
+  sandbox
+    .request(Request::Mkdir {
+      path: "/bin".into(),
+      recursive: true,
+      mode: 0o755,
+    })
+    .expect("mkdir");
+  install(&sandbox, "/bin/child", b"#!/no/interpreter\n".to_vec());
+  let reply = sandbox
+    .request(Request::Spawn {
+      program: "/bin/child".into(),
+      args: Vec::new(),
+      env: Vec::new(),
+      cwd: None,
+      stdio: [Stdio::Pipe, Stdio::Null, Stdio::Null],
+      fds: Vec::new(),
+    })
+    .expect("spawn");
+  let (pid, pipes) = reply.spawned().expect("spawned");
+  // The parent's end of the child's stdin, which nobody writes or closes.
+  assert!(pipes[0].is_some());
+  let status = sandbox
+    .request(Request::Wait {
+      pid: Some(pid),
+      no_hang: false,
+    })
+    .and_then(Reply::waited)
+    .expect("wait");
+  assert_eq!(status.map(|(_, status)| status.code), Some(0));
+  drop(sandbox);
+  assert!(
+    mount.upgrade().is_none(),
+    "the child's call kept the sandbox"
+  );
+}

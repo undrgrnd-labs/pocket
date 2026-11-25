@@ -1206,6 +1206,31 @@ fn parse_manifest(path: &Path, data: &[u8]) -> SysResult<Manifest> {
   Ok(manifest)
 }
 
+/// Fails with `EINVAL` unless `data`, about to be written to `path`, reads
+/// back through `read` as it will be read later. A record that can't be read
+/// would wedge its context, and stop `DirStore::collect` for the whole store,
+/// so it's refused rather than written.
+fn readable<T>(
+  path: &Path,
+  data: &[u8],
+  read: impl FnOnce(&Path, &[u8]) -> SysResult<T>,
+) -> SysResult<()> {
+  read(path, data).map(drop).map_err(|error| {
+    SysError::invalid(format!(
+      "{}: refusing to write a record that wouldn't read back: {}",
+      path.display(),
+      error.message
+    ))
+  })
+}
+
+/// `manifest` as the JSON its generation file holds, checked to read back.
+fn encode_manifest(path: &Path, manifest: &Manifest) -> SysResult<Vec<u8>> {
+  let data = serde_json::to_vec_pretty(manifest).expect("plain data encodes as JSON");
+  readable(path, &data, parse_manifest)?;
+  Ok(data)
+}
+
 fn parse_draft(path: &Path, data: &[u8]) -> SysResult<Draft> {
   let draft: Draft = parse(
     path,
@@ -1470,9 +1495,9 @@ impl DirManifests {
   }
 
   fn link(&self, manifest: &Manifest) -> SysResult<()> {
-    let data = serde_json::to_vec_pretty(manifest).expect("plain data encodes as JSON");
-    let staged = temporary(&self.store.root.join("tmp"), &data)?;
     let path = self.generation_path(manifest.generation);
+    let data = encode_manifest(&path, manifest)?;
+    let staged = temporary(&self.store.root.join("tmp"), &data)?;
     let linked = fs::hard_link(staged.path(), &path);
     drop(staged);
     match linked {
@@ -1517,9 +1542,9 @@ impl DirManifests {
   /// Rewrites an existing generation's file with `manifest`, through a
   /// rename, for a prune that moved effects into it.
   fn replace(&self, manifest: &Manifest) -> SysResult<()> {
-    let data = serde_json::to_vec_pretty(manifest).expect("plain data encodes as JSON");
-    let staged = temporary(&self.store.root.join("tmp"), &data)?;
     let path = self.generation_path(manifest.generation);
+    let data = encode_manifest(&path, manifest)?;
+    let staged = temporary(&self.store.root.join("tmp"), &data)?;
     fs::rename(staged.path(), &path).map_err(|error| SysError::from_io(&path, &error))?;
     sync_dir(&self.generations_dir())
   }

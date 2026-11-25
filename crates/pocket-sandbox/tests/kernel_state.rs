@@ -6,10 +6,12 @@
 use std::path::Path;
 
 use pocket_abi::{
-  Completion, Errno, Fd, Kernel, MountCaps, OpenFlags, PathRef, RemoveKind, RenameMode,
-  Reply, Request, SysResult, Whence,
+  AttrTarget, Completion, Errno, Fd, Kernel, MountCaps, OpenFlags, PathRef, RemoveKind,
+  RenameMode, Reply, Request, SysResult, Whence,
 };
-use pocket_sandbox::{DirStore, Draft, KERNEL_STATE_VERSION, ProcessImage, Sandbox};
+use pocket_sandbox::{
+  DirStore, Draft, KERNEL_STATE_VERSION, Limits, ProcessImage, Sandbox,
+};
 use pocket_vfs::{HostDir, MemoryStore};
 
 fn build(store: &DirStore, host: Option<&Path>) -> Sandbox {
@@ -312,6 +314,81 @@ fn a_file_deleted_while_open_survives_a_swap_in() {
       next: None,
     }
   );
+}
+
+/// Opens `path`, sets its size to `size` without writing anything, and
+/// removes its only name.
+fn sparse_orphan(sandbox: &Sandbox, path: &str, size: u64) -> Fd {
+  let fd = open_with(
+    sandbox,
+    path,
+    OpenFlags {
+      read: true,
+      write: true,
+      create: true,
+      ..OpenFlags::default()
+    },
+  );
+  ask(
+    sandbox,
+    Request::SetAttr {
+      target: AttrTarget::Fd(fd),
+      mode: None,
+      atime: None,
+      mtime: None,
+      size: Some(size),
+    },
+  )
+  .expect("truncate");
+  ask(
+    sandbox,
+    Request::Remove {
+      path: path.into(),
+      kind: RemoveKind::File,
+    },
+  )
+  .expect("remove");
+  fd
+}
+
+#[test]
+fn files_deleted_while_open_that_hold_more_than_the_limit_fail_a_draft_or_checkpoint() {
+  let dir = tempfile::tempdir().unwrap();
+  let store = DirStore::open(dir.path()).unwrap();
+  let sandbox = Sandbox::builder()
+    .root(MemoryStore::durable(MountCaps::VERSIONED, store.clone()).open())
+    .manifests(store.manifests("agent").unwrap())
+    .limits(Limits {
+      orphan_bytes: 1 << 20,
+      ..Limits::default()
+    })
+    .build()
+    .unwrap();
+  // Each fits alone, but not both together.
+  let one = sparse_orphan(&sandbox, "/one", 600 << 10);
+  sandbox.draft(vec![ProcessImage::root("image")]).unwrap();
+  let two = sparse_orphan(&sandbox, "/two", 600 << 10);
+  let error = sandbox
+    .draft(vec![ProcessImage::root("image")])
+    .expect_err("too big");
+  assert_eq!(error.errno, Errno::Efbig, "{error}");
+  assert!(error.message.contains("deleted"), "{error}");
+  ask(&sandbox, Request::Close { fd: two }).unwrap();
+
+  // One that claims to be far larger is refused without being read whole.
+  let huge = sparse_orphan(&sandbox, "/huge", 64 << 20);
+  for result in [
+    sandbox.draft(vec![ProcessImage::root("image")]).map(drop),
+    sandbox
+      .checkpoint(vec![ProcessImage::root("image")])
+      .map(drop),
+  ] {
+    assert_eq!(result.expect_err("too big").errno, Errno::Efbig);
+  }
+  ask(&sandbox, Request::Close { fd: huge }).unwrap();
+  let draft = sandbox.draft(vec![ProcessImage::root("image")]).unwrap();
+  assert_eq!(draft.kernel.unwrap().orphans[0].bytes.len(), 600 << 10);
+  ask(&sandbox, Request::Close { fd: one }).unwrap();
 }
 
 #[test]

@@ -160,7 +160,9 @@ impl Program {
   /// `__stack_pointer` (what linking with `--export=__stack_pointer` adds;
   /// `scripts/asyncify.sh` adds the controls), and `__pocket_v1`
   /// (what linking `libpocket.a` adds). The error names the missing export
-  /// and the fix.
+  /// and the fix. A module with a start function is refused too: it would
+  /// run on every instantiation, including each restore, outside any slice
+  /// or fuel limit a command runs under.
   pub fn new(wasm: &[u8]) -> Result<Self, Error> {
     Self::with_fuel(wasm, None)
   }
@@ -170,6 +172,7 @@ impl Program {
   /// that runs out ends as failed with "the guest ran out of fuel".
   pub fn with_fuel(wasm: &[u8], fuel: Option<u64>) -> Result<Self, Error> {
     Self::check_size(wasm.len())?;
+    no_start_function(wasm)?;
     let engine = engine()?;
     let module = Module::new(&engine, wasm).map_err(Error::host)?;
     checkpointable(&module)?;
@@ -465,6 +468,28 @@ fn checkpointable(module: &Module) -> Result<(), Error> {
     return Err(Error::host(
       "the module's __stack_pointer export is not a mutable i32 global",
     ));
+  }
+  Ok(())
+}
+
+/// Refuses a module with a start function. Instantiating runs it, and a
+/// restore instantiates on the caller's thread, so one that loops or sleeps
+/// would hold that thread for good, and any calls it makes would repeat on
+/// every restore. wasi-libc commands start from `_start` instead, which runs
+/// as part of the command.
+fn no_start_function(wasm: &[u8]) -> Result<(), Error> {
+  for payload in wasmparser::Parser::new(0).parse_all(wasm) {
+    match payload.map_err(Error::host)? {
+      wasmparser::Payload::StartSection { .. } => {
+        return Err(Error::host(
+          "the module has a start function, which a command may not have; \
+           start from _start instead",
+        ));
+      }
+      // Sections after the code section can't add a start function.
+      wasmparser::Payload::CodeSectionStart { .. } => return Ok(()),
+      _ => {}
+    }
   }
   Ok(())
 }

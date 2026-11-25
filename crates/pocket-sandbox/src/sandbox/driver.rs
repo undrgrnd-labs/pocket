@@ -42,7 +42,7 @@ impl ProcessDriver {
 impl Drop for ProcessDriver {
   fn drop(&mut self) {
     for inner in self.processes.iter().filter_map(Weak::upgrade) {
-      let process = Process { inner };
+      let process = Process::owned(inner);
       process.abandon();
       *lock(&process.inner.driver) = None;
     }

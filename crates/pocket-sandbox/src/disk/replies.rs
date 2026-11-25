@@ -1,13 +1,13 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use pocket_abi::{SysError, SysResult, buffers};
 use pocket_vfs::{check_id, object_id};
 use serde::{Deserialize, Serialize};
 
-use super::{DirManifests, parse_draft, read_dir, sync_dir, temporary};
+use super::{DirManifests, parse_draft, read_dir, readable, sync_dir, temporary};
 use crate::manifest::{Draft, SavedReply, random_id};
 
 const MAGIC: &[u8; 8] = b"PKREPLY1";
@@ -59,6 +59,48 @@ fn decode(mut data: &[u8]) -> SysResult<SavedReply> {
     .map_err(|error| SysError::io(format!("invalid saved reply: {error}")))
 }
 
+/// Reads the draft slot file `data`, which is in `path`: a draft, or a
+/// draft whose replies are stored beside it.
+fn parse_slot(path: &Path, data: &[u8]) -> SysResult<Slot> {
+  #[derive(Deserialize)]
+  #[serde(rename_all = "camelCase")]
+  struct Version {
+    storage_format: Option<u32>,
+  }
+  let Version { storage_format } = serde_json::from_slice(data).map_err(|error| {
+    SysError::io(format!("{}: invalid draft: {error}", path.display()))
+  })?;
+  let slot = if let Some(format) = storage_format {
+    if format != 1 {
+      return Err(SysError::io(format!(
+        "draft storage format {format} is not supported"
+      )));
+    }
+    let stored: StoredDraft = serde_json::from_slice(data).map_err(|error| {
+      SysError::io(format!("{}: invalid stored draft: {error}", path.display()))
+    })?;
+    stored.draft.validate_format()?;
+    if stored.replies.len() != 32
+      || !stored.replies.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+      return Err(SysError::io("invalid draft reply directory"));
+    }
+    if stored.draft.cancelled || !stored.draft.replies.is_empty() {
+      return Err(SysError::io("invalid saved reply draft"));
+    }
+    Slot {
+      draft: stored.draft,
+      replies: Some(stored.replies),
+    }
+  } else {
+    Slot {
+      draft: parse_draft(path, data)?,
+      replies: None,
+    }
+  };
+  Ok(slot)
+}
+
 impl DirManifests {
   fn replies_root(&self) -> PathBuf {
     self.dir.join("draft-replies")
@@ -69,49 +111,13 @@ impl DirManifests {
   }
 
   pub(super) fn read_slot(&self) -> SysResult<Option<Slot>> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Version {
-      storage_format: Option<u32>,
-    }
     let path = self.draft_path();
     let data = match fs::read(&path) {
       Ok(data) => data,
       Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
       Err(error) => return Err(SysError::from_io(&path, &error)),
     };
-    let Version { storage_format } = serde_json::from_slice(&data).map_err(|error| {
-      SysError::io(format!("{}: invalid draft: {error}", path.display()))
-    })?;
-    let slot = if let Some(format) = storage_format {
-      if format != 1 {
-        return Err(SysError::io(format!(
-          "draft storage format {format} is not supported"
-        )));
-      }
-      let stored: StoredDraft = serde_json::from_slice(&data).map_err(|error| {
-        SysError::io(format!("{}: invalid stored draft: {error}", path.display()))
-      })?;
-      stored.draft.validate_format()?;
-      if stored.replies.len() != 32
-        || !stored.replies.bytes().all(|byte| byte.is_ascii_hexdigit())
-      {
-        return Err(SysError::io("invalid draft reply directory"));
-      }
-      if stored.draft.cancelled || !stored.draft.replies.is_empty() {
-        return Err(SysError::io("invalid saved reply draft"));
-      }
-      Slot {
-        draft: stored.draft,
-        replies: Some(stored.replies),
-      }
-    } else {
-      Slot {
-        draft: parse_draft(&path, &data)?,
-        replies: None,
-      }
-    };
-    Ok(Some(slot))
+    parse_slot(&path, &data).map(Some)
   }
 
   pub(super) fn read_replies(&self, slot: &mut Slot) -> SysResult<()> {
@@ -183,6 +189,7 @@ impl DirManifests {
     let data = encode(reply)?;
     let dir = self.replies_path(name);
     let path = dir.join(format!("{index:020}-{}", object_id(&data)));
+    readable(&path, &data, |_, data| decode(data))?;
     let staged = temporary(&self.store.root.join("tmp"), &data)?;
     fs::rename(staged.path(), &path).map_err(|error| SysError::from_io(&path, &error))?;
     sync_dir(&dir)
@@ -206,31 +213,37 @@ impl DirManifests {
   }
 
   pub(super) fn write_draft(&self, draft: &Draft) -> SysResult<()> {
+    let path = self.draft_path();
     let mut keep = None;
     let data = if draft.replies.is_empty() {
-      serde_json::to_vec_pretty(draft).expect("plain data encodes as JSON")
+      let data = serde_json::to_vec_pretty(draft).expect("plain data encodes as JSON");
+      readable(&path, &data, parse_slot)?;
+      data
     } else {
+      let name = random_id()?;
+      let mut stored = StoredDraft {
+        storage_format: 1,
+        draft: draft.clone(),
+        replies: name.clone(),
+      };
+      stored.draft.replies.clear();
+      let data = serde_json::to_vec(&stored).expect("plain data encodes as JSON");
+      readable(&path, &data, parse_slot)?;
       let root = self.replies_root();
       self.store.create_dir(&root)?;
-      let name = random_id()?;
       let dir = self.replies_path(&name);
       fs::create_dir(&dir).map_err(|error| SysError::from_io(&dir, &error))?;
       sync_dir(&root)?;
       for (index, reply) in draft.replies.iter().enumerate() {
-        self.append_reply(&name, index, reply)?;
+        if let Err(error) = self.append_reply(&name, index, reply) {
+          let _ = fs::remove_dir_all(&dir);
+          return Err(error);
+        }
       }
-      let mut draft = draft.clone();
-      draft.replies.clear();
-      let stored = StoredDraft {
-        storage_format: 1,
-        draft,
-        replies: name.clone(),
-      };
       keep = Some(name);
-      serde_json::to_vec(&stored).expect("plain data encodes as JSON")
+      data
     };
     let staged = temporary(&self.store.root.join("tmp"), &data)?;
-    let path = self.draft_path();
     fs::rename(staged.path(), &path).map_err(|error| SysError::from_io(&path, &error))?;
     sync_dir(&self.dir)?;
     let _ = self.clean_replies(keep.as_deref());

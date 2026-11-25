@@ -188,7 +188,17 @@ impl Common {
 struct Pending {
   futures: FuturesUnordered<BoxFuture<'static, Completion>>,
   aborts: HashMap<CallId, AbortHandle>,
-  held: BTreeMap<CallId, Request>,
+  held: BTreeMap<CallId, HeldCall>,
+  /// The last [`HeldCall::ticket`] this process gave out or took back from
+  /// a manifest or draft, so the next hold's is new.
+  tickets: u64,
+  /// The bytes each running or answered call keeps on the host for its
+  /// reply, by call, until the reply is taken: what a read set aside before
+  /// it read, and then what the reply holds. Each is in `bytes` too.
+  replies: HashMap<CallId, usize>,
+  /// Set when the process has finished, or nothing can take its replies any
+  /// more: futures that come back from polling are dropped, not kept.
+  closed: bool,
   /// A record of every call submitted and not yet answered, held ones
   /// included, dropped when its reply is delivered.
   calls: BTreeMap<CallId, CallRecord>,
@@ -209,8 +219,9 @@ struct Pending {
   /// Held by whoever polls `futures`, so only one thread at a time does, and
   /// a second poller waits for the first instead of seeing an empty set.
   poller: Arc<Mutex<()>>,
-  /// The guest data that running calls hold, in bytes: each call adds its
-  /// [`Charge`] while it runs. Held calls aren't in it, since `held` keeps
+  /// The guest data that calls in flight hold, in bytes: each running call
+  /// adds its request's [`Charge`] while it runs, and its entry in `replies`
+  /// until its reply is taken. Held calls aren't in it, since `held` keeps
   /// their requests, which can be counted from there.
   bytes: Arc<AtomicUsize>,
 }
@@ -259,12 +270,23 @@ impl Pending {
         self.calls.len()
       )));
     }
-    let size = request.payload_bytes();
+    self.fits(request.payload_bytes(), 0, limits)
+  }
+
+  /// Refuses `size` more bytes past [`Limits::call_bytes`], given that
+  /// `own` of what's kept already is the asking call's and goes away with
+  /// it. Something that alone is larger than the limit fits when nothing
+  /// else is kept.
+  fn fits(&self, size: usize, own: usize, limits: &Limits) -> SysResult<()> {
     if size == 0 {
       return Ok(());
     }
-    let held: usize = self.held.values().map(Request::payload_bytes).sum();
-    let kept = self.bytes.load(Ordering::Relaxed) + held;
+    let held: usize = self
+      .held
+      .values()
+      .map(|held| held.request.payload_bytes())
+      .sum();
+    let kept = (self.bytes.load(Ordering::Relaxed) + held).saturating_sub(own);
     if kept > 0 && kept.saturating_add(size) > limits.call_bytes {
       return Err(SysError::again(format!(
         "calls in flight already hold {kept} bytes of data, and {size} more \
@@ -275,20 +297,93 @@ impl Pending {
     Ok(())
   }
 
-  /// Replaces the held calls with `held`, keeping a record of each, and
-  /// drops the records of the calls that were held and no longer are.
-  fn hold(&mut self, pid: Pid, held: BTreeMap<CallId, Request>) {
-    let was = std::mem::replace(&mut self.held, held);
+  /// Sets aside `size` bytes for `call`'s reply before the call reads that
+  /// much, in place of what it set aside before, or refuses with `EAGAIN`
+  /// if that would take the process past [`Limits::call_bytes`]. A call
+  /// that isn't in flight any more, as when a draft's keeper runs it, sets
+  /// nothing aside.
+  fn reserve(&mut self, call: CallId, size: usize, limits: &Limits) -> SysResult<()> {
+    if !self.calls.contains_key(&call) {
+      return Ok(());
+    }
+    let own = self.replies.get(&call).copied().unwrap_or_default();
+    if size > own {
+      self.fits(size - own, own, limits)?;
+    }
+    self.charge(call, size);
+    Ok(())
+  }
+
+  /// Counts `size` bytes for `call`'s reply from now until it's taken, in
+  /// place of what was counted before. Unlike [`reserve`](Self::reserve)
+  /// it never refuses, since the bytes are there already.
+  fn charge(&mut self, call: CallId, size: usize) {
+    if !self.calls.contains_key(&call) {
+      return;
+    }
+    let was = if size == 0 {
+      self.replies.remove(&call)
+    } else {
+      self.replies.insert(call, size)
+    };
+    let was = was.unwrap_or_default();
+    if size > was {
+      self.bytes.fetch_add(size - was, Ordering::Relaxed);
+    } else {
+      self.bytes.fetch_sub(was - size, Ordering::Relaxed);
+    }
+  }
+
+  /// Forgets what `call` kept for its reply, once the reply is taken or the
+  /// call is dropped.
+  fn uncharge(&mut self, call: CallId) {
+    if let Some(size) = self.replies.remove(&call) {
+      self.bytes.fetch_sub(size, Ordering::Relaxed);
+    }
+  }
+
+  /// The next hold's ticket.
+  fn ticket(&mut self) -> u64 {
+    self.tickets = self.tickets.saturating_add(1);
+    self.tickets
+  }
+
+  /// Replaces the held calls with `pid`'s among `held`, keeping a record
+  /// of each and the tickets they were given, and drops the records of the
+  /// calls that were held and no longer are. A held call never takes the
+  /// place of a running one: callers refuse while any call runs, and one
+  /// that still does keeps its id.
+  fn hold(&mut self, pid: Pid, held: Vec<HeldCall>) {
+    let was = std::mem::take(&mut self.held);
     for call in was.keys() {
-      if !self.held.contains_key(call) {
-        self.calls.remove(call);
+      self.calls.remove(call);
+    }
+    for held in held.into_iter().filter(|held| held.pid == pid) {
+      if self.calls.contains_key(&held.call) {
+        continue;
       }
+      self.tickets = self.tickets.max(held.ticket);
+      self.calls.insert(
+        held.call,
+        CallRecord::new(pid, held.call, &held.request, true),
+      );
+      self.held.insert(held.call, held);
     }
-    for (call, request) in &self.held {
-      self
-        .calls
-        .insert(*call, CallRecord::new(pid, *call, request, true));
+  }
+
+  /// Takes every running call out, to drop once the lock is let go: their
+  /// futures, which hold the process, and their abort handles, which this
+  /// fires. Held calls stay held.
+  fn drain(&mut self) -> FuturesUnordered<BoxFuture<'static, Completion>> {
+    for (_, abort) in self.aborts.drain() {
+      abort.abort();
     }
+    for size in std::mem::take(&mut self.replies).into_values() {
+      self.bytes.fetch_sub(size, Ordering::Relaxed);
+    }
+    self.calls.retain(|_, record| record.held);
+    self.timer = None;
+    std::mem::take(&mut self.futures)
   }
 }
 
@@ -325,18 +420,29 @@ impl<'a> Polling<'a> {
     for completion in ready {
       pending.aborts.remove(&completion.id);
       pending.calls.remove(&completion.id);
+      pending.uncharge(completion.id);
     }
-    self.restore(&mut pending);
+    let closed = self.restore(&mut pending);
+    drop(pending);
+    drop(closed);
   }
 
-  fn restore(&mut self, pending: &mut Pending) {
-    if let Some(futures) = self.futures.take() {
-      let added = std::mem::replace(&mut pending.futures, futures);
-      for future in added {
-        pending.futures.push(future);
-      }
-      pending.taken = 0;
+  /// Puts the futures back, or if the process closed meanwhile, returns them
+  /// to be dropped once the lock is let go.
+  fn restore(
+    &mut self,
+    pending: &mut Pending,
+  ) -> Option<FuturesUnordered<BoxFuture<'static, Completion>>> {
+    let futures = self.futures.take()?;
+    pending.taken = 0;
+    if pending.closed {
+      return Some(futures);
     }
+    let added = std::mem::replace(&mut pending.futures, futures);
+    for future in added {
+      pending.futures.push(future);
+    }
+    None
   }
 }
 
@@ -344,7 +450,9 @@ impl Drop for Polling<'_> {
   fn drop(&mut self) {
     if self.futures.is_some() {
       let mut pending = lock(self.pending);
-      self.restore(&mut pending);
+      let closed = self.restore(&mut pending);
+      drop(pending);
+      drop(closed);
     }
   }
 }
@@ -429,6 +537,8 @@ struct Inner {
   pending: Mutex<Pending>,
   driver: Mutex<Option<Weak<()>>>,
   cut: Arc<Cut>,
+  /// The [`Owner`] the handles on this process share, while any is held.
+  owner: Mutex<Weak<Owner>>,
 }
 
 /// A whole sandbox: its mounts, policy, process table and durable state.
@@ -470,6 +580,53 @@ impl fmt::Debug for Sandbox {
 #[derive(Clone)]
 pub struct Process {
   inner: Arc<Inner>,
+  /// Shared by every handle on the process that the host or an engine
+  /// holds; see [`Owner`]. The sandbox's own short-lived handles have none.
+  _owner: Option<Arc<Owner>>,
+}
+
+/// What the handles on one process share. A call in flight holds the
+/// process, which holds the call, so neither would ever be freed. Once the
+/// last handle goes, nothing can take those calls' replies, so dropping it
+/// drops them, and the process, and the sandbox once nothing else holds it,
+/// can go.
+struct Owner(Weak<Inner>);
+
+impl Drop for Owner {
+  fn drop(&mut self) {
+    if let Some(inner) = self.0.upgrade() {
+      let futures = lock(&inner.pending).drain();
+      drop(futures);
+    }
+  }
+}
+
+impl Process {
+  /// A handle on `inner` for the host or an engine, which shares the
+  /// process's [`Owner`] with the others.
+  fn owned(inner: Arc<Inner>) -> Self {
+    let owner = {
+      let mut slot = lock(&inner.owner);
+      slot.upgrade().unwrap_or_else(|| {
+        let owner = Arc::new(Owner(Arc::downgrade(&inner)));
+        *slot = Arc::downgrade(&owner);
+        owner
+      })
+    };
+    Self {
+      inner,
+      _owner: Some(owner),
+    }
+  }
+
+  /// A handle on `inner` for the sandbox's own use inside a call, which
+  /// doesn't keep the process's calls alive.
+  fn unowned(inner: Arc<Inner>) -> Self {
+    Self {
+      inner,
+      _owner: None,
+    }
+  }
 }
 
 impl fmt::Debug for Process {
@@ -553,14 +710,14 @@ async fn check_out(vfs: &Vfs, manifest: &Manifest) -> SysResult<()> {
 
 /// The root process's held calls in `head`. Other processes don't survive a
 /// restore, so their held calls stay in the manifest only as a record.
-fn held_calls(head: Option<&Manifest>) -> BTreeMap<CallId, Request> {
+fn held_calls(head: Option<&Manifest>) -> Vec<HeldCall> {
   head
     .map(|head| {
       head
         .held
         .iter()
         .filter(|held| held.pid == ROOT_PID)
-        .map(|held| (held.call, held.request.clone()))
+        .cloned()
         .collect()
     })
     .unwrap_or_default()
@@ -695,8 +852,11 @@ impl Sandbox {
     self.capture()?.checkpoint(images)
   }
 
-  /// Rolls every mount back to its last commit. This changes files under
-  /// every process, so it refuses with `EBUSY` while any other is running.
+  /// Rolls every mount back to its last commit, and the held calls with
+  /// them. This changes files under every process, so it refuses with
+  /// `EBUSY` while any other is running, and while the root has calls in
+  /// flight, since a held call that comes back mustn't meet a running call
+  /// with its id.
   pub fn abort(&self) -> SysResult<()> {
     self.root.abort()
   }
@@ -844,14 +1004,21 @@ impl Sandbox {
     }
   }
 
-  /// Approves process `pid`'s held `call`, which then runs.
-  pub fn release(&self, pid: Pid, call: CallId) -> SysResult<()> {
-    self.held_by(pid)?.release(call)
+  /// Approves `held`, a call from [`held`](Self::held) or
+  /// [`Run::Held`], which then runs exactly as it was held.
+  ///
+  /// Fails with `ESRCH` if its process has finished, `EINVAL` if nothing is
+  /// held under its id, and `ESTALE` if what is held there now isn't
+  /// `held`: the guest canceled the call it made and submitted another
+  /// under the same id, which the host hasn't reviewed.
+  pub fn release(&self, held: &HeldCall) -> SysResult<()> {
+    self.held_by(held.pid)?.release(held)
   }
 
-  /// Refuses process `pid`'s held `call`, which then fails with `error`.
-  pub fn reject(&self, pid: Pid, call: CallId, error: SysError) -> SysResult<()> {
-    self.held_by(pid)?.reject(call, error)
+  /// Refuses `held`, which then fails with `error`. It fails as
+  /// [`release`](Self::release) does.
+  pub fn reject(&self, held: &HeldCall, error: SysError) -> SysResult<()> {
+    self.held_by(held.pid)?.reject(held, error)
   }
 
   fn held_by(&self, pid: Pid) -> SysResult<Process> {
@@ -1085,6 +1252,14 @@ impl Process {
   pub(crate) fn abort(&self) -> SysResult<()> {
     let _capture = self.freeze_after_thaw("abort")?;
     self.alone("abort")?;
+    // The held calls come back from the last commit, and one of them mustn't
+    // meet a running call that reuses its id.
+    if self.outstanding() > 0 {
+      return Err(SysError::new(
+        Errno::Ebusy,
+        format!("{} calls are still in flight", self.outstanding()),
+      ));
+    }
     // A mount the last commit left on what it staged goes back to what that
     // commit recorded instead, a generation's version, like the rest.
     let committed = self.inner.common().committed.clone();
@@ -1110,9 +1285,10 @@ impl Process {
     self.inner.held()
   }
 
-  pub(crate) fn release(&self, call: CallId) -> SysResult<()> {
+  pub(crate) fn release(&self, held: &HeldCall) -> SysResult<()> {
     let _admission = self.inner.world.capture.admit()?;
-    let request = self.unhold(call)?;
+    let call = held.call;
+    let request = self.unhold(call, Some(held))?;
     match self.dispatch(call, request) {
       Some(result) => self.complete(call, result),
       None => self.nudge(),
@@ -1131,23 +1307,35 @@ impl Process {
     }
   }
 
-  pub(crate) fn reject(&self, call: CallId, error: SysError) -> SysResult<()> {
+  pub(crate) fn reject(&self, held: &HeldCall, error: SysError) -> SysResult<()> {
     let _admission = self.inner.world.capture.admit()?;
-    self.unhold(call)?;
-    self.complete(call, Err(error));
+    self.unhold(held.call, Some(held))?;
+    self.complete(held.call, Err(error));
     Ok(())
   }
 
-  fn unhold(&self, call: CallId) -> SysResult<Request> {
+  /// Takes `call` out of the held calls, if `reviewed`, the record the host
+  /// decided on, is still what's held under its id.
+  fn unhold(&self, call: CallId, reviewed: Option<&HeldCall>) -> SysResult<Request> {
     let mut pending = lock(&self.inner.pending);
-    let request = pending
+    let held = pending
       .held
-      .remove(&call)
+      .get(&call)
       .ok_or_else(|| SysError::invalid(format!("call {call} is not held")))?;
+    if reviewed.is_some_and(|reviewed| reviewed != held) {
+      return Err(SysError::new(
+        Errno::Estale,
+        format!(
+          "call {call} is no longer the held call that was reviewed: it was \
+           canceled, and another request is held under its id"
+        ),
+      ));
+    }
+    let held = pending.held.remove(&call).expect("looked up above");
     if let Some(record) = pending.calls.get_mut(&call) {
       record.held = false;
     }
-    Ok(request)
+    Ok(held.request)
   }
 
   fn complete(&self, call: CallId, result: SysResult<Reply>) {
@@ -1253,13 +1441,11 @@ impl Process {
   pub fn abandon(&self) {
     let _ = self.take_root_exit();
     let mut pending = lock(&self.inner.pending);
-    for (_, handle) in pending.aborts.drain() {
-      handle.abort();
-    }
-    pending.futures = FuturesUnordered::new();
+    let futures = pending.drain();
     pending.held.clear();
     pending.calls.clear();
     drop(pending);
+    drop(futures);
     self
       .inner
       .state()
@@ -1360,10 +1546,21 @@ impl Process {
     let mut polling = Polling::start(&self.inner.pending);
     let mut context = Context::from_waker(waker);
     let mut ready = Vec::new();
-    while let Poll::Ready(Some(completion)) =
-      polling.futures().poll_next_unpin(&mut context)
-    {
+    // One batch holds no more reply data than the process's calls may keep,
+    // or one reply if that's larger; the rest wait, still charged, for the
+    // next, which the waker asks for.
+    let budget = self.inner.world.limits.call_bytes;
+    let mut bytes = 0_usize;
+    while bytes < budget || ready.is_empty() {
+      let Poll::Ready(Some(completion)) = polling.futures().poll_next_unpin(&mut context)
+      else {
+        break;
+      };
+      bytes = bytes.saturating_add(completion.result.as_ref().map_or(0, reply_bytes));
       ready.push(completion);
+      if bytes >= budget {
+        waker.wake_by_ref();
+      }
     }
     polling.finish(&ready);
     ready
@@ -1504,7 +1701,7 @@ impl Process {
   }
 
   fn cancel(&self, call: CallId) -> SysResult<Reply> {
-    if self.unhold(call).is_ok() {
+    if self.unhold(call, None).is_ok() {
       self.complete(
         call,
         Err(SysError::new(
@@ -1549,7 +1746,9 @@ impl Kernel for Process {
         let reply = self.dispatch(call, request);
         if reply.is_some() {
           // Answered at once, so the engine has the reply already.
-          lock(&self.inner.pending).calls.remove(&call);
+          let mut pending = lock(&self.inner.pending);
+          pending.calls.remove(&call);
+          pending.uncharge(call);
         }
         reply
       }
@@ -1558,7 +1757,16 @@ impl Kernel for Process {
         let mut pending = lock(&self.inner.pending);
         let record = CallRecord::new(self.inner.pid, call, &request, true);
         pending.calls.insert(call, record);
-        pending.held.insert(call, request);
+        let ticket = pending.ticket();
+        pending.held.insert(
+          call,
+          HeldCall {
+            pid: self.inner.pid,
+            call,
+            ticket,
+            request,
+          },
+        );
         None
       }
     }
@@ -1635,6 +1843,33 @@ impl Kernel for Process {
   }
 }
 
+/// About how many bytes of host memory `reply` holds beyond its own size:
+/// its data, names and headers. A tool call's JSON comes from the host, so
+/// it isn't counted.
+fn reply_bytes(reply: &Reply) -> usize {
+  let pairs = |pairs: &[(String, String)]| -> usize {
+    pairs
+      .iter()
+      .map(|(name, value)| name.len() + value.len())
+      .sum()
+  };
+  match reply {
+    Reply::Bytes(bytes) => bytes.len(),
+    Reply::Response { headers, body, .. } => pairs(headers) + body.len(),
+    Reply::Head { headers, .. } | Reply::Pairs(headers) => pairs(headers),
+    Reply::Entries { entries, next } => {
+      entries
+        .iter()
+        .map(|entry| size_of::<pocket_abi::DirEntry>() + entry.name.len())
+        .sum::<usize>()
+        + next.as_ref().map_or(0, String::len)
+    }
+    Reply::Path(path) => path.len(),
+    Reply::Strings(strings) => strings.iter().map(String::len).sum(),
+    _ => 0,
+  }
+}
+
 fn unsupported(request: &Request) -> SysError {
   SysError::unsupported(format!(
     "{} (opcode {:#06x})",
@@ -1644,7 +1879,36 @@ fn unsupported(request: &Request) -> SysError {
 }
 
 impl Inner {
+  /// Sets aside `size` bytes of [`Limits::call_bytes`] for the reply to
+  /// `call`, before it reads that much, or fails with `EAGAIN` if the
+  /// process's calls hold too much already. A request that isn't a
+  /// submitted call, which its caller waits for, sets nothing aside.
+  fn reserve(&self, call: Option<CallId>, size: usize) -> SysResult<()> {
+    match call {
+      Some(call) => lock(&self.pending).reserve(call, size, &self.world.limits),
+      None => Ok(()),
+    }
+  }
+
+  /// Counts the bytes of `call`'s reply, which is ready, in place of what
+  /// it set aside, until the reply is taken.
+  fn charge_reply(&self, call: Option<CallId>, result: &SysResult<Reply>) {
+    if let Some(call) = call {
+      let size = result.as_ref().map_or(0, reply_bytes);
+      lock(&self.pending).charge(call, size);
+    }
+  }
+
   fn refused(&self, request: &Request) -> Option<SysError> {
+    // What a request carries can end up in a manifest or a draft, which must
+    // read back: see `MAX_NESTING`.
+    if request.nesting() > pocket_abi::buffers::MAX_NESTING {
+      return Some(SysError::invalid(format!(
+        "{} nests JSON more than {} levels deep",
+        request.name(),
+        pocket_abi::buffers::MAX_NESTING
+      )));
+    }
     (self.cut.cutoff() == Some(Cutoff::All) && !survives(request))
       .then(|| canceled(request.name()))
   }
@@ -1706,6 +1970,7 @@ impl Inner {
       if result.is_ok() {
         inner.writeback_after(bytes).await;
       }
+      inner.charge_reply(call, &result);
       result
     });
     capture::Polling::wrap(
@@ -1758,24 +2023,23 @@ impl Process {
       (state.umask, state.environ.clone())
     };
 
-    Ok(Process {
-      inner: Arc::new(Inner {
-        world: Arc::clone(world),
-        pid: HOST,
-        state: Mutex::new(State {
-          cwd: top,
-          umask,
-          args: Vec::new(),
-          environ,
-          fds: BTreeMap::new(),
-          exit: None,
-          finished: false,
-        }),
-        pending: Mutex::default(),
-        driver: Mutex::default(),
-        cut: Arc::default(),
+    Ok(Process::owned(Arc::new(Inner {
+      world: Arc::clone(world),
+      pid: HOST,
+      state: Mutex::new(State {
+        cwd: top,
+        umask,
+        args: Vec::new(),
+        environ,
+        fds: BTreeMap::new(),
+        exit: None,
+        finished: false,
       }),
-    })
+      pending: Mutex::default(),
+      driver: Mutex::default(),
+      cut: Arc::default(),
+      owner: Mutex::default(),
+    })))
   }
 
   /// Lets go of the cwd's open reference, for a context that won't be used
@@ -1809,7 +2073,7 @@ impl World {
     lock(&self.processes)
       .get(&pid)
       .and_then(Weak::upgrade)
-      .map(|inner| Process { inner })
+      .map(Process::owned)
   }
 
   fn held(&self) -> Vec<HeldCall> {
@@ -1824,7 +2088,7 @@ impl World {
     lock(&self.processes)
       .values()
       .filter_map(Weak::upgrade)
-      .map(|inner| Process { inner })
+      .map(Process::owned)
       .collect()
   }
 
@@ -1860,14 +2124,6 @@ impl Inner {
   }
 
   fn held(&self) -> Vec<HeldCall> {
-    lock(&self.pending)
-      .held
-      .iter()
-      .map(|(call, request)| HeldCall {
-        pid: self.pid,
-        call: *call,
-        request: request.clone(),
-      })
-      .collect()
+    lock(&self.pending).held.values().cloned().collect()
   }
 }

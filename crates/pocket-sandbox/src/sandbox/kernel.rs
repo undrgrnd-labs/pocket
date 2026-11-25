@@ -241,7 +241,31 @@ impl Inner {
       let next = capture.orphans.len() as u64;
       let id = *capture.orphans.entry(loc).or_insert(next);
       if id == next {
-        let bytes = self.read_all(loc, metadata.size).await?;
+        // Orphans are copied into the record whole, so what they all hold
+        // together is bounded, and read no further than that bound.
+        let held: usize = capture
+          .orphaned
+          .iter()
+          .map(|orphan| orphan.bytes.len())
+          .sum();
+        let room = self.world.limits.orphan_bytes.saturating_sub(held);
+        let bytes = self
+          .read_up_to(loc, metadata.size, room)
+          .await
+          .map_err(|error| {
+            if error.errno == Errno::Efbig {
+              SysError::new(
+                Errno::Efbig,
+                format!(
+                  "open files that were deleted hold more than {} bytes, which is \
+                   more than a checkpoint or draft carries; close them first",
+                  self.world.limits.orphan_bytes
+                ),
+              )
+            } else {
+              error
+            }
+          })?;
         capture.orphaned.push(Orphan {
           id,
           mount,

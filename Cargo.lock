@@ -1692,6 +1692,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "walrus",
+ "wasmparser 0.258.3",
  "wasmtime",
 ]
 

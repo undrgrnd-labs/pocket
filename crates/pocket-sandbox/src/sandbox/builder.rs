@@ -411,14 +411,15 @@ impl Builder {
       }),
       driver: Mutex::default(),
       cut: Arc::default(),
+      owner: Mutex::default(),
     });
     inner.world.register(&inner);
     *pocket_abi::lock(&inner.world.writeback_worker) =
       super::writeback::start(&inner, self.writeback_ticks)?;
     let host = host(&inner, top, fds);
     Ok(Sandbox {
-      root: Process { inner },
-      host: Process { inner: host },
+      root: Process::owned(inner),
+      host: Process::owned(host),
     })
   }
 }
@@ -445,6 +446,7 @@ fn host(
     pending: Mutex::default(),
     driver: Mutex::default(),
     cut: Arc::default(),
+    owner: Mutex::default(),
   })
 }
 

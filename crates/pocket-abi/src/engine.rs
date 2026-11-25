@@ -393,7 +393,7 @@ pub fn decode_request_with<T: serde::de::DeserializeOwned>(
     }
     attached.push(attachment);
   }
-  crate::buffers::decode(&header, attached)
+  crate::buffers::decode_guest(&header, attached)
     .map_err(|error| crate::SysError::invalid(error.to_string()))
 }
 
@@ -458,6 +458,21 @@ mod tests {
       let error = decode_request::<Request>(&memory, (0, 0), table).expect_err("refused");
       assert_eq!(error.errno, Errno::Einval);
     }
+  }
+
+  #[test]
+  fn a_request_nested_too_deep_is_refused_with_einval() {
+    let depth = crate::buffers::MAX_NESTING;
+    let header = format!(
+      r#"{{"op":"call","name":"t","arguments":{}{}}}"#,
+      "[".repeat(depth),
+      "]".repeat(depth)
+    );
+    let len = u32::try_from(header.len()).expect("fits");
+    let error = decode_request::<Request>(header.as_bytes(), (0, len), (0, 0))
+      .expect_err("refused");
+    assert_eq!(error.errno, Errno::Einval);
+    assert!(error.message.contains("levels deep"), "{error:?}");
   }
 
   #[test]

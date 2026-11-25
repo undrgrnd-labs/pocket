@@ -13,6 +13,7 @@ workspace = true
 pocket-abi.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+wasmparser.workspace = true
 wasmtime = { workspace = true, features = ["cranelift"] }
 
 [dev-dependencies]

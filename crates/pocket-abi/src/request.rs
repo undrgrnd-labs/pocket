@@ -345,6 +345,18 @@ impl Request {
     }
   }
 
+  /// How deeply the JSON values the request carries nest: a tool call's
+  /// arguments and a control's value. See [`json_nesting`].
+  pub fn nesting(&self) -> usize {
+    match self {
+      Self::Call { arguments, .. } => json_nesting(arguments),
+      Self::Control {
+        value: Some(value), ..
+      } => json_nesting(value),
+      _ => 0,
+    }
+  }
+
   pub fn opcode(&self) -> u16 {
     match self {
       Self::Cancel { .. } => 0x0001,
@@ -448,4 +460,24 @@ impl Request {
       Self::List { .. } => "list",
     }
   }
+}
+
+/// How deeply `value` nests arrays and objects: 0 for a scalar, 1 for `[]`,
+/// as [`buffers::nesting`](crate::buffers::nesting) counts its text. It
+/// walks without recursing, so a value built on the host however deep can't
+/// overflow the stack.
+pub fn json_nesting(value: &serde_json::Value) -> usize {
+  use serde_json::Value;
+  let mut deepest = 0;
+  let mut stack = vec![(value, 0_usize)];
+  while let Some((value, depth)) = stack.pop() {
+    let children: Box<dyn Iterator<Item = &Value>> = match value {
+      Value::Array(items) => Box::new(items.iter()),
+      Value::Object(map) => Box::new(map.values()),
+      _ => continue,
+    };
+    deepest = deepest.max(depth + 1);
+    stack.extend(children.map(|child| (child, depth + 1)));
+  }
+  deepest
 }

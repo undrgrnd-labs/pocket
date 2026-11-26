@@ -1,11 +1,11 @@
 use super::files::{MAX_READ, endpoint, stream_metadata};
 use super::spawn::Spawn;
-use super::{Inner, OpenFile, Opened, Target, unsupported};
+use super::{Inner, OpenFile, Opened, Slot, Target, unsupported};
 use crate::pipe::pipe;
 use crate::vfs::Loc;
 use pocket_abi::{
-  CallId, Errno, Kind, Metadata, OpenFlags, READDIR_PAGE, Reply, Request, SysError,
-  SysResult, lock,
+  Errno, Kind, Metadata, OpenFlags, READDIR_PAGE, Reply, Request, SysError, SysResult,
+  lock,
 };
 use pocket_vfs::{Attr, FILE_READ_CHUNK};
 use std::sync::{Arc, Mutex};
@@ -19,7 +19,7 @@ impl Inner {
   pub(super) async fn handle(
     self: Arc<Self>,
     request: Request,
-    call: Option<CallId>,
+    call: Option<Slot>,
   ) -> SysResult<Reply> {
     match &request {
       Request::Cancel { .. } => Err(SysError::invalid("cancel must be submitted")),
@@ -469,7 +469,7 @@ impl Inner {
   pub(super) async fn write_fd(
     &self,
     mut request: Request,
-    call: Option<CallId>,
+    call: Option<Slot>,
     wait_for_pipe: bool,
   ) -> SysResult<Reply> {
     // A pipe write records the whole request, so it does that first.
@@ -502,7 +502,7 @@ impl Inner {
     loc: Loc,
     size: u64,
     max: usize,
-    call: Option<CallId>,
+    call: Option<Slot>,
   ) -> SysResult<Vec<u8>> {
     if call.is_none() {
       return self.read_up_to(loc, size, max).await;

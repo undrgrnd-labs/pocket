@@ -34,9 +34,6 @@ pub struct CallRecord {
   /// The effect class the call was admitted under, once it was: a held call
   /// has none until it's released.
   pub effect: Option<Effect>,
-  /// The idempotency key the call carries, if any: a fetch's
-  /// `Idempotency-Key` header.
-  pub key: Option<String>,
   /// Whether the call is held for approval, so it hasn't run.
   pub held: bool,
 }
@@ -52,7 +49,6 @@ impl CallRecord {
       name: request.name().into(),
       request: copy.then(|| request.clone()),
       effect: None,
-      key: key(request),
       held,
     }
   }
@@ -63,9 +59,11 @@ impl CallRecord {
   ///   calls;
   /// - a `Pure`, `Read` or `Staged` call, or an idempotent `Immediate` one,
   ///   has the same effect however many times it runs;
-  /// - a non-idempotent `Immediate` call is reissuable only if it carries an
-  ///   idempotency key, which lets the other side see the second attempt is
-  ///   the first one again.
+  /// - a non-idempotent `Immediate` call never is: there's no telling
+  ///   whether it happened. An idempotency key the guest put on it doesn't
+  ///   change that, since nothing tells the host the other side honors it; a
+  ///   [`Network`](pocket_contracts::Network) that knows it does can classify
+  ///   such a request as idempotent instead.
   ///
   /// A call the sandbox kept no copy of, or one with no effect class, is
   /// never reissuable.
@@ -78,7 +76,7 @@ impl CallRecord {
     }
     match self.effect {
       Some(Effect::Pure | Effect::Read { .. } | Effect::Staged) => true,
-      Some(Effect::Immediate { idempotent }) => idempotent || self.key.is_some(),
+      Some(Effect::Immediate { idempotent }) => idempotent,
       None => false,
     }
   }
@@ -121,17 +119,6 @@ pub struct Timer {
   /// When the timer is due, on the sandbox's realtime clock: an absolute
   /// time, so it means the same in another process.
   pub deadline: Timestamp,
-}
-
-/// The idempotency key `request` carries, if any.
-fn key(request: &Request) -> Option<String> {
-  let Request::Fetch { headers, .. } = request else {
-    return None;
-  };
-  headers
-    .iter()
-    .find(|(name, _)| name.eq_ignore_ascii_case("idempotency-key"))
-    .map(|(_, value)| value.clone())
 }
 
 /// One effect the sandbox admitted: the request that caused it and its class.
@@ -189,14 +176,13 @@ mod tests {
   }
 
   #[test]
-  fn an_idempotency_key_makes_an_immediate_call_reissuable() {
+  fn a_guest_idempotency_key_does_not_make_an_immediate_call_reissuable() {
     let request = fetch(
       "POST",
       vec![("Idempotency-Key".to_owned(), "abc".to_owned())],
     );
     let record = admitted(&request, Effect::Immediate { idempotent: false });
-    assert_eq!(record.key.as_deref(), Some("abc"));
-    assert!(record.reissuable());
+    assert!(!record.reissuable());
   }
 
   #[test]

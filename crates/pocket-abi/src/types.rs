@@ -330,10 +330,10 @@ pub enum Effect {
   /// world. The sandbox records each one in the next generation's manifest.
   ///
   /// With `idempotent` set, doing it twice is the same as doing it once, so
-  /// it can be run again. Without it, it can be run again only if the call
-  /// carries an idempotency key; otherwise a call in flight when its agent
-  /// is swapped out has an unknown outcome, because there's no telling
-  /// whether it happened. A contained sandbox refuses every `Immediate`
+  /// it can be run again. Without it, a call in flight when its agent is
+  /// swapped out has an unknown outcome, because there's no telling whether
+  /// it happened. An idempotency key the guest attaches doesn't change
+  /// that: only the host's classification of the request does. A contained sandbox refuses every `Immediate`
   /// effect with `EACCES`.
   Immediate { idempotent: bool },
 }

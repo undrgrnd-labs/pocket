@@ -1,13 +1,14 @@
 use super::files::{endpoint, null, too_many_files};
 use super::{
-  DEFAULT_PATH, Inner, MAX_FDS, Process, SCRIPT_DEPTH, STDIN, State, Target, WASM_MAGIC,
+  DEFAULT_PATH, Inner, MAX_FDS, Process, SCRIPT_DEPTH, STDIN, Slot, State, Target,
+  WASM_MAGIC,
 };
 use crate::pipe::pipe;
 use crate::process::{Executable, Image, Launched, too_many};
 use crate::vfs::Loc;
 use pocket_abi::{
-  CallId, Clock, Errno, ExitStatus, Fd, Interest, Kind, MAX_SCRIPT_BYTES, MAX_WASM_BYTES,
-  Pid, Reply, Signal, Stdio, SysError, SysResult, Timestamp, lock,
+  Clock, Errno, ExitStatus, Fd, Interest, Kind, MAX_SCRIPT_BYTES, MAX_WASM_BYTES, Pid,
+  Reply, Signal, Stdio, SysError, SysResult, Timestamp, lock,
 };
 use std::collections::BTreeMap;
 use std::future::poll_fn;
@@ -21,7 +22,7 @@ const HEAD: u32 = 4;
 pub(super) struct Spawn<'a> {
   /// The submitted call this is, if it is one, whose share of the call
   /// budget the program's image takes while it's read.
-  pub(super) call: Option<CallId>,
+  pub(super) call: Option<Slot>,
   pub(super) program: &'a str,
   pub(super) args: &'a [String],
   pub(super) env: &'a [(String, String)],
@@ -103,8 +104,10 @@ impl Inner {
       let mut pending = lock(&self.pending);
       pending.closed = true;
       pending.held.clear();
+      pending.holding.clear();
       let futures = pending.drain();
       pending.calls.clear();
+      pending.ids.clear();
       futures
     };
     drop(futures);
@@ -146,7 +149,7 @@ impl Inner {
     &self,
     mut argv: Vec<String>,
     path: &str,
-    call: Option<CallId>,
+    call: Option<Slot>,
   ) -> SysResult<(Executable, Vec<String>)> {
     let mut program = argv[0].clone();
     for _ in 0..SCRIPT_DEPTH {

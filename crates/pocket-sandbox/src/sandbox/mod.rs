@@ -227,26 +227,57 @@ impl Common {
   }
 }
 
+/// The host's own name for one call: given out when the call is admitted,
+/// never to another call in this host process, and never shown to the guest.
+///
+/// Everything the host keeps for a call is keyed by its slot, not by the
+/// [`CallId`] the engine chose. The engine's id is looked up once, when it
+/// submits or cancels a call (see [`Pending::ids`]), and only names the
+/// reply on its way back. So an id the guest reuses can never reach what
+/// the host keeps for an earlier call under it: a late reply, a charge, a
+/// record or a hold the host has already reviewed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Slot(u64);
+
+impl Slot {
+  fn new() -> Self {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    Self(NEXT.fetch_add(1, Ordering::Relaxed))
+  }
+}
+
+/// A call's reply, and the slot of the call it answers.
+struct Finished {
+  slot: Slot,
+  completion: Completion,
+}
+
+type CallFuture = BoxFuture<'static, Finished>;
+
 struct Pending {
-  futures: FuturesUnordered<BoxFuture<'static, Completion>>,
-  aborts: HashMap<CallId, AbortHandle>,
-  held: BTreeMap<CallId, HeldCall>,
+  futures: FuturesUnordered<CallFuture>,
+  aborts: HashMap<Slot, AbortHandle>,
+  held: BTreeMap<Slot, HeldCall>,
   /// The last [`HeldCall::ticket`] this process gave out or took back from
   /// a manifest or draft, so the next hold's is new.
   tickets: u64,
   /// What each running or answered call keeps on the host for its reply,
   /// by call, until the reply is taken: what a read set aside before it
   /// read, and then what the reply holds.
-  replies: HashMap<CallId, Charge>,
+  replies: HashMap<Slot, Charge>,
   /// What each held call's request holds, by call, until it's released,
   /// rejected or canceled.
-  holding: HashMap<CallId, Charge>,
+  holding: HashMap<Slot, Charge>,
   /// Set when the process has finished, or nothing can take its replies any
   /// more: futures that come back from polling are dropped, not kept.
   closed: bool,
   /// A record of every call submitted and not yet answered, held ones
   /// included, dropped when its reply is delivered.
-  calls: BTreeMap<CallId, CallRecord>,
+  calls: BTreeMap<Slot, CallRecord>,
+  /// The slot of each call the engine has submitted and not yet taken the
+  /// reply to, by the engine's id for it: the only place that id is looked
+  /// up.
+  ids: HashMap<CallId, Slot>,
   /// When the engine's next timer is due, if it's idle waiting for one.
   timer: Option<Timestamp>,
   /// Whoever last polled for completions with [`Process::poll_completions`],
@@ -289,6 +320,7 @@ impl Pending {
       holding: HashMap::new(),
       closed: false,
       calls: BTreeMap::new(),
+      ids: HashMap::new(),
       timer: None,
       waker: None,
       blocker: None,
@@ -306,7 +338,7 @@ impl Pending {
   /// a request the host already reviewed, or run outside the count. What it
   /// returns holds the request's data until the call is done with it.
   fn admit(&self, call: CallId, request: &Request, limits: &Limits) -> SysResult<Charge> {
-    if self.calls.contains_key(&call) {
+    if self.ids.contains_key(&call) {
       return Err(SysError::new(
         Errno::Ebusy,
         format!("call {call} is already in flight: wait for its reply"),
@@ -334,7 +366,7 @@ impl Pending {
   /// if that would take the process past [`Limits::call_bytes`] or the
   /// sandbox past [`Limits::sandbox_bytes`]. A call that isn't in flight any
   /// more, as when a draft's keeper runs it, sets nothing aside.
-  fn reserve(&mut self, call: CallId, size: usize) -> SysResult<()> {
+  fn reserve(&mut self, call: Slot, size: usize) -> SysResult<()> {
     if !self.calls.contains_key(&call) {
       return Ok(());
     }
@@ -349,7 +381,7 @@ impl Pending {
   /// Counts `size` bytes for `call`'s reply from now until it's taken, in
   /// place of what was counted before. Unlike [`reserve`](Self::reserve)
   /// it never refuses, since the bytes are there already.
-  fn charge(&mut self, call: CallId, size: usize) {
+  fn charge(&mut self, call: Slot, size: usize) {
     if !self.calls.contains_key(&call) {
       return;
     }
@@ -365,10 +397,30 @@ impl Pending {
       .set(size);
   }
 
-  /// Forgets what `call` kept for its reply, once the reply is taken or the
-  /// call is dropped.
-  fn uncharge(&mut self, call: CallId) {
-    self.replies.remove(&call);
+  /// A new slot for the engine's `call`, whose reply is on its way.
+  fn claim(&mut self, call: CallId) -> Slot {
+    let slot = Slot::new();
+    self.ids.insert(call, slot);
+    slot
+  }
+
+  /// Keeps `record` under `slot`, as the call the engine knows by
+  /// `record.call`.
+  fn track(&mut self, slot: Slot, record: CallRecord) {
+    self.ids.insert(record.call, slot);
+    self.calls.insert(slot, record);
+  }
+
+  /// Forgets the call in `slot`, which the engine knew by `call`, once its
+  /// reply is taken or dropped.
+  fn forget(&mut self, slot: Slot, call: CallId) {
+    self.aborts.remove(&slot);
+    self.calls.remove(&slot);
+    self.replies.remove(&slot);
+    self.holding.remove(&slot);
+    if self.ids.get(&call) == Some(&slot) {
+      self.ids.remove(&call);
+    }
   }
 
   /// The next hold's ticket.
@@ -384,34 +436,33 @@ impl Pending {
   /// that still does keeps its id.
   fn hold(&mut self, pid: Pid, held: Vec<HeldCall>) {
     let was = std::mem::take(&mut self.held);
-    for call in was.keys() {
-      self.calls.remove(call);
-      self.holding.remove(call);
+    for (slot, held) in was {
+      self.forget(slot, held.call);
     }
     for held in held.into_iter().filter(|held| held.pid == pid) {
-      if self.calls.contains_key(&held.call) {
+      if self.ids.contains_key(&held.call) {
         continue;
       }
       self.tickets = self.tickets.max(held.ticket);
-      self.calls.insert(
-        held.call,
-        CallRecord::new(pid, held.call, &held.request, true),
-      );
+      let slot = Slot::new();
+      self.track(slot, CallRecord::new(pid, held.call, &held.request, true));
       let charge = self.kept(held.request.payload_bytes());
-      self.holding.insert(held.call, charge);
-      self.held.insert(held.call, held);
+      self.holding.insert(slot, charge);
+      self.held.insert(slot, held);
     }
   }
 
   /// Takes every running call out, to drop once the lock is let go: their
   /// futures, which hold the process, and their abort handles, which this
   /// fires. Held calls stay held.
-  fn drain(&mut self) -> FuturesUnordered<BoxFuture<'static, Completion>> {
+  fn drain(&mut self) -> FuturesUnordered<CallFuture> {
     for (_, abort) in self.aborts.drain() {
       abort.abort();
     }
     self.replies.clear();
     self.calls.retain(|_, record| record.held);
+    let calls = &self.calls;
+    self.ids.retain(|_, slot| calls.contains_key(slot));
     self.timer = None;
     std::mem::take(&mut self.futures)
   }
@@ -422,7 +473,7 @@ impl Pending {
 /// unwinds, so a panic in a call's poll doesn't lose the others.
 struct Polling<'a> {
   pending: &'a Mutex<Pending>,
-  futures: Option<FuturesUnordered<BoxFuture<'static, Completion>>>,
+  futures: Option<FuturesUnordered<CallFuture>>,
 }
 
 impl<'a> Polling<'a> {
@@ -437,7 +488,7 @@ impl<'a> Polling<'a> {
     }
   }
 
-  fn futures(&mut self) -> &mut FuturesUnordered<BoxFuture<'static, Completion>> {
+  fn futures(&mut self) -> &mut FuturesUnordered<CallFuture> {
     self
       .futures
       .as_mut()
@@ -445,12 +496,10 @@ impl<'a> Polling<'a> {
   }
 
   /// Puts the futures back, and forgets the calls in `ready`, which are done.
-  fn finish(mut self, ready: &[Completion]) {
+  fn finish(mut self, ready: &[Finished]) {
     let mut pending = lock(self.pending);
-    for completion in ready {
-      pending.aborts.remove(&completion.id);
-      pending.calls.remove(&completion.id);
-      pending.uncharge(completion.id);
+    for finished in ready {
+      pending.forget(finished.slot, finished.completion.id);
     }
     let closed = self.restore(&mut pending);
     drop(pending);
@@ -459,10 +508,7 @@ impl<'a> Polling<'a> {
 
   /// Puts the futures back, or if the process closed meanwhile, returns them
   /// to be dropped once the lock is let go.
-  fn restore(
-    &mut self,
-    pending: &mut Pending,
-  ) -> Option<FuturesUnordered<BoxFuture<'static, Completion>>> {
+  fn restore(&mut self, pending: &mut Pending) -> Option<FuturesUnordered<CallFuture>> {
     let futures = self.futures.take()?;
     pending.taken = 0;
     if pending.closed {
@@ -1325,10 +1371,10 @@ impl Process {
 
   pub(crate) fn release(&self, held: &HeldCall) -> SysResult<()> {
     let _admission = self.inner.world.capture.admit()?;
-    let call = held.call;
-    let (request, charge) = self.unhold(call, Some(held))?;
-    match self.dispatch(call, request, charge) {
-      Some(result) => self.complete(call, result),
+    let slot = self.reviewed(held)?;
+    let (request, charge) = self.unhold(slot)?;
+    match self.dispatch(slot, held.call, request, charge) {
+      Some(result) => self.complete(slot, held.call, result),
       None => self.nudge(),
     }
     Ok(())
@@ -1347,24 +1393,23 @@ impl Process {
 
   pub(crate) fn reject(&self, held: &HeldCall, error: SysError) -> SysResult<()> {
     let _admission = self.inner.world.capture.admit()?;
-    self.unhold(held.call, Some(held))?;
-    self.complete(held.call, Err(error));
+    let slot = self.reviewed(held)?;
+    self.unhold(slot)?;
+    self.complete(slot, held.call, Err(error));
     Ok(())
   }
 
-  /// Takes `call` out of the held calls, if `reviewed`, the record the host
-  /// decided on, is still what's held under its id.
-  fn unhold(
-    &self,
-    call: CallId,
-    reviewed: Option<&HeldCall>,
-  ) -> SysResult<(Request, Charge)> {
-    let mut pending = lock(&self.inner.pending);
-    let held = pending
-      .held
-      .get(&call)
-      .ok_or_else(|| SysError::invalid(format!("call {call} is not held")))?;
-    if reviewed.is_some_and(|reviewed| reviewed != held) {
+  /// The slot of the held call `reviewed` is the record of, which the host
+  /// decided on, found by its ticket and only if it's still exactly what's
+  /// held. The engine's id for the call doesn't find it: the engine can
+  /// cancel a held call and hold another under the same id.
+  fn reviewed(&self, reviewed: &HeldCall) -> SysResult<Slot> {
+    let pending = lock(&self.inner.pending);
+    let call = reviewed.call;
+    if let Some((&slot, _)) = pending.held.iter().find(|(_, held)| *held == reviewed) {
+      return Ok(slot);
+    }
+    if pending.held.values().any(|held| held.call == call) {
       return Err(SysError::new(
         Errno::Estale,
         format!(
@@ -1373,18 +1418,30 @@ impl Process {
         ),
       ));
     }
-    let held = pending.held.remove(&call).expect("looked up above");
-    let charge = pending.holding.remove(&call).unwrap_or_default();
-    if let Some(record) = pending.calls.get_mut(&call) {
+    Err(SysError::invalid(format!("call {call} is not held")))
+  }
+
+  /// Takes the call in `slot` out of the held calls.
+  fn unhold(&self, slot: Slot) -> SysResult<(Request, Charge)> {
+    let mut pending = lock(&self.inner.pending);
+    let held = pending
+      .held
+      .remove(&slot)
+      .ok_or_else(|| SysError::invalid("the call is not held"))?;
+    let charge = pending.holding.remove(&slot).unwrap_or_default();
+    if let Some(record) = pending.calls.get_mut(&slot) {
       record.held = false;
     }
     Ok((held.request, charge))
   }
 
-  fn complete(&self, call: CallId, result: SysResult<Reply>) {
+  /// Answers the call in `slot`, which the engine knows by `call`, with
+  /// `result`.
+  fn complete(&self, slot: Slot, call: CallId, result: SysResult<Reply>) {
+    let completion = Completion { id: call, result };
     lock(&self.inner.pending)
       .futures
-      .push(ready(Completion { id: call, result }).boxed());
+      .push(ready(Finished { slot, completion }).boxed());
     self.nudge();
   }
 
@@ -1486,7 +1543,9 @@ impl Process {
     let mut pending = lock(&self.inner.pending);
     let futures = pending.drain();
     pending.held.clear();
+    pending.holding.clear();
     pending.calls.clear();
+    pending.ids.clear();
     drop(pending);
     drop(futures);
     self
@@ -1595,18 +1654,22 @@ impl Process {
     let budget = self.inner.world.limits.call_bytes;
     let mut bytes = 0_usize;
     while bytes < budget || ready.is_empty() {
-      let Poll::Ready(Some(completion)) = polling.futures().poll_next_unpin(&mut context)
+      let Poll::Ready(Some(finished)) = polling.futures().poll_next_unpin(&mut context)
       else {
         break;
       };
-      bytes = bytes.saturating_add(completion.result.as_ref().map_or(0, reply_bytes));
-      ready.push(completion);
+      let result = finished.completion.result.as_ref();
+      bytes = bytes.saturating_add(result.map_or(0, reply_bytes));
+      ready.push(finished);
       if bytes >= budget {
         waker.wake_by_ref();
       }
     }
     polling.finish(&ready);
     ready
+      .into_iter()
+      .map(|finished| finished.completion)
+      .collect()
   }
 
   /// Waits for completions, until `wake_at` if there's no sooner news, and
@@ -1709,19 +1772,20 @@ impl Process {
     }
   }
 
-  /// Starts `request` as `call`, keeping a record of it until its reply is
-  /// delivered. The reply comes back here if it's ready at once, and then
-  /// whoever takes it decides what becomes of the record.
+  /// Starts `request` in `slot`, as the call the engine knows by `call`,
+  /// keeping a record of it until its reply is delivered. The reply comes
+  /// back here if it's ready at once, and then whoever takes it decides
+  /// what becomes of the record.
   fn dispatch(
     &self,
+    slot: Slot,
     call: CallId,
     request: Request,
     charge: Charge,
   ) -> Option<SysResult<Reply>> {
     lock(&self.inner.pending)
-      .calls
-      .insert(call, CallRecord::new(self.inner.pid, call, &request, false));
-    let mut future = self.inner.guarded(request, Some(call));
+      .track(slot, CallRecord::new(self.inner.pid, call, &request, false));
+    let mut future = self.inner.guarded(request, Some(slot));
     let waker = noop_waker();
     if let Poll::Ready(result) = future.as_mut().poll(&mut Context::from_waker(&waker)) {
       return Some(result);
@@ -1731,24 +1795,31 @@ impl Process {
     let mut pending = lock(&self.inner.pending);
     let task = Abortable::new(future, registration).map(move |outcome| {
       drop(charge);
-      Completion {
-        id: call,
-        result: outcome.unwrap_or_else(|_| {
-          Err(SysError::new(
-            Errno::Ecanceled,
-            format!("call {call} was canceled"),
-          ))
-        }),
+      let result = outcome.unwrap_or_else(|_| {
+        Err(SysError::new(
+          Errno::Ecanceled,
+          format!("call {call} was canceled"),
+        ))
+      });
+      Finished {
+        slot,
+        completion: Completion { id: call, result },
       }
     });
     pending.futures.push(task.boxed());
-    pending.aborts.insert(call, handle);
+    pending.aborts.insert(slot, handle);
     None
   }
 
   fn cancel(&self, call: CallId) -> SysResult<Reply> {
-    if self.unhold(call, None).is_ok() {
+    let not_pending = || SysError::invalid(format!("call {call} is not pending"));
+    let slot = *lock(&self.inner.pending)
+      .ids
+      .get(&call)
+      .ok_or_else(not_pending)?;
+    if self.unhold(slot).is_ok() {
       self.complete(
+        slot,
         call,
         Err(SysError::new(
           Errno::Ecanceled,
@@ -1757,12 +1828,12 @@ impl Process {
       );
       return Ok(Reply::Unit);
     }
-    match lock(&self.inner.pending).aborts.remove(&call) {
+    match lock(&self.inner.pending).aborts.remove(&slot) {
       Some(handle) => {
         handle.abort();
         Ok(Reply::Unit)
       }
-      None => Err(SysError::invalid(format!("call {call} is not pending"))),
+      None => Err(not_pending()),
     }
   }
 }
@@ -1780,6 +1851,10 @@ impl Kernel for Process {
     if let Request::Cancel { call: target } = request {
       return Some(self.cancel(target));
     }
+    let request = match canonical(request) {
+      Ok(request) => request,
+      Err(error) => return Some(Err(error)),
+    };
     if let Some(error) = self.inner.refused(&request) {
       return Some(Err(error));
     }
@@ -1788,14 +1863,13 @@ impl Kernel for Process {
       Ok(charge) => charge,
       Err(error) => return Some(Err(error)),
     };
+    let slot = Slot::new();
     match self.verdict(&request) {
       Verdict::Allow => {
-        let reply = self.dispatch(call, request, charge);
+        let reply = self.dispatch(slot, call, request, charge);
         if reply.is_some() {
           // Answered at once, so the engine has the reply already.
-          let mut pending = lock(&self.inner.pending);
-          pending.calls.remove(&call);
-          pending.uncharge(call);
+          lock(&self.inner.pending).forget(slot, call);
         }
         reply
       }
@@ -1803,11 +1877,11 @@ impl Kernel for Process {
       Verdict::Hold => {
         let mut pending = lock(&self.inner.pending);
         let record = CallRecord::new(self.inner.pid, call, &request, true);
-        pending.calls.insert(call, record);
+        pending.track(slot, record);
         let ticket = pending.ticket();
-        pending.holding.insert(call, charge);
+        pending.holding.insert(slot, charge);
         pending.held.insert(
-          call,
+          slot,
           HeldCall {
             pid: self.inner.pid,
             call,
@@ -1827,6 +1901,10 @@ impl Kernel for Process {
   fn begin(&mut self, request: Request) -> Blocked {
     let _admission = match self.inner.world.capture.enter() {
       Ok(admission) => admission,
+      Err(error) => return Blocked::Ready(Err(error)),
+    };
+    let request = match canonical(request) {
+      Ok(request) => request,
       Err(error) => return Blocked::Ready(Err(error)),
     };
     if let Some(error) = self.inner.refused(&request) {
@@ -1894,6 +1972,41 @@ impl Kernel for Process {
 /// About how many bytes of host memory `reply` holds beyond its own size:
 /// its data, names and headers. A tool call's JSON comes from the host, so
 /// it isn't counted.
+/// `request` in the one form everything after admission sees: Policy, the
+/// call's record, a hold the host reviews, the network's classification and
+/// the fetch itself. A fetch's method is upper case, and must be an HTTP
+/// token, and its header names are lower case. Turning the guest's spelling
+/// into this once, before anything checks it, means no check can pass on
+/// one spelling while what runs uses another.
+fn canonical(mut request: Request) -> SysResult<Request> {
+  if let Request::Fetch {
+    method, headers, ..
+  } = &mut request
+  {
+    let token = |text: &str| {
+      !text.is_empty()
+        && text
+          .bytes()
+          .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+    };
+    if !token(method) {
+      return Err(SysError::invalid(format!(
+        "{method:?} is not an HTTP method"
+      )));
+    }
+    method.make_ascii_uppercase();
+    for (name, _) in headers.iter_mut() {
+      if !token(name) {
+        return Err(SysError::invalid(format!(
+          "{name:?} is not an HTTP header name"
+        )));
+      }
+      name.make_ascii_lowercase();
+    }
+  }
+  Ok(request)
+}
+
 fn reply_bytes(reply: &Reply) -> usize {
   let pairs = |pairs: &[(String, String)]| -> usize {
     pairs
@@ -1931,7 +2044,7 @@ impl Inner {
   /// `call`, before it reads that much, or fails with `EAGAIN` if the
   /// process's calls hold too much already. A request that isn't a
   /// submitted call, which its caller waits for, sets nothing aside.
-  fn reserve(&self, call: Option<CallId>, size: usize) -> SysResult<()> {
+  fn reserve(&self, call: Option<Slot>, size: usize) -> SysResult<()> {
     match call {
       Some(call) => lock(&self.pending).reserve(call, size),
       None => Ok(()),
@@ -1940,7 +2053,7 @@ impl Inner {
 
   /// Counts the bytes of `call`'s reply, which is ready, in place of what
   /// it set aside, until the reply is taken.
-  fn charge_reply(&self, call: Option<CallId>, result: &SysResult<Reply>) {
+  fn charge_reply(&self, call: Option<Slot>, result: &SysResult<Reply>) {
     if let Some(call) = call {
       let size = result.as_ref().map_or(0, reply_bytes);
       lock(&self.pending).charge(call, size);
@@ -1979,14 +2092,14 @@ impl Inner {
 
   /// Serves `request`, the engine's `call` if it came through
   /// [`Kernel::submit`], so the call's record learns its effect class.
-  fn guarded(self: &Arc<Self>, request: Request, call: Option<CallId>) -> PendingReply {
+  fn guarded(self: &Arc<Self>, request: Request, call: Option<Slot>) -> PendingReply {
     self.guarded_io(request, call, true)
   }
 
   fn guarded_io(
     self: &Arc<Self>,
     request: Request,
-    call: Option<CallId>,
+    call: Option<Slot>,
     wait_for_pipe: bool,
   ) -> PendingReply {
     let resume = match &request {
@@ -2158,7 +2271,7 @@ impl Inner {
   /// only until it can move some bytes, and then finishes. A draft can then
   /// be taken while it waits, and a swap-in issues it again once the pipe
   /// is back. The record keeps a copy of `request` for that.
-  fn pipe_call(&self, fd: Fd, call: Option<CallId>, request: &Request) {
+  fn pipe_call(&self, fd: Fd, call: Option<Slot>, request: &Request) {
     if let Some(call) = call
       && matches!(self.target(fd), Ok(Target::Pipe(_)))
       && let Some(record) = lock(&self.pending).calls.get_mut(&call)
@@ -2169,7 +2282,7 @@ impl Inner {
   }
 
   /// Notes that `call` was admitted under `effect`, in its record.
-  fn admitted(&self, call: Option<CallId>, effect: pocket_abi::Effect) {
+  fn admitted(&self, call: Option<Slot>, effect: pocket_abi::Effect) {
     if let Some(call) = call
       && let Some(record) = lock(&self.pending).calls.get_mut(&call)
     {

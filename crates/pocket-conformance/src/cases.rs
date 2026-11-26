@@ -664,16 +664,26 @@ pub static CASES: &[Case] = &[
   case(
     "full.case-matches-features",
     Level::Full,
-    "names differing only in case behave as `case_sensitive` declares",
+    "names differing only in case behave as `case_sensitive` declares, or are refused",
     WRITES,
     NONE,
     &[Step::Js(
       r#"
       fs.writeFileSync(p("Case.txt"), "upper");
-      fs.writeFileSync(p("case.txt"), "lower");
+      let refused = false;
+      try {
+        fs.writeFileSync(p("case.txt"), "lower");
+      } catch (error) {
+        if (features.caseSensitive || error.code !== "EEXIST") throw error;
+        refused = true;
+      }
       if (features.caseSensitive) {
         same(text("Case.txt"), "upper", "Case.txt on a case-sensitive mount");
         same(text("case.txt"), "lower", "case.txt on a case-sensitive mount");
+      } else if (refused) {
+        // A mount that holds names only as spelled refuses another spelling
+        // of one it has, rather than reach the same file through it.
+        same(text("Case.txt"), "upper", "Case.txt when case.txt is refused");
       } else {
         same(text("Case.txt"), "lower", "Case.txt on a case-insensitive mount");
       }

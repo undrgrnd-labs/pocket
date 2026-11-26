@@ -1969,20 +1969,29 @@ impl Kernel for Process {
   }
 }
 
-/// About how many bytes of host memory `reply` holds beyond its own size:
-/// its data, names and headers. A tool call's JSON comes from the host, so
-/// it isn't counted.
 /// `request` in the one form everything after admission sees: Policy, the
 /// call's record, a hold the host reviews, the network's classification and
 /// the fetch itself. A fetch's method is upper case, and must be an HTTP
-/// token, and its header names are lower case. Turning the guest's spelling
-/// into this once, before anything checks it, means no check can pass on
-/// one spelling while what runs uses another.
+/// token; its URL is an absolute http(s) URL as the WHATWG parser writes it
+/// back, so tabs and newlines are gone, the scheme and host are lower case
+/// and the host is in its ASCII form; its header names are lower case, and
+/// no header value holds CR, LF or NUL. Turning the guest's spelling into
+/// this once, before anything checks it, means no check can pass on one
+/// spelling while what runs uses another.
 fn canonical(mut request: Request) -> SysResult<Request> {
   if let Request::Fetch {
-    method, headers, ..
+    method,
+    url,
+    headers,
+    ..
   } = &mut request
   {
+    let parsed = url::Url::parse(url)
+      .map_err(|error| SysError::invalid(format!("{url:?} is not a URL: {error}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+      return Err(SysError::invalid(format!("{url:?} is not an http(s) URL")));
+    }
+    *url = parsed.into();
     let token = |text: &str| {
       !text.is_empty()
         && text
@@ -2003,10 +2012,21 @@ fn canonical(mut request: Request) -> SysResult<Request> {
       }
       name.make_ascii_lowercase();
     }
+    if let Some((name, _)) = headers
+      .iter()
+      .find(|(_, value)| value.bytes().any(|byte| matches!(byte, b'\r' | b'\n' | 0)))
+    {
+      return Err(SysError::invalid(format!(
+        "the {name} header's value holds CR, LF or NUL"
+      )));
+    }
   }
   Ok(request)
 }
 
+/// About how many bytes of host memory `reply` holds beyond its own size:
+/// its data, names and headers. A tool call's JSON comes from the host, so
+/// it isn't counted.
 fn reply_bytes(reply: &Reply) -> usize {
   let pairs = |pairs: &[(String, String)]| -> usize {
     pairs

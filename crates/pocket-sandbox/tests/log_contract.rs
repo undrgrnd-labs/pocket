@@ -446,7 +446,6 @@ fn cancellation_tombstones_reject_invalid_formats_and_executable_state() {
     name: "call".into(),
     request: None,
     effect: None,
-    key: None,
     held: false,
   });
   save(invalid);

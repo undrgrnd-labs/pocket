@@ -69,6 +69,7 @@ pocket-abi = { path = "crates/pocket-abi" }
 pocket-contracts = { path = "crates/pocket-contracts" }
 pocket-http = { path = "crates/pocket-http" }
 pocket-sandbox = { path = "crates/pocket-sandbox" }
+pocket-store = { path = "crates/pocket-store" }
 pocket-fixture = { path = "crates/pocket-fixture" }
 pocket-wasi = { path = "crates/pocket-wasi" }
 pocket-vfs = { path = "crates/pocket-vfs" }

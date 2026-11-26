@@ -13,13 +13,13 @@ use pocket_abi::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::OutboxEntry;
 use crate::manifest::{
   Draft, FsDraft, Manifest, Manifests, Promotion, Retention, SavedReply, carry,
   check_filesystem_draft, check_name, check_next, check_parent, fold, is_listed_name,
   random_id, superseded,
 };
 use crate::store::Collected;
+use pocket_contracts::OutboxEntry;
 use pocket_vfs::Op;
 use pocket_vfs::{Objects, check_id, object_id};
 
@@ -31,8 +31,8 @@ static INSTANCES: AtomicU64 = AtomicU64::new(0);
 /// Flushes `file`, at `path`, to disk. A failure is an error: the caller is
 /// about to report something as saved, and it might not be.
 fn sync(path: &Path, file: &File) -> SysResult<()> {
-  #[cfg(test)]
-  faults::sync(path)?;
+  #[cfg(any(test, feature = "testing"))]
+  crate::testing::sync(path)?;
   file
     .sync_all()
     .map_err(|error| SysError::from_io(path, &error))
@@ -54,8 +54,8 @@ fn sync_dir(path: &Path) -> SysResult<()> {
 fn sync_lazily(path: &Path, file: &File) -> SysResult<()> {
   #[cfg(target_vendor = "apple")]
   {
-    #[cfg(test)]
-    faults::sync(path)?;
+    #[cfg(any(test, feature = "testing"))]
+    crate::testing::sync(path)?;
     rustix::fs::fsync(file).map_err(|error| SysError::from_io(path, &error.into()))
   }
   #[cfg(not(target_vendor = "apple"))]
@@ -614,8 +614,8 @@ impl DirStore {
     // second read. That takes a whole swap-in and step within one
     // collection's scan.
     let (leased, reaped) = self.leases()?;
-    #[cfg(test)]
-    hooks::after_leases();
+    #[cfg(any(test, feature = "testing"))]
+    crate::testing::after_leases();
     let (reachable, reaped_later) = self.reachable(leased)?;
     let mut collected = Collected {
       leases: reaped + reaped_later,
@@ -778,7 +778,7 @@ impl DirStore {
     }
   }
 
-  fn object(&self, id: &str) -> PathBuf {
+  pub(crate) fn object(&self, id: &str) -> PathBuf {
     self.root.join("objects").join(&id[..2]).join(&id[2..])
   }
 
@@ -1243,7 +1243,7 @@ fn parse_draft(path: &Path, data: &[u8]) -> SysResult<Draft> {
 }
 
 impl DirManifests {
-  fn generations_dir(&self) -> PathBuf {
+  pub(crate) fn generations_dir(&self) -> PathBuf {
     self.dir.join("generations")
   }
 
@@ -1328,7 +1328,7 @@ impl DirManifests {
     Ok(Some(slot.draft))
   }
 
-  fn filesystem_draft_path(&self) -> PathBuf {
+  pub(crate) fn filesystem_draft_path(&self) -> PathBuf {
     self.dir.join("filesystem-draft")
   }
 
@@ -2194,525 +2194,6 @@ impl Manifests for DirManifests {
   }
 }
 
-/// Sync failures injected by tests, which can't make a real disk fail.
-#[cfg(test)]
-mod faults {
-  use super::*;
-
-  /// Paths under which a sync fails, and every path synced so far.
-  static FAILING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
-  static SYNCED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
-
-  pub(super) fn sync(path: &Path) -> SysResult<()> {
-    if lock(&FAILING).iter().any(|prefix| path.starts_with(prefix)) {
-      return Err(SysError::io(format!(
-        "{}: injected sync failure",
-        path.display()
-      )));
-    }
-    lock(&SYNCED).push(path.to_owned());
-    Ok(())
-  }
-
-  /// Makes syncs under `prefix` fail until [`heal`] is called with it.
-  pub(super) fn fail(prefix: &Path) {
-    lock(&FAILING).push(prefix.to_owned());
-  }
-
-  pub(super) fn heal(prefix: &Path) {
-    lock(&FAILING).retain(|failing| failing != prefix);
-  }
-
-  /// Whether `path` has been synced since `forget` was last called on it.
-  pub(super) fn synced(path: &Path) -> bool {
-    lock(&SYNCED).iter().any(|synced| synced == path)
-  }
-
-  pub(super) fn forget(path: &Path) {
-    lock(&SYNCED).retain(|synced| synced != path);
-  }
-}
-
-/// Code a test runs in the middle of a collection on its own thread, to
-/// interleave other processes' work with the collector's reads.
-#[cfg(test)]
-mod hooks {
-  use std::cell::RefCell;
-
-  thread_local! {
-    static AFTER_LEASES: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-  }
-
-  /// Runs `hook` once, the next time this thread's collection has read the
-  /// leases and not yet the logs or the draft slots.
-  pub(super) fn set_after_leases(hook: impl FnOnce() + 'static) {
-    AFTER_LEASES.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
-  }
-
-  pub(super) fn after_leases() {
-    if let Some(hook) = AFTER_LEASES.with(|slot| slot.borrow_mut().take()) {
-      hook();
-    }
-  }
-}
-
-#[cfg(test)]
-mod tests {
-  use super::*;
-
-  /// A swap-in that lands between the collector's read of the leases and its
-  /// read of the draft slot moves the draft's files from the slot into the
-  /// lease, both behind the collector, which must still find them.
-  #[test]
-  fn a_draft_swapped_in_during_a_collection_keeps_its_files() {
-    let dir = tempfile::tempdir().unwrap();
-    let text = b"only the draft has this";
-    let draft = {
-      let store = DirStore::open(dir.path()).unwrap();
-      let log = store.manifests("swap").unwrap();
-      let sandbox = crate::Sandbox::builder()
-        .root(
-          pocket_vfs::MemoryStore::durable(pocket_abi::MountCaps::VERSIONED, store)
-            .open(),
-        )
-        .manifests(log.clone())
-        .build()
-        .unwrap();
-      sandbox
-        .write_file("/swapped.txt", text, pocket_abi::mode::FILE)
-        .unwrap();
-      let draft = sandbox
-        .draft(vec![crate::ProcessImage::root("image")])
-        .unwrap();
-      log.save_draft(draft.clone()).wait().unwrap();
-      draft
-    };
-    let id = object_id(text);
-
-    // Another process swaps the draft in and resumes it, consuming the slot.
-    let store = DirStore::open(dir.path()).unwrap();
-    let sandbox = Arc::new(
-      crate::Sandbox::builder()
-        .root(
-          pocket_vfs::MemoryStore::durable(
-            pocket_abi::MountCaps::VERSIONED,
-            store.clone(),
-          )
-          .open(),
-        )
-        .manifests(store.manifests("swap").unwrap())
-        .build()
-        .unwrap(),
-    );
-    let collector = DirStore::open(dir.path()).unwrap();
-    hooks::set_after_leases({
-      let sandbox = Arc::clone(&sandbox);
-      move || {
-        sandbox.swap_in(&draft).unwrap();
-        sandbox.resume(&draft, None).unwrap();
-      }
-    });
-    collector.collect_with_grace(Duration::ZERO).unwrap();
-    assert_eq!(sandbox.drafted().unwrap(), None, "the hook ran");
-    assert!(
-      collector.object(&id).exists(),
-      "the draft's file was collected"
-    );
-    assert_eq!(sandbox.read_file("/swapped.txt").unwrap(), text);
-  }
-
-  fn put(store: &DirStore, data: &[u8]) -> SysResult<String> {
-    store.put_object(data)
-  }
-
-  fn fanout(store: &DirStore, data: &[u8]) -> PathBuf {
-    store.object(&object_id(data)).parent().unwrap().to_owned()
-  }
-
-  fn temporaries(store: &DirStore) -> usize {
-    read_dir(&store.root.join("tmp")).unwrap().len()
-  }
-
-  #[test]
-  fn cancellation_write_failure_preserves_the_original_draft() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = DirStore::open(dir.path()).unwrap();
-    let log = store.manifests("cancel").unwrap();
-    let draft = crate::testing::cancellation_draft(Arc::new(log.clone()));
-    let original = fs::read(log.draft_path()).unwrap();
-    let tmp = store.root.join("tmp");
-    faults::fail(&tmp);
-    let result = log.cancel_draft(&draft.id).wait();
-    faults::heal(&tmp);
-    assert_eq!(result.unwrap_err().errno, Errno::Eio);
-    assert_eq!(fs::read(log.draft_path()).unwrap(), original);
-    assert_eq!(log.draft().wait().unwrap(), Some(draft.clone()));
-    assert!(log.cancel_draft(&draft.id).wait().unwrap());
-    assert!(log.draft().wait().unwrap().unwrap().cancelled);
-    assert_eq!(log.head().wait().unwrap(), None);
-  }
-
-  #[test]
-  fn cancellation_sync_failure_retains_history_and_can_retry() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = DirStore::open(dir.path()).unwrap();
-    let log = store.manifests("cancel").unwrap();
-    let draft = crate::testing::cancellation_draft(Arc::new(log.clone()));
-    faults::fail(&log.dir);
-    let result = log.cancel_draft(&draft.id).wait();
-    faults::heal(&log.dir);
-    assert_eq!(result.unwrap_err().errno, Errno::Eio);
-    let retained = log.draft().wait().unwrap().unwrap();
-    assert!(retained.cancelled);
-    assert_eq!(retained.effects, draft.effects);
-    assert_eq!(log.take_draft(&draft.id).wait().unwrap(), None);
-    assert!(log.cancel_draft(&draft.id).wait().unwrap());
-    let reopened = DirStore::open(dir.path()).unwrap();
-    let log = reopened.manifests("cancel").unwrap();
-    assert_eq!(log.draft().wait().unwrap(), Some(retained));
-    assert_eq!(log.head().wait().unwrap(), None);
-  }
-
-  #[test]
-  fn cancelled_effect_history_preserves_filesystem_draft_through_reopen_and_collection() {
-    let dir = tempfile::tempdir().unwrap();
-    let (draft, files) = {
-      let store = DirStore::open(dir.path()).unwrap();
-      let log = store.manifests("cancel").unwrap();
-      let draft = crate::testing::cancellation_draft(Arc::new(log.clone()));
-      let sandbox = crate::Sandbox::builder()
-        .root(
-          pocket_vfs::MemoryStore::durable(
-            pocket_abi::MountCaps::VERSIONED,
-            store.clone(),
-          )
-          .open(),
-        )
-        .manifests(log.clone())
-        .build()
-        .unwrap();
-      sandbox
-        .write_file("/saved", b"saved independently", pocket_abi::mode::FILE)
-        .unwrap();
-      sandbox.flush().unwrap();
-      let files = fs::read(log.filesystem_draft_path()).unwrap();
-      log.cancel_draft(&draft.id).wait().unwrap();
-      assert_eq!(fs::read(log.filesystem_draft_path()).unwrap(), files);
-      assert_eq!(log.head().wait().unwrap(), None);
-      assert_eq!(log.undelivered().wait().unwrap(), []);
-      (draft, files)
-    };
-    let store = DirStore::open(dir.path()).unwrap();
-    store.collect_with_grace(Duration::ZERO).unwrap();
-    let log = store.manifests("cancel").unwrap();
-    assert_eq!(fs::read(log.filesystem_draft_path()).unwrap(), files);
-    let cancelled = log.draft().wait().unwrap().unwrap();
-    assert!(cancelled.cancelled);
-    assert_eq!(cancelled.effects, draft.effects);
-    let sandbox = crate::Sandbox::builder()
-      .root(
-        pocket_vfs::MemoryStore::durable(pocket_abi::MountCaps::VERSIONED, store).open(),
-      )
-      .manifests(log.clone())
-      .recover_filesystem(true)
-      .build()
-      .unwrap();
-    assert_eq!(sandbox.read_file("/saved").unwrap(), b"saved independently");
-    assert_eq!(
-      sandbox.read_file("/uncommitted").unwrap_err().errno,
-      Errno::Enoent
-    );
-    assert_eq!(sandbox.swap_in(&draft).unwrap_err().errno, Errno::Estale);
-    assert_eq!(fs::read(log.filesystem_draft_path()).unwrap(), files);
-    let committed = sandbox.commit().unwrap();
-    assert_eq!(committed.effects, draft.effects);
-    assert_eq!(committed.outbox, []);
-    assert_eq!(log.draft().wait().unwrap(), None);
-  }
-
-  #[test]
-  fn a_failed_object_sync_is_an_error_and_leaves_nothing_behind() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = DirStore::open(dir.path()).unwrap();
-    let tmp = store.root.join("tmp");
-    faults::fail(&tmp);
-    let error = put(&store, b"lost").unwrap_err();
-    faults::heal(&tmp);
-    assert_eq!(error.errno, Errno::Eio, "{error:?}");
-    assert_eq!(temporaries(&store), 0);
-    assert!(!store.object(&object_id(b"lost")).exists());
-
-    put(&store, b"lost").unwrap();
-    assert_eq!(store.get_object(&object_id(b"lost")).unwrap(), b"lost");
-  }
-
-  #[test]
-  fn a_directory_whose_sync_failed_is_synced_again() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = DirStore::open(dir.path()).unwrap();
-    let fanout = fanout(&store, b"object");
-    faults::fail(&fanout);
-    assert_eq!(put(&store, b"object").unwrap_err().errno, Errno::Eio);
-    faults::heal(&fanout);
-    assert!(
-      fanout.is_dir(),
-      "the directory was created before its sync failed"
-    );
-
-    faults::forget(&fanout);
-    put(&store, b"object").unwrap();
-    assert!(faults::synced(&fanout));
-  }
-
-  #[test]
-  fn an_object_already_there_is_synced_before_it_is_reused() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = DirStore::open(dir.path()).unwrap();
-    put(&store, b"shared").unwrap();
-    let fanout = fanout(&store, b"shared");
-
-    // Another process installed it, and might not have synced it yet.
-    let other = DirStore::open(dir.path()).unwrap();
-    faults::forget(&fanout);
-    put(&other, b"shared").unwrap();
-    assert!(faults::synced(&fanout));
-  }
-
-  #[test]
-  fn a_failed_manifest_sync_says_the_generation_may_be_linked() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = DirStore::open(dir.path()).unwrap();
-    let manifests = store.manifests("context").unwrap();
-    let generations = manifests.generations_dir();
-    faults::fail(&generations);
-    let manifest = Manifest {
-      format: Manifest::FORMAT,
-      generation: 1,
-      ..Manifest::default()
-    };
-    let error = manifests.commit(None, &manifest).unwrap_err();
-    faults::heal(&generations);
-    assert_eq!(error.errno, Errno::Eio);
-    assert!(error.message.contains("may not survive"), "{error:?}");
-    assert_eq!(manifests.list().unwrap(), [1]);
-    assert_eq!(temporaries(&store), 0);
-    assert_eq!(
-      serde_json::to_value(&error)
-        .unwrap()
-        .pointer("/transaction/status"),
-      Some(&serde_json::json!("linked")),
-      "a linked generation needs an explicit uncertain-durability outcome"
-    );
-  }
-
-  #[test]
-  fn a_promotion_whose_markers_fail_still_returns_its_generation() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = DirStore::open(dir.path()).unwrap();
-    let parent = store.manifests("main").unwrap();
-    let generation = |generation, outbox| Manifest {
-      format: Manifest::FORMAT,
-      generation,
-      mounts: Vec::new(),
-      outbox,
-      held: Vec::new(),
-      images: Vec::new(),
-      fences: Vec::new(),
-      effects: Vec::new(),
-      kernel: None,
-      trusted_wasm: Vec::new(),
-    };
-    parent.commit(None, &generation(1, Vec::new())).unwrap();
-    let child = parent.fork("try").unwrap();
-    let entry = OutboxEntry {
-      sequence: 1,
-      tool: "messages.post".to_owned(),
-      arguments: serde_json::Value::Null,
-      receipt: serde_json::Value::Null,
-      key: None,
-    };
-    child.commit(Some(1), &generation(2, vec![entry])).unwrap();
-
-    let delivered = child.dir.join("delivered");
-    faults::fail(&delivered);
-    let promoted = parent.promote(&child);
-    faults::heal(&delivered);
-    let promoted = promoted.expect("the promotion happened");
-    assert_eq!(promoted.manifest.generation, 2);
-    assert_eq!(parent.list().unwrap(), [1, 2]);
-    let unmarked = &promoted.recovery[0].error;
-    assert_eq!(unmarked.errno, Errno::Eio);
-    assert!(
-      unmarked.message.contains("generation 2 is promoted"),
-      "{unmarked:?}"
-    );
-  }
-
-  #[test]
-  fn a_failed_manifest_sync_says_the_generation_may_be_linked_without_requeuing_outbox() {
-    #[derive(Clone, Default)]
-    struct Publisher(Arc<Mutex<Vec<String>>>);
-    impl crate::Host for Publisher {
-      fn tools(&self) -> Vec<pocket_abi::ToolDescriptor> {
-        vec![pocket_abi::ToolDescriptor::new(
-          "publish",
-          [pocket_abi::Effect::Staged],
-        )]
-      }
-      fn call(
-        &self,
-        _caller: &crate::Caller,
-        _name: &str,
-        value: serde_json::Value,
-        _effect: pocket_abi::Effect,
-      ) -> Op<serde_json::Value> {
-        Op::ok(value)
-      }
-      fn publish(&self, _entry: &OutboxEntry, key: &str) -> Op<()> {
-        self.0.lock().unwrap().push(key.to_owned());
-        Op::ok(())
-      }
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let store = DirStore::open(dir.path()).unwrap();
-    let manifests = store.manifests("linked").unwrap();
-    let publisher = Publisher::default();
-    let sandbox = crate::Sandbox::builder()
-      .manifests(manifests.clone())
-      .host(publisher.clone())
-      .build()
-      .unwrap();
-    sandbox
-      .request(pocket_abi::Request::Call {
-        name: "publish".into(),
-        arguments: serde_json::Value::Null,
-        effect: Some(pocket_abi::Effect::Staged),
-      })
-      .unwrap();
-    let generations = manifests.generations_dir();
-    faults::fail(&generations);
-    let error = sandbox.commit().unwrap_err();
-    faults::heal(&generations);
-    assert_eq!(error.errno, Errno::Eio);
-    assert_eq!(sandbox.head().unwrap().unwrap().outbox.len(), 1);
-    assert!(
-      sandbox.outbox().is_empty(),
-      "a visible generation owns its outbox even when its sync fails"
-    );
-    manifests.confirm(1).wait().unwrap();
-    assert_eq!(sandbox.head().unwrap().unwrap().generation, 1);
-    sandbox.checkout(&sandbox.head().unwrap().unwrap()).unwrap();
-    let next = sandbox.commit().unwrap();
-    assert_eq!(next.generation, 2);
-    assert_eq!(next.outbox, Vec::<OutboxEntry>::new());
-    assert_eq!(sandbox.deliver().unwrap().len(), 1);
-    assert_eq!(publisher.0.lock().unwrap().len(), 1);
-  }
-
-  #[test]
-  fn a_linked_promotion_keeps_child_delivery_until_durability_is_confirmed() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = DirStore::open(dir.path()).unwrap();
-    let parent = store.manifests("parent").unwrap();
-    let first = Manifest {
-      format: Manifest::FORMAT,
-      generation: 1,
-      ..Manifest::default()
-    };
-    parent.commit(None, &first).unwrap();
-    let child = parent.fork("child").unwrap();
-    let outbox: Vec<_> = (1..=2)
-      .map(|sequence| OutboxEntry {
-        sequence,
-        tool: "publish".into(),
-        arguments: serde_json::Value::Null,
-        receipt: serde_json::Value::Null,
-        key: None,
-      })
-      .collect();
-    let second = Manifest {
-      generation: 2,
-      outbox,
-      ..first
-    };
-    child.commit(Some(1), &second).unwrap();
-    let before = child.undelivered().wait().unwrap();
-    let incarnation = child.incarnation_id().unwrap();
-    let keys: Vec<_> = before
-      .iter()
-      .map(|(generation, entry)| {
-        crate::manifest::delivery_key("child", &incarnation, *generation, entry)
-      })
-      .collect();
-    let generations = parent.generations_dir();
-    faults::fail(&generations);
-    let error = parent.promote(&child).unwrap_err();
-    faults::heal(&generations);
-    let outcome = error.transaction.unwrap();
-    assert!(matches!(*outcome, TransactionOutcome::Linked { .. }));
-    assert_eq!(outcome.context(), "parent");
-    assert_eq!(outcome.generation(), 2);
-    assert_eq!(outcome.recovery().len(), 3);
-    assert_eq!(outcome.recovery()[0].action, RecoveryAction::SyncGeneration);
-    for (issue, sequence) in outcome.recovery()[1..].iter().zip(1..=2) {
-      assert_eq!(
-        issue.action,
-        RecoveryAction::MarkChildOutbox {
-          context: "child".into(),
-          generation: 2,
-          sequence
-        }
-      );
-      assert!(!child.delivered_path(2, sequence).exists());
-    }
-    assert_eq!(child.undelivered().wait().unwrap(), before);
-    faults::fail(&generations);
-    let unconfirmed = parent.confirm(2).wait().unwrap_err();
-    faults::heal(&generations);
-    assert!(matches!(
-      *unconfirmed.transaction.unwrap(),
-      TransactionOutcome::Linked { generation: 2, .. }
-    ));
-    assert_eq!(child.undelivered().wait().unwrap(), before);
-    parent.confirm(2).wait().unwrap();
-    assert_eq!(parent.list().unwrap(), [1, 2]);
-    for sequence in 1..=2 {
-      child.delivered(2, sequence).wait().unwrap();
-    }
-    assert_eq!(
-      child.undelivered().wait().unwrap(),
-      Vec::<(u64, OutboxEntry)>::new()
-    );
-    let inherited: Vec<_> = parent
-      .undelivered()
-      .wait()
-      .unwrap()
-      .into_iter()
-      .map(|(_, entry)| entry.key.unwrap())
-      .collect();
-    assert_eq!(inherited, keys);
-    let retry = parent.promote(&child).unwrap_err();
-    assert_eq!(retry.errno, Errno::Estale);
-    assert!(retry.transaction.is_none());
-    assert_eq!(parent.list().unwrap(), [1, 2]);
-  }
-
-  #[test]
-  fn a_failed_delivery_sync_is_an_error() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = DirStore::open(dir.path()).unwrap();
-    let manifests = store.manifests("context").unwrap();
-    let delivered = manifests.dir.join("delivered");
-    faults::fail(&delivered);
-    let result = match manifests.delivered(1, 1) {
-      Op::Ready(result) => result,
-      Op::Later(_) => unreachable!("DirManifests is synchronous"),
-    };
-    faults::heal(&delivered);
-    assert_eq!(result.unwrap_err().errno, Errno::Eio);
-  }
-}
-
 impl crate::store::Log for DirManifests {
   fn durable(&self) -> bool {
     true
@@ -2803,5 +2284,318 @@ impl crate::store::DurableStore for DirStore {
 
   fn collect(&self) -> SysResult<Collected> {
     DirStore::collect(self)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::EffectRecord;
+  use crate::manifest::delivery_key;
+
+  /// Saves into `log` a draft with an `Immediate` effect and a staged
+  /// outbox entry, as a sandbox that made a tool call and staged a fetch
+  /// would.
+  pub(super) fn effect_draft(log: &DirManifests) -> Draft {
+    let draft = Draft {
+      format: Draft::FORMAT,
+      id: random_id().unwrap(),
+      cancelled: false,
+      base: None,
+      mounts: Vec::new(),
+      images: vec![crate::ProcessImage::root("image")],
+      held: Vec::new(),
+      outbox: vec![OutboxEntry {
+        sequence: 2,
+        tool: "fetch".into(),
+        arguments: serde_json::json!({"method": "POST"}),
+        receipt: serde_json::Value::Null,
+        key: None,
+      }],
+      sequence: 2,
+      effects: vec![EffectRecord {
+        opcode: 0,
+        name: "call".into(),
+        effect: pocket_abi::Effect::Immediate { idempotent: false },
+        tool: Some("messages.post".into()),
+        input: Some(serde_json::json!({"message": "already sent"})),
+      }],
+      calls: Vec::new(),
+      timers: Vec::new(),
+      replies: Vec::new(),
+      reads: Vec::new(),
+      kernel: None,
+    };
+    log.save_draft(draft.clone()).wait().unwrap();
+    draft
+  }
+
+  fn put(store: &DirStore, data: &[u8]) -> SysResult<String> {
+    store.put_object(data)
+  }
+
+  fn fanout(store: &DirStore, data: &[u8]) -> PathBuf {
+    store.object(&object_id(data)).parent().unwrap().to_owned()
+  }
+
+  fn temporaries(store: &DirStore) -> usize {
+    read_dir(&store.root.join("tmp")).unwrap().len()
+  }
+
+  #[test]
+  fn cancellation_write_failure_preserves_the_original_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = DirStore::open(dir.path()).unwrap();
+    let log = store.manifests("cancel").unwrap();
+    let draft = effect_draft(&log);
+    let original = fs::read(log.draft_path()).unwrap();
+    let tmp = store.root.join("tmp");
+    crate::testing::fail(&tmp);
+    let result = log.cancel_draft(&draft.id).wait();
+    crate::testing::heal(&tmp);
+    assert_eq!(result.unwrap_err().errno, Errno::Eio);
+    assert_eq!(fs::read(log.draft_path()).unwrap(), original);
+    assert_eq!(log.draft().wait().unwrap(), Some(draft.clone()));
+    assert!(log.cancel_draft(&draft.id).wait().unwrap());
+    assert!(log.draft().wait().unwrap().unwrap().cancelled);
+    assert_eq!(log.head().wait().unwrap(), None);
+  }
+
+  #[test]
+  fn cancellation_sync_failure_retains_history_and_can_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = DirStore::open(dir.path()).unwrap();
+    let log = store.manifests("cancel").unwrap();
+    let draft = effect_draft(&log);
+    crate::testing::fail(&log.dir);
+    let result = log.cancel_draft(&draft.id).wait();
+    crate::testing::heal(&log.dir);
+    assert_eq!(result.unwrap_err().errno, Errno::Eio);
+    let retained = log.draft().wait().unwrap().unwrap();
+    assert!(retained.cancelled);
+    assert_eq!(retained.effects, draft.effects);
+    assert_eq!(log.take_draft(&draft.id).wait().unwrap(), None);
+    assert!(log.cancel_draft(&draft.id).wait().unwrap());
+    let reopened = DirStore::open(dir.path()).unwrap();
+    let log = reopened.manifests("cancel").unwrap();
+    assert_eq!(log.draft().wait().unwrap(), Some(retained));
+    assert_eq!(log.head().wait().unwrap(), None);
+  }
+  #[test]
+  fn a_failed_object_sync_is_an_error_and_leaves_nothing_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = DirStore::open(dir.path()).unwrap();
+    let tmp = store.root.join("tmp");
+    crate::testing::fail(&tmp);
+    let error = put(&store, b"lost").unwrap_err();
+    crate::testing::heal(&tmp);
+    assert_eq!(error.errno, Errno::Eio, "{error:?}");
+    assert_eq!(temporaries(&store), 0);
+    assert!(!store.object(&object_id(b"lost")).exists());
+
+    put(&store, b"lost").unwrap();
+    assert_eq!(store.get_object(&object_id(b"lost")).unwrap(), b"lost");
+  }
+
+  #[test]
+  fn a_directory_whose_sync_failed_is_synced_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = DirStore::open(dir.path()).unwrap();
+    let fanout = fanout(&store, b"object");
+    crate::testing::fail(&fanout);
+    assert_eq!(put(&store, b"object").unwrap_err().errno, Errno::Eio);
+    crate::testing::heal(&fanout);
+    assert!(
+      fanout.is_dir(),
+      "the directory was created before its sync failed"
+    );
+
+    crate::testing::watch(&fanout);
+    put(&store, b"object").unwrap();
+    assert!(crate::testing::synced(&fanout));
+  }
+
+  #[test]
+  fn an_object_already_there_is_synced_before_it_is_reused() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = DirStore::open(dir.path()).unwrap();
+    put(&store, b"shared").unwrap();
+    let fanout = fanout(&store, b"shared");
+
+    // Another process installed it, and might not have synced it yet.
+    let other = DirStore::open(dir.path()).unwrap();
+    crate::testing::watch(&fanout);
+    put(&other, b"shared").unwrap();
+    assert!(crate::testing::synced(&fanout));
+  }
+
+  #[test]
+  fn a_failed_manifest_sync_says_the_generation_may_be_linked() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = DirStore::open(dir.path()).unwrap();
+    let manifests = store.manifests("context").unwrap();
+    let generations = manifests.generations_dir();
+    crate::testing::fail(&generations);
+    let manifest = Manifest {
+      format: Manifest::FORMAT,
+      generation: 1,
+      ..Manifest::default()
+    };
+    let error = manifests.commit(None, &manifest).unwrap_err();
+    crate::testing::heal(&generations);
+    assert_eq!(error.errno, Errno::Eio);
+    assert!(error.message.contains("may not survive"), "{error:?}");
+    assert_eq!(manifests.list().unwrap(), [1]);
+    assert_eq!(temporaries(&store), 0);
+    assert_eq!(
+      serde_json::to_value(&error)
+        .unwrap()
+        .pointer("/transaction/status"),
+      Some(&serde_json::json!("linked")),
+      "a linked generation needs an explicit uncertain-durability outcome"
+    );
+  }
+
+  #[test]
+  fn a_promotion_whose_markers_fail_still_returns_its_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = DirStore::open(dir.path()).unwrap();
+    let parent = store.manifests("main").unwrap();
+    let generation = |generation, outbox| Manifest {
+      format: Manifest::FORMAT,
+      generation,
+      mounts: Vec::new(),
+      outbox,
+      held: Vec::new(),
+      images: Vec::new(),
+      fences: Vec::new(),
+      effects: Vec::new(),
+      kernel: None,
+      trusted_wasm: Vec::new(),
+    };
+    parent.commit(None, &generation(1, Vec::new())).unwrap();
+    let child = parent.fork("try").unwrap();
+    let entry = OutboxEntry {
+      sequence: 1,
+      tool: "messages.post".to_owned(),
+      arguments: serde_json::Value::Null,
+      receipt: serde_json::Value::Null,
+      key: None,
+    };
+    child.commit(Some(1), &generation(2, vec![entry])).unwrap();
+
+    let delivered = child.dir.join("delivered");
+    crate::testing::fail(&delivered);
+    let promoted = parent.promote(&child);
+    crate::testing::heal(&delivered);
+    let promoted = promoted.expect("the promotion happened");
+    assert_eq!(promoted.manifest.generation, 2);
+    assert_eq!(parent.list().unwrap(), [1, 2]);
+    let unmarked = &promoted.recovery[0].error;
+    assert_eq!(unmarked.errno, Errno::Eio);
+    assert!(
+      unmarked.message.contains("generation 2 is promoted"),
+      "{unmarked:?}"
+    );
+  }
+  #[test]
+  fn a_linked_promotion_keeps_child_delivery_until_durability_is_confirmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = DirStore::open(dir.path()).unwrap();
+    let parent = store.manifests("parent").unwrap();
+    let first = Manifest {
+      format: Manifest::FORMAT,
+      generation: 1,
+      ..Manifest::default()
+    };
+    parent.commit(None, &first).unwrap();
+    let child = parent.fork("child").unwrap();
+    let outbox: Vec<_> = (1..=2)
+      .map(|sequence| OutboxEntry {
+        sequence,
+        tool: "publish".into(),
+        arguments: serde_json::Value::Null,
+        receipt: serde_json::Value::Null,
+        key: None,
+      })
+      .collect();
+    let second = Manifest {
+      generation: 2,
+      outbox,
+      ..first
+    };
+    child.commit(Some(1), &second).unwrap();
+    let before = child.undelivered().wait().unwrap();
+    let incarnation = child.incarnation_id().unwrap();
+    let keys: Vec<_> = before
+      .iter()
+      .map(|(generation, entry)| delivery_key("child", &incarnation, *generation, entry))
+      .collect();
+    let generations = parent.generations_dir();
+    crate::testing::fail(&generations);
+    let error = parent.promote(&child).unwrap_err();
+    crate::testing::heal(&generations);
+    let outcome = error.transaction.unwrap();
+    assert!(matches!(*outcome, TransactionOutcome::Linked { .. }));
+    assert_eq!(outcome.context(), "parent");
+    assert_eq!(outcome.generation(), 2);
+    assert_eq!(outcome.recovery().len(), 3);
+    assert_eq!(outcome.recovery()[0].action, RecoveryAction::SyncGeneration);
+    for (issue, sequence) in outcome.recovery()[1..].iter().zip(1..=2) {
+      assert_eq!(
+        issue.action,
+        RecoveryAction::MarkChildOutbox {
+          context: "child".into(),
+          generation: 2,
+          sequence
+        }
+      );
+      assert!(!child.delivered_path(2, sequence).exists());
+    }
+    assert_eq!(child.undelivered().wait().unwrap(), before);
+    crate::testing::fail(&generations);
+    let unconfirmed = parent.confirm(2).wait().unwrap_err();
+    crate::testing::heal(&generations);
+    assert!(matches!(
+      *unconfirmed.transaction.unwrap(),
+      TransactionOutcome::Linked { generation: 2, .. }
+    ));
+    assert_eq!(child.undelivered().wait().unwrap(), before);
+    parent.confirm(2).wait().unwrap();
+    assert_eq!(parent.list().unwrap(), [1, 2]);
+    for sequence in 1..=2 {
+      child.delivered(2, sequence).wait().unwrap();
+    }
+    assert_eq!(
+      child.undelivered().wait().unwrap(),
+      Vec::<(u64, OutboxEntry)>::new()
+    );
+    let inherited: Vec<_> = parent
+      .undelivered()
+      .wait()
+      .unwrap()
+      .into_iter()
+      .map(|(_, entry)| entry.key.unwrap())
+      .collect();
+    assert_eq!(inherited, keys);
+    let retry = parent.promote(&child).unwrap_err();
+    assert_eq!(retry.errno, Errno::Estale);
+    assert!(retry.transaction.is_none());
+    assert_eq!(parent.list().unwrap(), [1, 2]);
+  }
+
+  #[test]
+  fn a_failed_delivery_sync_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = DirStore::open(dir.path()).unwrap();
+    let manifests = store.manifests("context").unwrap();
+    let delivered = manifests.dir.join("delivered");
+    crate::testing::fail(&delivered);
+    let result = match manifests.delivered(1, 1) {
+      Op::Ready(result) => result,
+      Op::Later(_) => unreachable!("DirManifests is synchronous"),
+    };
+    crate::testing::heal(&delivered);
+    assert_eq!(result.unwrap_err().errno, Errno::Eio);
   }
 }

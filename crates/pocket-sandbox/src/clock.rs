@@ -68,17 +68,17 @@ pub(crate) enum Entropy {
 }
 
 impl Entropy {
-  pub(crate) fn snapshot(&self) -> crate::kernel::EntropyState {
+  pub(crate) fn snapshot(&self) -> pocket_store::EntropyState {
     match self {
-      Self::System => crate::kernel::EntropyState::System,
-      Self::Seeded(state) => crate::kernel::EntropyState::Seeded(*state),
+      Self::System => pocket_store::EntropyState::System,
+      Self::Seeded(state) => pocket_store::EntropyState::Seeded(*state),
     }
   }
 
-  pub(crate) fn restore(state: &crate::kernel::EntropyState) -> Self {
+  pub(crate) fn restore(state: &pocket_store::EntropyState) -> Self {
     match state {
-      crate::kernel::EntropyState::System => Self::System,
-      crate::kernel::EntropyState::Seeded(state) => Self::Seeded(*state),
+      pocket_store::EntropyState::System => Self::System,
+      pocket_store::EntropyState::Seeded(state) => Self::Seeded(*state),
     }
   }
 
@@ -151,23 +151,23 @@ impl RuntimeClock {
     }
   }
 
-  pub(crate) fn snapshot(&self) -> crate::kernel::ClockState {
+  pub(crate) fn snapshot(&self) -> pocket_store::ClockState {
     if let Some(clock) = self.virtual_time() {
       let now = clock.now();
-      return crate::kernel::ClockState {
+      return pocket_store::ClockState {
         realtime: now,
         monotonic: now,
         virtual_time: true,
       };
     }
-    crate::kernel::ClockState {
+    pocket_store::ClockState {
       realtime: self.now(Clock::Realtime),
       monotonic: self.now(Clock::Monotonic),
       virtual_time: false,
     }
   }
 
-  pub(crate) fn restore(&self, state: &crate::kernel::ClockState) {
+  pub(crate) fn restore(&self, state: &pocket_store::ClockState) {
     if state.virtual_time {
       *lock(&self.mode) = ClockMode::Virtual(ManualClock::new(state.monotonic));
     } else if self.host_virtual {

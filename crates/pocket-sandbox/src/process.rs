@@ -4,8 +4,8 @@ use std::task::{Context, Poll, Waker};
 
 use pocket_abi::{Errno, ExitStatus, Pid, ROOT_PID, Signal, SysError, SysResult};
 
-use crate::kernel::{ProcessEntry, ProcessTableState};
 use crate::sandbox::Process;
+use pocket_store::{ProcessEntry, ProcessTableState};
 
 /// The exit code of a process that was killed with `SIGKILL`: 128 plus 9.
 pub(crate) const KILLED: i32 = 137;

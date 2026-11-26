@@ -4,8 +4,9 @@
 //! host. It sends [`Request`](pocket_abi::Request)s through the
 //! [`Kernel`](pocket_abi::Kernel) trait that [`pocket_abi`] defines, and this
 //! crate implements it. The layers go `pocket-abi` (the request and reply
-//! types), `pocket-vfs` (the filesystem contract), this crate, and then
-//! whatever drives engines against a sandbox, such as the scheduler.
+//! types), `pocket-vfs` (the filesystem contract), [`pocket_store`] (what a
+//! commit or a draft saves, and where), this crate, and then whatever drives
+//! engines against a sandbox, such as the scheduler.
 //!
 //! A [`Sandbox`] is built with [`Builder`]. It holds:
 //!
@@ -45,7 +46,9 @@
 //!
 //! - [`Sandbox`], [`Process`], [`Builder`] and [`Keeper`] are the kernel.
 //! - [`Manifest`], [`Draft`], [`Manifests`], [`MemoryManifests`] and
-//!   [`Retention`] describe and store what a commit or a draft saves.
+//!   [`Retention`] describe and store what a commit or a draft saves. They,
+//!   the store types and [`KernelState`] come from [`pocket_store`], and are
+//!   here too so a host needs only this crate.
 //! - [`DirStore`], [`DirManifests`] and [`Collected`] keep objects, manifest
 //!   logs, drafts and leases in a host directory, and delete the objects
 //!   nothing reaches any more.
@@ -56,51 +59,37 @@
 //!   implements; [`Cutoff`] and [`ManualClock`] are about stopping a process
 //!   and telling time, and [`Limits`] bounds what guests hold on the host.
 
-mod calls;
 mod clock;
 mod cutoff;
-// DirStore keeps a store in a directory on the host, which the browser
-// doesn't have.
-#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-mod disk;
 mod host;
-mod kernel;
 mod limits;
-mod manifest;
 mod pipe;
 mod process;
-mod reach;
 mod sandbox;
-mod store;
 #[cfg(feature = "testing")]
 pub mod testing;
 mod vfs;
 
-pub use calls::CallRecord;
 pub use clock::ManualClock;
 pub use cutoff::Cutoff;
-#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-pub use disk::{DirManifests, DirStore};
-pub use host::EffectRecord;
-pub use kernel::{
-  ClockState, Descriptor, EntropyState, FileState, KERNEL_STATE_VERSION, KernelState,
-  NodeRef, Orphan, PipeState, ProcessEntry, ProcessState, ProcessTableState,
-  RuntimeState, Side, TargetState,
-};
 pub use limits::Limits;
-pub use manifest::{
-  Delivery, Draft, FsDraft, HeldCall, Manifest, Manifests, MemoryManifests, MountReads,
-  MountVersion, ProcessImage, Promotion, Retention, SavedReply,
-};
 pub use pocket_contracts::{
   Budget, Caller, Calling, Charge, FetchRequest, FetchResponse, Host, Network,
   OutboxEntry, Policy, Verdict, method_effect,
 };
+pub use pocket_store::{
+  CallRecord, ClockState, Collected, Delivery, Descriptor, Draft, DurableStore,
+  EffectRecord, EntropyState, FileState, FsDraft, HeldCall, KERNEL_STATE_VERSION,
+  KernelState, Log, Manifest, Manifests, MemoryManifests, MountReads, MountRecovery,
+  MountVersion, NodeRef, Orphan, PipeState, ProcessEntry, ProcessImage, ProcessState,
+  ProcessTableState, Promotion, Reachable, Retention, RuntimeState, SavedReply, Side,
+  Stored, TargetState,
+};
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+pub use pocket_store::{DirManifests, DirStore};
 pub use process::{Executable, Image, Launched, Launcher, signaled};
-pub use reach::{Reachable, Stored};
 pub use sandbox::{
   Builder, Capture, Keeper, OUTCOME_UNKNOWN, Process, ProcessDriver, Run, Sandbox,
   SandboxId, WritebackPolicy, WritebackTicks,
 };
-pub use store::{Collected, DurableStore, Log};
-pub use vfs::{MountRecovery, Vfs};
+pub use vfs::Vfs;

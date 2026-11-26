@@ -1,13 +1,13 @@
-use super::{COMMIT_ATTEMPTS, Common, Inner, Process, unsupported};
-use crate::kernel::base64;
-use crate::manifest::{
-  Delivery, HeldCall, Manifest, MountVersion, ProcessImage, delivery_key,
-};
+use super::{COMMIT_ATTEMPTS, Common, Inner, Process, Slot, unsupported};
 use crate::{Budget, Charge, EffectRecord, OutboxEntry};
 use crate::{FetchRequest, FetchResponse};
 use pocket_abi::{
-  Body, CallId, Effect, Errno, RecoveryAction, RecoveryIssue, Reply, Request,
-  ResponseMode, SysError, SysResult, TransactionOutcome, lock,
+  Body, Effect, Errno, RecoveryAction, RecoveryIssue, Reply, Request, ResponseMode,
+  SysError, SysResult, TransactionOutcome, lock,
+};
+use pocket_store::base64;
+use pocket_store::{
+  Delivery, HeldCall, Manifest, MountVersion, ProcessImage, delivery_key,
 };
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -503,7 +503,7 @@ impl Inner {
   pub(super) async fn fetch(
     &self,
     request: &Request,
-    call: Option<CallId>,
+    call: Option<Slot>,
     method: &str,
     url: &str,
     headers: &[(String, String)],
@@ -525,7 +525,7 @@ impl Inner {
       .clone()
       .ok_or_else(|| unsupported(request))?;
     let fetch = FetchRequest {
-      method: method.to_ascii_uppercase(),
+      method: method.to_owned(),
       url: url.to_owned(),
       headers: headers.to_vec(),
       body,
@@ -601,7 +601,7 @@ impl Inner {
   pub(super) async fn call(
     self: &Arc<Self>,
     request: &Request,
-    call: Option<CallId>,
+    call: Option<Slot>,
     name: &str,
     arguments: &Value,
     effect: Option<Effect>,

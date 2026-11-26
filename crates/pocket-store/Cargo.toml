@@ -1,0 +1,32 @@
+[package]
+name = "pocket-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "What a pocket sandbox saves: manifests, drafts, kernel state, and the logs and stores that keep them"
+
+[lints]
+workspace = true
+
+[features]
+web = ["pocket-abi/web", "pocket-contracts/web", "pocket-vfs/web", "getrandom/wasm_js"]
+# Sync failures and collection hooks for tests, in `testing`. Enable it from
+# dev-dependencies only.
+testing = []
+
+[dependencies]
+getrandom.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+pocket-abi.workspace = true
+pocket-contracts.workspace = true
+pocket-vfs.workspace = true
+
+# A plain fsync, which on Apple's platforms leaves flushing the drive's cache
+# to one F_FULLFSYNC per batch of objects; see DirStore::put_objects.
+[target.'cfg(target_vendor = "apple")'.dependencies]
+rustix.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

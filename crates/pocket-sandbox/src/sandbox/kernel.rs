@@ -9,13 +9,13 @@ use pocket_vfs::Attr;
 
 use super::{Inner, OpenFile, Opened, STDERR, STDIN, STDOUT, Shared, Target};
 use crate::clock::Entropy;
-use crate::kernel::{
-  Descriptor, FileState, KERNEL_STATE_VERSION, KernelState, NodeRef, Orphan, PipeState,
-  ProcessState, RuntimeState, Side, TargetState,
-};
 use crate::pipe::{self, End};
 use crate::process::Table;
 use crate::vfs::Loc;
+use pocket_store::{
+  Descriptor, FileState, KERNEL_STATE_VERSION, KernelState, NodeRef, Orphan, PipeState,
+  ProcessState, RuntimeState, Side, TargetState,
+};
 
 /// Why a process's kernel state can't be saved now.
 fn busy(message: impl Into<String>) -> SysError {
@@ -593,7 +593,7 @@ impl Inner {
     let name = format!(
       ".pocket-orphan-{}-{}",
       orphan.id,
-      crate::manifest::random_id()?
+      pocket_store::random_id()?
     );
     let node = root
       .create(dir, &name, Kind::File, orphan.mode, true)

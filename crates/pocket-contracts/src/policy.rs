@@ -26,8 +26,10 @@ pub enum Verdict {
 /// about every request a process submits, other
 /// than a cancellation. The first verdict that isn't [`Verdict::Allow`]
 /// decides; if every policy allows it, it runs. A policy sees the request
-/// before it runs and before the sandbox has classed its effect. Requests the
-/// host makes through the sandbox's `request` skip policies.
+/// before it runs and before the sandbox has classed its effect, in the form
+/// that runs: a fetch's method is upper case and its header names lower
+/// case, whatever the process wrote. Requests the host makes through the
+/// sandbox's `request` skip policies.
 ///
 /// Any `Fn(&Request) -> Verdict` is a policy.
 pub trait Policy: Send + Sync {

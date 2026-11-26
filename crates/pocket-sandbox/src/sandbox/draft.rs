@@ -22,7 +22,7 @@
 //! [`Manifests::save_reply`]: crate::Manifests::save_reply
 //! [`Manifests::take_draft`]: crate::Manifests::take_draft
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -41,9 +41,9 @@ use pocket_abi::{
 use pocket_vfs::{BlockingPool, Txn, Version};
 
 use super::effects::moved_under_draft;
-use super::{Inner, Process, Sandbox};
-use crate::calls::CallRecord;
-use crate::manifest::{
+use super::{CallFuture, Finished, Inner, Process, Sandbox, Slot};
+use pocket_store::CallRecord;
+use pocket_store::{
   Draft, Manifests, MountReads, MountVersion, ProcessImage, SavedReply,
 };
 
@@ -242,10 +242,11 @@ pub struct Keeper {
 struct Kept {
   pid: Pid,
   manifests: Arc<dyn Manifests>,
-  futures: FuturesUnordered<BoxFuture<'static, Completion>>,
-  aborts: HashMap<CallId, AbortHandle>,
-  /// The calls still running here, or answered and not yet saved.
-  calls: BTreeSet<CallId>,
+  futures: FuturesUnordered<CallFuture>,
+  aborts: HashMap<Slot, AbortHandle>,
+  /// The calls still running here, or answered and not yet saved, and the
+  /// slot each runs in.
+  calls: BTreeMap<CallId, Slot>,
   /// Replies not yet saved, oldest first: ready before the keeper was
   /// polled, or refused by the slot.
   unsaved: Vec<Completion>,
@@ -277,9 +278,9 @@ impl fmt::Debug for Keeper {
 
 /// What a swap-in takes over from a [`Keeper`].
 struct Handover {
-  futures: FuturesUnordered<BoxFuture<'static, Completion>>,
-  aborts: HashMap<CallId, AbortHandle>,
-  running: BTreeSet<CallId>,
+  futures: FuturesUnordered<CallFuture>,
+  aborts: HashMap<Slot, AbortHandle>,
+  running: BTreeMap<CallId, Slot>,
   unsaved: Vec<Completion>,
 }
 
@@ -291,7 +292,7 @@ impl Keeper {
 
   /// The calls this still keeps, running or answered and not yet saved.
   pub fn calls(&self) -> Vec<CallId> {
-    lock(&self.shared).calls.iter().copied().collect()
+    lock(&self.shared).calls.keys().copied().collect()
   }
 
   /// Whether this keeps no calls: every reply is saved or taken over.
@@ -325,7 +326,7 @@ impl Keeper {
     let running = std::mem::take(&mut kept.calls);
     let running = running
       .into_iter()
-      .filter(|call| !unsaved.iter().any(|reply| reply.id == *call))
+      .filter(|(call, _)| !unsaved.iter().any(|reply| reply.id == *call))
       .collect();
     let handover = Handover {
       futures: std::mem::take(&mut kept.futures),
@@ -405,12 +406,12 @@ impl Kept {
   fn poll(&mut self, context: &mut Context<'_>) -> Poll<()> {
     loop {
       match catch_unwind(AssertUnwindSafe(|| self.futures.poll_next_unpin(context))) {
-        Ok(Poll::Ready(Some(reply))) => {
-          self.aborts.remove(&reply.id);
-          if self.calls.contains(&reply.id) {
+        Ok(Poll::Ready(Some(Finished { slot, completion }))) => {
+          self.aborts.remove(&slot);
+          if self.calls.get(&completion.id) == Some(&slot) {
             self.has_reply = true;
             self.attempted.clear();
-            self.unsaved.push(reply);
+            self.unsaved.push(completion);
           }
         }
         Ok(Poll::Ready(None)) => return Poll::Ready(()),
@@ -430,7 +431,7 @@ impl Kept {
             OUTCOME_UNKNOWN,
             format!("a kept call panicked: {message}; its outcome is unknown"),
           );
-          for &id in &self.calls {
+          for &id in self.calls.keys() {
             if !self.unsaved.iter().any(|reply| reply.id == id) {
               self.unsaved.push(Completion {
                 id,
@@ -621,11 +622,11 @@ impl Process {
   fn keep(&self, draft: &Draft) -> Keeper {
     let (futures, mut aborts, calls) = {
       let mut pending = lock(&self.inner.pending);
-      let calls: BTreeSet<CallId> = pending
+      let calls: BTreeMap<CallId, Slot> = pending
         .calls
-        .values()
-        .filter(|record| record.keepable())
-        .map(|record| record.call)
+        .iter()
+        .filter(|(_, record)| record.keepable())
+        .map(|(&slot, record)| (record.call, slot))
         .collect();
       (
         std::mem::take(&mut pending.futures),
@@ -633,12 +634,13 @@ impl Process {
         calls,
       )
     };
-    for (call, abort) in &aborts {
-      if !calls.contains(call) {
+    let kept: BTreeSet<Slot> = calls.values().copied().collect();
+    for (slot, abort) in &aborts {
+      if !kept.contains(slot) {
         abort.abort();
       }
     }
-    aborts.retain(|call, _| calls.contains(call));
+    aborts.retain(|slot, _| kept.contains(slot));
     // Drain what's ready already, the canceled calls among it, so only the
     // kept calls are left running.
     let mut kept = Kept {
@@ -690,7 +692,7 @@ impl Process {
         pending.aborts.extend(handover.aborts);
         (handover.running, handover.unsaved)
       }
-      None => (BTreeSet::new(), Vec::new()),
+      None => (BTreeMap::new(), Vec::new()),
     };
 
     let mut unknown = Vec::new();
@@ -701,25 +703,29 @@ impl Process {
     {
       let call = record.call;
       if let Some(saved) = replies.iter().find(|saved| saved.call == call) {
-        self.complete(call, saved.result.clone());
+        let slot = lock(&self.inner.pending).claim(call);
+        self.complete(slot, call, saved.result.clone());
         continue;
       }
       if let Some(index) = unsaved.iter().position(|reply| reply.id == call) {
         let reply = unsaved.swap_remove(index);
-        self.complete(call, reply.result);
+        let slot = lock(&self.inner.pending).claim(call);
+        self.complete(slot, call, reply.result);
         continue;
       }
-      if running.contains(&call) {
-        // Its reply comes from the future the keeper handed over.
-        lock(&self.inner.pending).calls.insert(call, record.clone());
+      if let Some(&slot) = running.get(&call) {
+        // Its reply comes from the future the keeper handed over, in the
+        // slot it ran in.
+        lock(&self.inner.pending).track(slot, record.clone());
         continue;
       }
+      let slot = Slot::new();
       let reply = match &record.request {
         Some(request) if record.reissuable() => {
           // The call was let in before the swap, so it's counted whatever
           // the limit now.
           let charge = lock(&self.inner.pending).kept(request.payload_bytes());
-          self.dispatch(call, request.clone(), charge)
+          self.dispatch(slot, call, request.clone(), charge)
         }
         _ => {
           unknown.push(record.clone());
@@ -734,7 +740,8 @@ impl Process {
         }
       };
       if let Some(reply) = reply {
-        self.complete(call, reply);
+        lock(&self.inner.pending).ids.insert(call, slot);
+        self.complete(slot, call, reply);
       }
     }
     self.inner.common().unknown.extend(unknown.iter().cloned());

@@ -9,7 +9,6 @@ use crate::Network;
 use crate::Policy;
 use crate::clock::{ClockFn, Entropy, ManualClock, RuntimeClock};
 use crate::limits::Limits;
-use crate::manifest::{Manifest, Manifests, MemoryManifests};
 use crate::pipe::{self, End, Retained};
 use crate::process::{HOST, Launcher, Table};
 use crate::vfs::{Loc, Vfs};
@@ -18,6 +17,7 @@ use pocket_abi::{
   Clock, Fd, Library, OpenFlags, RecoveryAction, RecoveryIssue, SysError, SysResult,
   Timestamp, TransactionOutcome,
 };
+use pocket_store::{Manifest, Manifests, MemoryManifests};
 use pocket_vfs::{BlockingPool, Objects, Offload, Txn, WallClock};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};

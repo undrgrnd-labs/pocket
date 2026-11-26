@@ -3,13 +3,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use pocket_abi::{
-  CallId, Errno, Pid, ROOT_PID, Reply, Request, SysError, SysResult, Timestamp, lock,
+  CallId, Errno, MountCaps, Pid, ROOT_PID, Reply, Request, SysError, SysResult,
+  Timestamp, lock,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::calls::{CallRecord, Timer};
+use crate::calls::{CallRecord, EffectRecord, Timer};
 use crate::kernel::KernelState;
-use crate::{EffectRecord, OutboxEntry};
+use pocket_contracts::OutboxEntry;
 use pocket_vfs::Op;
 use pocket_vfs::{ReadSet, Version};
 
@@ -25,15 +26,26 @@ pub struct MountVersion {
   pub version: Option<Version>,
   /// The mount's identity, provider and permissions; absent in format 1.
   #[serde(default, skip_serializing_if = "Option::is_none")]
-  pub recovery: Option<crate::vfs::MountRecovery>,
+  pub recovery: Option<MountRecovery>,
 }
 
-/// A call a [`Policy`](crate::Policy) held for the host's approval, which
+/// What a saved mount image needs from the host to be restored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MountRecovery {
+  /// The host's stable name for the mount, by default its path.
+  pub id: String,
+  pub provider: String,
+  pub provider_version: u32,
+  pub caps: MountCaps,
+}
+
+/// A call a [`Policy`](pocket_contracts::Policy) held for the host's approval, which
 /// hasn't run.
 ///
 /// The host approves or refuses it by passing the whole record back to
-/// [`Sandbox::release`](crate::Sandbox::release) or
-/// [`Sandbox::reject`](crate::Sandbox::reject), not by the engine's id
+/// `Sandbox::release` or
+/// `Sandbox::reject`, not by the engine's id
 /// alone: the guest picks that id and can reuse it once the call is
 /// answered, so only the record says which request the host reviewed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -77,8 +89,8 @@ impl ProcessImage {
 /// sandbox keeps outside the mounts: the outbox, the held calls and the
 /// effects that can't be undone. A checkpoint adds the engines' images and
 /// the kernel state. Restoring a manifest, with
-/// [`Sandbox::checkout`](crate::Sandbox::checkout) and
-/// [`Sandbox::restore_process`](crate::Sandbox::restore_process), puts the
+/// `Sandbox::checkout` and
+/// `Sandbox::restore_process`, puts the
 /// sandbox back as it was when the manifest was made.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -91,7 +103,7 @@ pub struct Manifest {
   /// didn't change keeps the version it had in the generation before.
   pub mounts: Vec<MountVersion>,
   /// The staged fetches and tool calls this commit made durable, which
-  /// [`Sandbox::deliver`](crate::Sandbox::deliver) delivers. Each entry
+  /// `Sandbox::deliver` delivers. Each entry
   /// appears in one generation only.
   pub outbox: Vec<OutboxEntry>,
   /// Every process's calls held for approval when it was committed.
@@ -112,7 +124,7 @@ pub struct Manifest {
   /// A manifest without the field is corrupt, not one with no effects.
   pub effects: Vec<EffectRecord>,
   /// For a checkpoint, the kernel state of the processes in `images`, which
-  /// [`Sandbox::restore_process`](crate::Sandbox::restore_process) puts
+  /// `Sandbox::restore_process` puts
   /// back. A checkpoint written before kernel state was saved has none, and
   /// restores to a fresh process.
   #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -121,7 +133,7 @@ pub struct Manifest {
   /// this sandbox's processes to exec on top of what its builder names, such
   /// as the programs it laid out in the files. A sandbox built on this log
   /// trusts them too, so the trust lasts as long as the files do. See
-  /// [`Sandbox::trust_wasm`](crate::Sandbox::trust_wasm).
+  /// `Sandbox::trust_wasm`.
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub trusted_wasm: Vec<String>,
 }
@@ -130,7 +142,8 @@ impl Manifest {
   /// The format this build writes; format 1 also reads.
   pub const FORMAT: u32 = 2;
 
-  pub(crate) fn validate_format(&self) -> SysResult<()> {
+  /// Refuses a manifest in a format this build can't read.
+  pub fn validate_format(&self) -> SysResult<()> {
     validate_format("manifest", self.format, Self::FORMAT, &self.mounts)
   }
 
@@ -154,7 +167,7 @@ impl Manifest {
 }
 
 /// A checkpoint that makes no generation, taken to swap an agent out of
-/// memory: [`Sandbox::draft`](crate::Sandbox::draft) writes one, and a
+/// memory: `Sandbox::draft` writes one, and a
 /// swap-in reads it back. Each context has one slot for a draft, which the
 /// next draft replaces; see [`Manifests::save_draft`].
 ///
@@ -242,7 +255,8 @@ impl FsDraft {
   /// The format this build writes and reads.
   pub const FORMAT: u32 = 1;
 
-  pub(crate) fn validate_format(&self) -> SysResult<()> {
+  /// Refuses a filesystem draft in a format this build can't read.
+  pub fn validate_format(&self) -> SysResult<()> {
     if self.format != Self::FORMAT {
       return Err(SysError::io(format!(
         "filesystem draft format {} is not supported",
@@ -283,7 +297,9 @@ impl Draft {
   /// The format reserved for cancelled effect-history tombstones.
   pub const CANCELLED_FORMAT: u32 = 3;
 
-  pub(crate) fn validate_format(&self) -> SysResult<()> {
+  /// Refuses a draft in a format this build can't read, or a cancelled
+  /// one that still holds anything besides its effect history.
+  pub fn validate_format(&self) -> SysResult<()> {
     if self.cancelled {
       if self.format != Self::CANCELLED_FORMAT
         || !self.mounts.is_empty()
@@ -346,7 +362,7 @@ impl Draft {
 }
 
 /// The outcome of one attempt to deliver an outbox entry, which
-/// [`Sandbox::deliver`](crate::Sandbox::deliver) returns.
+/// `Sandbox::deliver` returns.
 fn validate_format(
   what: &str,
   format: u32,
@@ -726,7 +742,7 @@ pub(crate) fn fold(
 }
 
 /// A new incarnation id: 128 random bits, in hex.
-pub(crate) fn random_id() -> SysResult<String> {
+pub fn random_id() -> SysResult<String> {
   let mut bytes = [0_u8; 16];
   getrandom::fill(&mut bytes).map_err(|error| SysError::io(error.to_string()))?;
   Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
@@ -744,7 +760,7 @@ enum Marker {
 /// promotion brought it here, and otherwise
 /// `context:incarnation:generation:sequence`, or `context:generation:sequence`
 /// for a log without an id.
-pub(crate) fn delivery_key(
+pub fn delivery_key(
   context: &str,
   incarnation: &str,
   generation: u64,

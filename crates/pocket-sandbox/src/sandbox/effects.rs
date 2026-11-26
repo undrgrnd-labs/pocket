@@ -1,13 +1,13 @@
 use super::{COMMIT_ATTEMPTS, Common, Inner, Process, unsupported};
-use crate::kernel::base64;
-use crate::manifest::{
-  Delivery, HeldCall, Manifest, MountVersion, ProcessImage, delivery_key,
-};
 use crate::{Budget, Charge, EffectRecord, OutboxEntry};
 use crate::{FetchRequest, FetchResponse};
 use pocket_abi::{
   Body, CallId, Effect, Errno, RecoveryAction, RecoveryIssue, Reply, Request,
   ResponseMode, SysError, SysResult, TransactionOutcome, lock,
+};
+use pocket_store::base64;
+use pocket_store::{
+  Delivery, HeldCall, Manifest, MountVersion, ProcessImage, delivery_key,
 };
 use std::borrow::Cow;
 use std::collections::BTreeMap;

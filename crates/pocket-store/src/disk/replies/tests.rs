@@ -1,20 +1,19 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
 use pocket_abi::{Errno, SysError};
 
 use super::{decode, encode};
-use crate::disk::{faults, parse_draft, read_dir};
+use crate::disk::tests::effect_draft;
+use crate::disk::{parse_draft, read_dir};
 use crate::{DirManifests, DirStore, Draft, Manifests, SavedReply};
 
 fn reply_draft(log: &DirManifests) -> Draft {
-  let sandbox = crate::Sandbox::builder().build().unwrap();
-  let draft = sandbox
-    .draft(vec![crate::ProcessImage::root("image")])
-    .unwrap();
+  let mut draft = effect_draft(log);
+  draft.outbox.clear();
+  draft.effects.clear();
   log.save_draft(draft.clone()).wait().unwrap();
   draft
 }
@@ -133,9 +132,9 @@ fn failed_reply_migration_preserves_legacy_data_and_retry_cleans_staging() {
   let draft = reply_draft(&log);
   let original = fs::read(log.draft_path()).unwrap();
   let tmp = store.root.join("tmp");
-  faults::fail(&tmp);
+  crate::testing::fail(&tmp);
   let failed = log.save_reply(&draft.id, saved_bytes(1, 100)).wait();
-  faults::heal(&tmp);
+  crate::testing::heal(&tmp);
   assert_eq!(failed.unwrap_err().errno, Errno::Eio);
   assert_eq!(fs::read(log.draft_path()).unwrap(), original);
   assert_eq!(log.draft().wait().unwrap(), Some(draft.clone()));
@@ -165,18 +164,18 @@ fn failed_append_preserves_acknowledged_replies() {
       .unwrap()
   );
   let tmp = store.root.join("tmp");
-  faults::fail(&tmp);
+  crate::testing::fail(&tmp);
   let failed = log.save_reply(&draft.id, saved_bytes(2, 200)).wait();
-  faults::heal(&tmp);
+  crate::testing::heal(&tmp);
   assert_eq!(failed.unwrap_err().errno, Errno::Eio);
   assert_eq!(
     log.draft().wait().unwrap().unwrap().replies,
     vec![saved_bytes(1, 100)]
   );
   let replies = reply_directory(&log);
-  faults::fail(&replies);
+  crate::testing::fail(&replies);
   let failed = log.save_reply(&draft.id, saved_bytes(2, 200)).wait();
-  faults::heal(&replies);
+  crate::testing::heal(&replies);
   assert_eq!(failed.unwrap_err().errno, Errno::Eio);
   let reopened = DirStore::open(dir.path()).unwrap();
   assert_eq!(
@@ -345,7 +344,7 @@ fn obsolete_reply_cleanup_failure_does_not_fail_a_committed_take_or_replacement(
     );
     let restored = log.draft().wait().unwrap().unwrap();
     let root = log.dir.join("draft-replies");
-    faults::fail(&root);
+    crate::testing::fail(&root);
     let result = if take {
       log
         .take_draft(&draft.id)
@@ -354,7 +353,7 @@ fn obsolete_reply_cleanup_failure_does_not_fail_a_committed_take_or_replacement(
     } else {
       log.save_draft(draft.clone()).wait()
     };
-    faults::heal(&root);
+    crate::testing::heal(&root);
     result.unwrap();
     assert_eq!(log.draft().wait().unwrap(), (!take).then_some(draft));
   }
@@ -373,9 +372,9 @@ fn unconfirmed_replacement_keeps_old_replies_until_a_successful_retry() {
       .unwrap()
   );
   let old = reply_directory(&log);
-  faults::fail(&log.dir);
+  crate::testing::fail(&log.dir);
   let result = log.save_draft(draft.clone()).wait();
-  faults::heal(&log.dir);
+  crate::testing::heal(&log.dir);
   assert_eq!(result.unwrap_err().errno, Errno::Eio);
   assert!(old.exists());
   log.save_draft(draft).wait().unwrap();
@@ -412,7 +411,7 @@ fn cancellation_keeps_effect_history_and_releases_saved_replies() {
   let dir = tempfile::tempdir().unwrap();
   let store = DirStore::open(dir.path()).unwrap();
   let log = store.manifests("cancel-replies").unwrap();
-  let draft = crate::testing::cancellation_draft(Arc::new(log.clone()));
+  let draft = effect_draft(&log);
   assert!(
     log
       .save_reply(&draft.id, saved_bytes(1, 100))

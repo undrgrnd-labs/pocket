@@ -10,6 +10,7 @@ use std::borrow::Cow;
 
 use pocket_abi::{CallId, Effect, Pid, Request, Timestamp};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// A call the sandbox issued on a process's behalf, kept from the moment the
 /// process submits it until its reply is delivered: while it's held for
@@ -41,7 +42,9 @@ pub struct CallRecord {
 }
 
 impl CallRecord {
-  pub(crate) fn new(pid: Pid, call: CallId, request: &Request, held: bool) -> Self {
+  /// A record of `request`, which `pid` submitted as `call`, held for
+  /// approval if `held`.
+  pub fn new(pid: Pid, call: CallId, request: &Request, held: bool) -> Self {
     let copy = matches!(request, Request::Fetch { .. } | Request::Call { .. });
     Self {
       pid,
@@ -82,7 +85,7 @@ impl CallRecord {
 }
 
 impl CallRecord {
-  /// Whether a [`Keeper`](crate::Keeper) can keep the call running while
+  /// Whether a `Keeper` can keep the call running while
   /// its agent is swapped out: a fetch, or a tool call not admitted as
   /// `Staged`, that's running, not held. Once admitted, such a call only
   /// returns its reply: it changes nothing in the sandbox, so its reply
@@ -129,6 +132,23 @@ fn key(request: &Request) -> Option<String> {
     .iter()
     .find(|(name, _)| name.eq_ignore_ascii_case("idempotency-key"))
     .map(|(_, value)| value.clone())
+}
+
+/// One effect the sandbox admitted: the request that caused it and its class.
+/// A generation's [`Manifest`](crate::Manifest) keeps the `Immediate` ones,
+/// so they're known after the process that admitted them is gone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EffectRecord {
+  pub opcode: u16,
+  /// The request's name: borrowed when the sandbox records it, owned when
+  /// it's read back from a log.
+  pub name: Cow<'static, str>,
+  pub effect: Effect,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub tool: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub input: Option<Value>,
 }
 
 #[cfg(test)]

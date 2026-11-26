@@ -212,7 +212,7 @@ pub struct Orphan {
 
 /// Bytes as standard base64 text, so they don't take four times their size
 /// in JSON.
-pub(crate) mod base64 {
+pub mod base64 {
   use serde::{Deserialize, Deserializer, Serializer, de};
 
   const ALPHABET: &[u8; 64] =
@@ -232,7 +232,8 @@ pub(crate) mod base64 {
     decode(&text).ok_or_else(|| de::Error::custom("invalid base64"))
   }
 
-  pub(crate) fn encode(bytes: &[u8]) -> String {
+  /// `bytes` as standard base64, padded.
+  pub fn encode(bytes: &[u8]) -> String {
     let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
       let word = chunk.iter().enumerate().fold(0_u32, |word, (index, byte)| {
@@ -251,7 +252,8 @@ pub(crate) mod base64 {
     text
   }
 
-  pub(crate) fn decode(text: &str) -> Option<Vec<u8>> {
+  /// The bytes standard base64 `text` holds, or `None` if it isn't base64.
+  pub fn decode(text: &str) -> Option<Vec<u8>> {
     let text = text.trim_end_matches('=').as_bytes();
     let mut bytes = Vec::with_capacity(text.len() * 3 / 4);
     for chunk in text.chunks(4) {

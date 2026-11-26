@@ -42,8 +42,8 @@ use pocket_vfs::{BlockingPool, Txn, Version};
 
 use super::effects::moved_under_draft;
 use super::{Inner, Process, Sandbox};
-use crate::calls::CallRecord;
-use crate::manifest::{
+use pocket_store::CallRecord;
+use pocket_store::{
   Draft, Manifests, MountReads, MountVersion, ProcessImage, SavedReply,
 };
 

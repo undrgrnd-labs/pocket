@@ -9,9 +9,8 @@ use pocket_abi::{
 
 use pocket_vfs::Txn;
 use pocket_vfs::{NodeId, Page};
-use serde::{Deserialize, Serialize};
 
-use crate::manifest::MountVersion;
+use pocket_store::{MountRecovery, MountVersion};
 
 const MAX_SYMLINKS: usize = 40;
 const MAX_NAME: usize = 255;
@@ -24,17 +23,6 @@ pub struct Loc {
   pub mount: usize,
   /// The node within that mount's filesystem.
   pub node: NodeId,
-}
-
-/// What a saved mount image needs from the host to be restored.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MountRecovery {
-  /// The host's stable name for the mount, by default its path.
-  pub id: String,
-  pub provider: String,
-  pub provider_version: u32,
-  pub caps: MountCaps,
 }
 
 struct Mounted {

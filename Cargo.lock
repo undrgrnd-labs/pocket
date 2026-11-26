@@ -1657,8 +1657,22 @@ dependencies = [
  "pocket-abi",
  "pocket-contracts",
  "pocket-sandbox",
+ "pocket-store",
  "pocket-vfs",
  "pocket-wasmtime",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "pocket-store"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.3",
+ "pocket-abi",
+ "pocket-contracts",
+ "pocket-vfs",
  "rustix",
  "serde",
  "serde_json",

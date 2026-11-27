@@ -901,3 +901,16 @@ fn names_resolve_only_as_spelled_on_the_host() {
     let _ = file;
   }
 }
+
+#[test]
+fn a_host_dir_says_whether_it_matches_names_under_other_spellings() {
+  let dir = host();
+  let fs = writable(&dir);
+  std::fs::create_dir(dir.path().join("cafe\u{301}")).unwrap();
+  let normalises = dir.path().join("caf\u{e9}").exists();
+  assert_eq!(
+    fs.folds_names(),
+    host_folds_case(&dir) || normalises || cfg!(any(target_vendor = "apple", windows))
+  );
+  assert!(!pocket_vfs::Memory::new().folds_names());
+}

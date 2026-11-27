@@ -88,6 +88,17 @@ pub trait FileSystem: Send + Sync {
     MountFeatures::default()
   }
 
+  /// Whether [`lookup`](Self::lookup) may find a name spelled differently
+  /// from the one asked for: `KEY` for `key`, or a decomposed `café` for a
+  /// composed one. The kernel matches mount points by their exact bytes, so
+  /// on such a filesystem it also refuses every other spelling of a mount
+  /// point. The default says so when [`features`](Self::features) report
+  /// names matched without case or normalised.
+  fn folds_names(&self) -> bool {
+    let features = self.features();
+    !features.case_sensitive || features.normalization.is_some()
+  }
+
   /// Whether a node's id names the same node after the tree is checked out
   /// or restored again, in this process or another: true for a backend that
   /// keeps ids in its versions, as `Memory` does, and false for one that

@@ -586,9 +586,10 @@ fn merge_directory(before: &Node, current: &Node, after: &Node) -> Node {
 /// or directories that hold each other and nothing reaches, when one side
 /// moved `a` into `b` and the other `b` into `a`, or a directory only a
 /// removed one holds, when one side moved it into a directory the other
-/// removed. Sweeping the last would silently delete directories neither side
-/// removed, and everything in them, so the merge fails with `ESTALE` instead,
-/// as it does for any of these, whatever the conflict rule.
+/// removed and the merge didn't put that back ([`reattach`]). Sweeping the
+/// last would silently delete directories neither side removed, and
+/// everything in them, so the merge fails with `ESTALE` instead, as it does
+/// for any of these, whatever the conflict rule.
 fn sweep(tree: &mut Tree) -> SysResult<()> {
   let mut reachable = BTreeSet::from([ROOT]);
   let mut pending = vec![ROOT];
@@ -1536,7 +1537,7 @@ impl MemoryStore {
       Conflicts::Private | Conflicts::LastWriterWins | Conflicts::Leases => {}
     }
 
-    self.publish(|_| merge(&base, &head, &next, &staged.writes))
+    self.publish(|sequence| merge(&base, &head, &next, &staged.writes, Some(sequence)))
   }
 }
 
@@ -1545,11 +1546,17 @@ impl MemoryStore {
 /// directory both sides changed combined. It fails with `ESTALE`, under any
 /// conflict rule, if combining the two sides' moves wouldn't leave a tree:
 /// see [`sweep`].
+///
+/// With `restore`, a directory in `writes` that the head removed comes back
+/// where `next` has it, as [`reattach`] describes, and every node that
+/// changes for it gets revision `restore`. Without it, nothing reaches such
+/// a directory, so the merge fails with `ESTALE`.
 fn merge(
   base: &Tree,
   head: &Tree,
   next: &Tree,
   writes: &BTreeSet<NodeId>,
+  restore: Option<u64>,
 ) -> SysResult<Tree> {
   let mut merged = head.clone();
   let mut directories = BTreeSet::new();
@@ -1575,9 +1582,133 @@ fn merge(
       }
     }
   }
+  if let Some(revision) = restore {
+    reattach(
+      base,
+      head,
+      next,
+      writes,
+      revision,
+      &mut merged,
+      &mut directories,
+    )?;
+  }
   count_links(&mut merged, &directories)?;
   sweep(&mut merged)?;
   Ok(merged)
+}
+
+/// Puts back into `merged` each directory in `writes` that was in `base`
+/// and the head removed: the commit wrote in it, so under a rule that lets
+/// the commit's writes win, they land, rather than failing the rebase with
+/// `ESTALE` on every retry because nothing reaches them.
+///
+/// The directory goes back under the name `next` gives it, in its parent
+/// there. That parent comes back too if the head removed it, as do its own,
+/// up to one the head still has, each holding only what's put back in it.
+/// A directory put back keeps only the entries the commit changed, and only
+/// those that lead to a node in `merged`: whatever else was in it went with
+/// the head's removal. So a file the commit only rewrote goes with it, as a
+/// file the head unlinked does. It fails with `ESTALE` if the head has
+/// something else under that name, or something other than a directory
+/// where `next` has the parent. Every node it changes gets `revision`, and
+/// every directory is added to `directories`, so its links are counted
+/// again.
+fn reattach(
+  base: &Tree,
+  head: &Tree,
+  next: &Tree,
+  writes: &BTreeSet<NodeId>,
+  revision: u64,
+  merged: &mut Tree,
+  directories: &mut BTreeSet<NodeId>,
+) -> SysResult<()> {
+  for id in writes {
+    if head.contains_key(id) {
+      continue;
+    }
+    let (Some(before), Some(after)) = (get(base, *id)?, get(merged, *id)?) else {
+      continue;
+    };
+    if after.kind != Kind::Directory {
+      continue;
+    }
+    let mut node = (*after).clone();
+    node.metadata_charge = None;
+    node.entries.retain(|name, child| {
+      before.entries.get(name) != Some(child) && merged.contains_key(child)
+    });
+    node.revision = revision;
+    merged.insert(*id, Arc::new(node).into());
+    directories.insert(*id);
+    link_back(next, *id, revision, merged, directories)?;
+  }
+  Ok(())
+}
+
+/// Links `id`, a directory of `merged`, into its parent in `merged` under
+/// the name it has there, putting the parent back first, as `next` has it,
+/// if `merged` lacks it: see [`reattach`].
+fn link_back(
+  next: &Tree,
+  mut id: NodeId,
+  revision: u64,
+  merged: &mut Tree,
+  directories: &mut BTreeSet<NodeId>,
+) -> SysResult<()> {
+  let mut seen = BTreeSet::from([id]);
+  loop {
+    let Some((parent, name)) = get(merged, id)?.and_then(|node| node.parent.clone())
+    else {
+      return Ok(());
+    };
+    // Directories that hold each other: `sweep` reports them.
+    if !seen.insert(parent) {
+      return Ok(());
+    }
+    match get(merged, parent)? {
+      Some(directory) if directory.kind == Kind::Directory => {
+        match directory.entries.get(&name) {
+          Some(linked) if *linked == id => {}
+          Some(_) => {
+            return Err(conflict(format!(
+              "{name} in directory {parent} was replaced by the other side, \
+               which removed what this side wrote there"
+            )));
+          }
+          None => {
+            if let Some(directory) = merged.get_mut(&parent) {
+              let directory = directory.make_mut()?;
+              directory.entries.insert(name, id);
+              directory.revision = revision;
+            }
+            directories.insert(parent);
+          }
+        }
+        return Ok(());
+      }
+      Some(_) => {
+        return Err(conflict(format!(
+          "directory {parent}, which held {name}, was replaced by the other side"
+        )));
+      }
+      None => {
+        let Some(original) = get(next, parent)? else {
+          return Ok(());
+        };
+        if original.kind != Kind::Directory {
+          return Ok(());
+        }
+        let mut restored = (*original).clone();
+        restored.metadata_charge = None;
+        restored.entries = BTreeMap::from([(name, id)]);
+        restored.revision = revision;
+        merged.insert(parent, Arc::new(restored).into());
+        directories.insert(parent);
+        id = parent;
+      }
+    }
+  }
 }
 
 /// The clock a working tree stamps times with: the system's until a sandbox
@@ -2244,7 +2375,10 @@ impl Memory {
     Ok(if writes.is_empty() {
       head.nodes.clone()
     } else {
-      merge(&base, &head, &ours, writes)?
+      // Nothing is put back here: if the head removed what was written
+      // since the stage, the working tree keeps its base and the next
+      // rebase puts it back.
+      merge(&base, &head, &ours, writes, None)?
     })
   }
 

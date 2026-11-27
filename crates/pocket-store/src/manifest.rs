@@ -561,6 +561,13 @@ pub trait Manifests: Send + Sync {
   ///
   /// A new generation supersedes the draft, so a log clears the slot
   /// whenever it appends one.
+  ///
+  /// A failure doesn't always leave the slot as it was: a durable log can
+  /// put the draft in the slot, where every reader sees it, and then fail
+  /// to make that survive a crash. A caller that keeps running after a
+  /// failure finds out which with [`draft`](Self::draft): if the slot holds
+  /// this draft's id, a generation that supersedes it must not take in its
+  /// effects again.
   fn save_draft(&self, _draft: Draft) -> Op<()> {
     Op::err(SysError::unsupported("this manifest log has no draft slot"))
   }

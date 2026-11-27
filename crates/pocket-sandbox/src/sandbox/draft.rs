@@ -103,7 +103,10 @@ impl Sandbox {
   /// The next generation in the context supersedes the draft and clears the
   /// slot. If another sandbox makes it, the generation records the draft's
   /// `Immediate` effects too, since nothing else would; a commit by this
-  /// sandbox already records them.
+  /// sandbox already records them. That holds when the save fails after the
+  /// draft reached the slot, as when the slot's directory sync fails: the
+  /// draft is visible, but may not survive a crash, and the sandbox still
+  /// counts it as its own.
   pub fn draft(&self, images: Vec<ProcessImage>) -> SysResult<Draft> {
     self.capture()?.draft(images)
   }
@@ -861,7 +864,17 @@ impl Inner {
       reads,
       kernel: Some(kernel),
     };
-    self.world.manifests.save_draft(draft.clone()).await?;
+    if let Err(error) = self.world.manifests.save_draft(draft.clone()).await {
+      // A save can fail after the draft is in the slot, where a commit that
+      // supersedes it would take its effects in again, besides this
+      // sandbox's own copy of them.
+      if let Ok(Some(saved)) = self.world.manifests.draft().await
+        && saved.id == draft.id
+      {
+        self.common().drafted = Some(draft.id.clone());
+      }
+      return Err(error);
+    }
     self.common().drafted = Some(draft.id.clone());
     Ok(draft)
   }

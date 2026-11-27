@@ -303,6 +303,13 @@ impl Drop for Lease {
 /// record, or a manifest, draft or lease that doesn't parse, stops the collection
 /// before it deletes anything, because its roots can't be enumerated.
 ///
+/// A manifest or draft that a newer version wrote is the exception, so one
+/// context in a mixed-version fleet doesn't stop collection for every
+/// other: one whose format is past what this version reads, or a manifest
+/// with fields it doesn't know. The collection keeps every object such a
+/// record names by id, anywhere in it, with what those reach, and reports
+/// the context in [`Collected::newer`].
+///
 /// # Leases
 ///
 /// A process using a store takes a lease in it the first time it has
@@ -446,8 +453,8 @@ impl DirStore {
     Ok(())
   }
 
-  /// Forgets the directories under `path`, which was deleted, so they're
-  /// created again if they're needed.
+  /// Forgets the directories under `path`, which was deleted, here or by
+  /// another store, so they're created again if they're needed.
   fn forget_dirs(&self, path: &Path) {
     lock(&self.durable).retain(|dir| !dir.starts_with(path));
   }
@@ -616,9 +623,14 @@ impl DirStore {
     let (leased, reaped) = self.leases()?;
     #[cfg(any(test, feature = "testing"))]
     crate::testing::after_leases();
-    let (reachable, reaped_later) = self.reachable(leased)?;
+    let Reached {
+      objects: reachable,
+      reaped: reaped_later,
+      newer,
+    } = self.reachable(leased)?;
     let mut collected = Collected {
       leases: reaped + reaped_later,
+      newer,
       ..Collected::default()
     };
     let lock = self.lock()?;
@@ -680,9 +692,11 @@ impl DirStore {
   /// Every object id some generation of some context refers to, counting
   /// the generations and staged trees `leased` names, and those the leases
   /// name once the logs and slots are read, as well as every generation in a
-  /// log, and how many dead leases the second read of the leases deleted.
-  fn reachable(&self, mut leased: Roots) -> SysResult<(BTreeSet<String>, u64)> {
+  /// log, how many dead leases the second read of the leases deleted, and
+  /// the contexts with records from a newer version ([`Collected::newer`]).
+  fn reachable(&self, mut leased: Roots) -> SysResult<Reached> {
     let mut reachable = crate::reach::Reachable::default();
+    let mut newer = BTreeSet::new();
     for entry in read_dir(&self.root.join("contexts"))? {
       let Some(context) = entry.file_name().to_str().map(str::to_owned) else {
         continue;
@@ -692,23 +706,44 @@ impl DirStore {
       }
       let manifests = self.log(&context);
       for generation in manifests.list()? {
-        if let Some(manifest) = manifests.read(generation)? {
-          reachable.mark(self, &context, &manifest)?;
+        let path = manifests.generation_path(generation);
+        if let Some(data) = read_if_there(&path)?
+          && self.mark_generation(&mut reachable, &context, &path, &data)?
+        {
+          newer.insert(context.clone());
         }
       }
       {
         let _slot = manifests.lock_slot()?;
-        if let Some(draft) = manifests.read_draft()? {
-          reachable.draft(self, &context, &draft)?;
+        match manifests.read_draft() {
+          Ok(Some(draft)) => reachable.draft(self, &context, &draft)?,
+          Ok(None) => {}
+          Err(error) => {
+            self.mark_newer(
+              &mut reachable,
+              &manifests.draft_path(),
+              Draft::CANCELLED_FORMAT,
+              error,
+            )?;
+            newer.insert(context.clone());
+          }
         }
       }
-      if let Some(draft) = manifests.read_filesystem_draft()? {
-        for mount in &draft.mounts {
-          if let Some(version) = &mount.version {
-            reachable.tree(self, &version.0, || {
-              format!("context {context}'s filesystem draft mounts {}", mount.path)
-            })?;
+      match manifests.read_filesystem_draft() {
+        Ok(Some(draft)) => {
+          for mount in &draft.mounts {
+            if let Some(version) = &mount.version {
+              reachable.tree(self, &version.0, || {
+                format!("context {context}'s filesystem draft mounts {}", mount.path)
+              })?;
+            }
           }
+        }
+        Ok(None) => {}
+        Err(error) => {
+          let path = manifests.filesystem_draft_path();
+          self.mark_newer(&mut reachable, &path, FsDraft::FORMAT, error)?;
+          newer.insert(context.clone());
         }
       }
     }
@@ -739,13 +774,62 @@ impl DirStore {
         .join(context)
         .join("generations")
         .join(format!("{generation:020}.json"));
-      match fs::read(&path) {
-        Ok(data) => reachable.mark(self, context, &parse_manifest(&path, &data)?)?,
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(SysError::from_io(&path, &error)),
+      if let Some(data) = read_if_there(&path)?
+        && self.mark_generation(&mut reachable, context, &path, &data)?
+      {
+        newer.insert(context.clone());
       }
     }
-    Ok((reachable.objects, reaped))
+    Ok(Reached {
+      objects: reachable.objects,
+      reaped,
+      newer: newer.into_iter().collect(),
+    })
+  }
+
+  /// Marks what the generation in `data`, read from `path` in `context`'s
+  /// log, refers to, and returns whether a newer version wrote it, so this
+  /// one can't read all of it: then it marks every object the record names
+  /// by id ([`Reachable::named`](crate::reach::Reachable::named)). A record
+  /// that doesn't read for any other reason fails, as its roots can't be
+  /// enumerated.
+  fn mark_generation(
+    &self,
+    reachable: &mut crate::reach::Reachable,
+    context: &str,
+    path: &Path,
+    data: &[u8],
+  ) -> SysResult<bool> {
+    match parse_manifest(path, data) {
+      Ok(manifest) => {
+        reachable.mark(self, context, &manifest)?;
+        if lossless(&manifest, data) {
+          return Ok(false);
+        }
+      }
+      Err(error) if !is_newer(data, Manifest::FORMAT) => return Err(error),
+      Err(_) => {}
+    }
+    reachable.named(self, data, || path.display().to_string())?;
+    Ok(true)
+  }
+
+  /// Marks every object the record at `path`, which failed to read with
+  /// `error`, names by id, if a newer version than this one wrote it: its
+  /// format is past `latest`. Otherwise it fails with `error`.
+  fn mark_newer(
+    &self,
+    reachable: &mut crate::reach::Reachable,
+    path: &Path,
+    latest: u32,
+    error: SysError,
+  ) -> SysResult<()> {
+    match read_if_there(path)? {
+      Some(data) if is_newer(&data, latest) => {
+        reachable.named(self, &data, || path.display().to_string())
+      }
+      _ => Err(error),
+    }
   }
 
   /// The directory the store lives in.
@@ -759,13 +843,31 @@ impl DirStore {
   /// two names can't share one directory on a case-insensitive filesystem.
   /// Each call gives a handle of its own, which records its own
   /// working-tree base and staged versions for [`collect`](Self::collect).
+  ///
+  /// A context deleted since this store last created it, by another
+  /// `DirStore` on the same directory, in this process or another, is
+  /// created again.
   pub fn manifests(&self, context: &str) -> SysResult<DirManifests> {
     check_context(context)?;
     let manifests = self.log(context);
+    match self.create_log(&manifests) {
+      // The directories this store remembers creating are gone: someone
+      // else deleted the context. Forget them, and create them again.
+      Err(error) if error.errno == Errno::Enoent => {
+        self.forget_dirs(&manifests.dir);
+        self.create_log(&manifests)?;
+      }
+      result => result?,
+    }
+    Ok(manifests)
+  }
+
+  /// Creates what the log `manifests` keeps in its directory, if it's
+  /// missing.
+  fn create_log(&self, manifests: &DirManifests) -> SysResult<()> {
     self.create_dir(&manifests.generations_dir())?;
     self.create_dir(&manifests.dir.join("delivered"))?;
-    manifests.create_incarnation()?;
-    Ok(manifests)
+    manifests.create_incarnation()
   }
 
   /// The log of `context`, a valid name, without creating anything.
@@ -1009,6 +1111,22 @@ impl crate::reach::Stored for DirStore {
   }
 }
 
+/// What [`DirStore::reachable`] found.
+struct Reached {
+  objects: BTreeSet<String>,
+  reaped: u64,
+  newer: Vec<String>,
+}
+
+/// The contents of the file at `path`, or `None` if there's none.
+fn read_if_there(path: &Path) -> SysResult<Option<Vec<u8>>> {
+  match fs::read(path) {
+    Ok(data) => Ok(Some(data)),
+    Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+    Err(error) => Err(SysError::from_io(path, &error)),
+  }
+}
+
 fn read_dir(dir: &Path) -> SysResult<Vec<fs::DirEntry>> {
   fs::read_dir(dir)
     .and_then(Iterator::collect)
@@ -1204,6 +1322,65 @@ fn parse_manifest(path: &Path, data: &[u8]) -> SysResult<Manifest> {
   let manifest: Manifest = parse(path, "manifest", &[1, Manifest::FORMAT], data)?;
   manifest.validate_format()?;
   Ok(manifest)
+}
+
+/// Whether `data` is a record that a newer version of the format wrote: its
+/// `format` is past `latest`, the newest this version reads, or, for a draft
+/// slot, its `storageFormat` is past 1 or its draft's `format` past
+/// `latest`.
+fn is_newer(data: &[u8], latest: u32) -> bool {
+  let Ok(value) = serde_json::from_slice::<serde_json::Value>(data) else {
+    return false;
+  };
+  let past = |value: &serde_json::Value, key: &str, latest: u32| {
+    value
+      .get(key)
+      .and_then(serde_json::Value::as_u64)
+      .is_some_and(|format| format > u64::from(latest))
+  };
+  past(&value, "format", latest)
+    || past(&value, "storageFormat", 1)
+    || value
+      .get("draft")
+      .is_some_and(|draft| past(draft, "format", latest))
+}
+
+/// Whether `record`, as this version encodes it, holds everything in
+/// `data`, the JSON it was read from. Fields this version doesn't know are
+/// in `data` alone, and rewriting the record would drop them. A field
+/// `data` holds as `null`, `[]` or `{}` says nothing, so it doesn't count
+/// when it's missing from `record`.
+fn lossless<T: Serialize>(record: &T, data: &[u8]) -> bool {
+  fn empty(value: &serde_json::Value) -> bool {
+    match value {
+      serde_json::Value::Null => true,
+      serde_json::Value::Array(values) => values.is_empty(),
+      serde_json::Value::Object(map) => map.is_empty(),
+      _ => false,
+    }
+  }
+  fn holds(encoded: &serde_json::Value, read: &serde_json::Value) -> bool {
+    match (encoded, read) {
+      (serde_json::Value::Object(encoded), serde_json::Value::Object(read)) => {
+        read.iter().all(|(key, read)| match encoded.get(key) {
+          Some(encoded) => holds(encoded, read),
+          None => empty(read),
+        })
+      }
+      (serde_json::Value::Array(encoded), serde_json::Value::Array(read)) => {
+        encoded.len() == read.len()
+          && encoded
+            .iter()
+            .zip(read)
+            .all(|(encoded, read)| holds(encoded, read))
+      }
+      (encoded, read) => encoded == read,
+    }
+  }
+  let Ok(read) = serde_json::from_slice::<serde_json::Value>(data) else {
+    return false;
+  };
+  serde_json::to_value(record).is_ok_and(|encoded| holds(&encoded, &read))
 }
 
 /// Fails with `EINVAL` unless `data`, about to be written to `path`, reads
@@ -1726,6 +1903,11 @@ impl DirManifests {
   /// before anything is deleted, so a crash part way through can leave an
   /// effect recorded twice, but never lose one. Prune a log from one
   /// process at a time: two at once can also record an effect twice.
+  ///
+  /// It fails with `ENOSYS`, before it changes anything, if a generation it
+  /// would rewrite holds fields this version doesn't know, as one a newer
+  /// version wrote can: rewriting it would drop them. Prune with the newer
+  /// version instead.
   pub fn prune(&self, retention: Retention) -> SysResult<Vec<u64>> {
     let _slot = self.lock_slot()?;
     let _handles = self.lock_handles()?;
@@ -1774,6 +1956,18 @@ impl DirManifests {
         None => self.read(generation),
       }
     })?;
+    // A generation a newer version wrote can hold fields this one doesn't
+    // know, which rewriting it would drop.
+    for manifest in &changed {
+      let path = self.generation_path(manifest.generation);
+      let data = fs::read(&path).map_err(|error| SysError::from_io(&path, &error))?;
+      if !lossless(&parse_manifest(&path, &data)?, &data) {
+        return Err(SysError::unsupported(format!(
+          "{}: rewriting a generation with fields this version doesn't know",
+          path.display()
+        )));
+      }
+    }
     for manifest in &changed {
       self.replace(manifest)?;
     }
@@ -2582,6 +2776,111 @@ mod tests {
     assert_eq!(retry.errno, Errno::Estale);
     assert!(retry.transaction.is_none());
     assert_eq!(parent.list().unwrap(), [1, 2]);
+  }
+
+  #[test]
+  fn a_context_another_store_deleted_is_created_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = DirStore::open(dir.path()).unwrap();
+    let admin = DirStore::open(dir.path()).unwrap();
+    drop(host.manifests("alice").unwrap());
+    admin.manifests("alice").unwrap().delete().unwrap();
+
+    let log = host.manifests("alice").unwrap();
+    let first = Manifest {
+      format: Manifest::FORMAT,
+      generation: 1,
+      ..Manifest::default()
+    };
+    log.commit(None, &first).unwrap();
+    assert_eq!(log.list().unwrap(), [1]);
+    assert_ne!(log.incarnation_id().unwrap(), "");
+    assert_eq!(admin.manifests("alice").unwrap().list().unwrap(), [1]);
+  }
+
+  /// A log with generations 1 to 3, the first holding an effect that a
+  /// prune to the last two moves into generation 2.
+  fn three_generations(store: &DirStore, context: &str) -> DirManifests {
+    let log = store.manifests(context).unwrap();
+    let generation = |generation, effects| Manifest {
+      format: Manifest::FORMAT,
+      generation,
+      effects,
+      ..Manifest::default()
+    };
+    let effect = EffectRecord {
+      opcode: 1,
+      name: "fetch".into(),
+      effect: pocket_abi::Effect::Immediate { idempotent: false },
+      tool: None,
+      input: None,
+    };
+    log.commit(None, &generation(1, vec![effect])).unwrap();
+    log.commit(Some(1), &generation(2, Vec::new())).unwrap();
+    log.commit(Some(2), &generation(3, Vec::new())).unwrap();
+    log
+  }
+
+  /// Rewrites generation `generation` of `log` with `change` made to its
+  /// JSON, as a newer version might have written it.
+  fn rewrite(
+    log: &DirManifests,
+    generation: u64,
+    change: impl FnOnce(&mut serde_json::Value),
+  ) -> PathBuf {
+    let path = log.generation_path(generation);
+    let mut value: serde_json::Value =
+      serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    change(&mut value);
+    fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+    path
+  }
+
+  #[test]
+  fn a_prune_refuses_to_drop_fields_a_newer_version_wrote() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = DirStore::open(dir.path()).unwrap();
+    let log = three_generations(&store, "agent");
+    let path = rewrite(&log, 2, |value| {
+      value["futureAttestation"] = serde_json::json!({"signer": "host-7"});
+    });
+    let before = fs::read(&path).unwrap();
+
+    let error = log.prune(Retention::last(2)).unwrap_err();
+    assert_eq!(error.errno, Errno::Enosys, "{error:?}");
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(log.list().unwrap(), [1, 2, 3]);
+
+    // What this version wrote itself prunes as before.
+    let other = three_generations(&store, "other");
+    assert_eq!(other.prune(Retention::last(2)).unwrap(), [1]);
+    assert_eq!(other.read(2).unwrap().unwrap().effects.len(), 1);
+  }
+
+  #[test]
+  fn a_collection_keeps_what_a_newer_generation_names_and_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = DirStore::open(dir.path()).unwrap();
+    let kept = put(&store, b"named only by a newer format").unwrap();
+    let held = put(&store, b"named only by a field this version lacks").unwrap();
+    let garbage = put(&store, b"named by nothing").unwrap();
+    let newer = three_generations(&store, "newer");
+    rewrite(&newer, 3, |value| {
+      value["format"] = (Manifest::FORMAT + 1).into();
+      value["snapshots"] = serde_json::json!([{ "tree": kept }]);
+    });
+    let extended = three_generations(&store, "extended");
+    rewrite(&extended, 2, |value| {
+      value["attachments"] = serde_json::json!([held]);
+    });
+    three_generations(&store, "current");
+
+    let collected = store.collect_with_grace(Duration::ZERO).unwrap();
+    assert_eq!(collected.newer, ["extended", "newer"]);
+    assert_eq!(collected.removed, 1);
+    assert!(store.object(&kept).exists());
+    assert!(store.object(&held).exists());
+    assert!(!store.object(&garbage).exists());
   }
 
   #[test]

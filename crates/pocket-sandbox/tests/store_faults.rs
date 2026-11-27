@@ -191,3 +191,45 @@ fn a_failed_manifest_sync_says_the_generation_may_be_linked_without_requeuing_ou
   assert_eq!(sandbox.deliver().unwrap().len(), 1);
   assert_eq!(publisher.0.lock().unwrap().len(), 1);
 }
+
+/// A draft whose directory sync fails is in the slot all the same, so the
+/// sandbox counts it as its own: the next commit records its effect once,
+/// not once from the sandbox and again from the slot.
+#[test]
+fn a_draft_whose_sync_fails_is_still_the_sandboxs_own() {
+  let dir = tempfile::tempdir().unwrap();
+  let store = DirStore::open(dir.path()).unwrap();
+  let log = store.manifests("agent").unwrap();
+  let sandbox = Sandbox::builder()
+    .root(
+      pocket_vfs::MemoryStore::durable(pocket_abi::MountCaps::VERSIONED, store.clone())
+        .open(),
+    )
+    .manifests(log.clone())
+    .host(pocket_sandbox::testing::Messages)
+    .build()
+    .unwrap();
+  sandbox.commit().unwrap();
+  sandbox
+    .request(pocket_abi::Request::Call {
+      name: "messages.post".into(),
+      arguments: serde_json::json!({"message": "once"}),
+      effect: None,
+    })
+    .unwrap();
+
+  let context = testing::generations_dir(&log).parent().unwrap().to_owned();
+  testing::fail(&context);
+  let error = sandbox
+    .draft(vec![ProcessImage::root("image")])
+    .unwrap_err();
+  testing::heal(&context);
+  assert_eq!(error.errno, Errno::Eio);
+  assert!(error.message.contains("is in the slot"), "{error:?}");
+  let saved = log.draft().wait().unwrap().expect("the draft is visible");
+  assert_eq!(saved.effects.len(), 1);
+
+  let manifest = sandbox.commit().unwrap();
+  assert_eq!(manifest.effects.len(), 1, "{:?}", manifest.effects);
+  assert_eq!(log.draft().wait().unwrap(), None);
+}

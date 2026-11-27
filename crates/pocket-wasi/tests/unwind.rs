@@ -285,6 +285,80 @@ fn an_image_restores_only_into_its_own_module() {
   assert!(error.to_string().contains("version 2"), "{error}");
 }
 
+/// Runs `command` until it blocks in a call it can unwind out of, as
+/// [`block`] does, or exits.
+fn block_or_exit(
+  mut command: Command,
+) -> Result<Command, Result<i32, pocket_abi::Error>> {
+  let deadline = Instant::now() + PATIENCE;
+  let mut settled = false;
+  loop {
+    command = match command.resume_with(Waker::noop()) {
+      CommandSlice::Blocked(command) if command.refusal().is_none() => {
+        if settled {
+          return Ok(command);
+        }
+        settled = true;
+        command
+      }
+      CommandSlice::Blocked(command) | CommandSlice::Suspended(command) => {
+        settled = false;
+        command
+      }
+      CommandSlice::Exited(result) => return Err(result),
+    };
+    assert!(Instant::now() < deadline, "the command never blocked");
+  }
+}
+
+/// Feeds `cat` a line and swaps it out and back in, `rounds` times or until
+/// it exits, and returns the fuel it had used after each round, and how it
+/// exited, if it did.
+fn swapped(
+  program: &Arc<Program>,
+  rounds: usize,
+) -> (Vec<u64>, Option<Result<i32, pocket_abi::Error>>) {
+  let (_sandbox, root, input) = piped(&["fixture", "cat"]);
+  let mut command = program
+    .command(Box::new(root.clone()), FUEL_PER_SLICE)
+    .expect("command");
+  let mut used = Vec::new();
+  for _ in 0..rounds {
+    feed(&root, input, b"a line\n");
+    command = match block_or_exit(command) {
+      Ok(command) => command,
+      Err(exited) => return (used, Some(exited)),
+    };
+    let mut unwound = unwind(command);
+    used.push(unwound.fuel_used().expect("fuel"));
+    let bytes = unwound.encode().expect("encode");
+    let image = CommandImage::decode(&bytes).expect("decode");
+    assert_eq!(image.fuel_used(), *used.last().expect("a round"));
+    let restored = reimage(program, &root, unwound);
+    assert_eq!(restored.fuel_used().expect("fuel"), image.fuel_used());
+    command = restored.rewind();
+  }
+  (used, None)
+}
+
+#[test]
+fn a_restored_command_has_only_the_fuel_it_had_left() {
+  // What the start and each round cost, with no limit.
+  let (used, exited) = swapped(&fixture(), 3);
+  assert!(exited.is_none(), "{exited:?}");
+  let (start, round) = (used[0], used[2] - used[1]);
+  assert!(round > 0 && used[1] - used[0] == round, "{used:?}");
+
+  // A limit that covers the start and two and a half rounds runs out in the
+  // third, however often the command was swapped out and back in.
+  let limit = start + round * 5 / 2;
+  let limited = Arc::new(Program::with_fuel(FIXTURE, Some(limit)).expect("fixture"));
+  let (used, exited) = swapped(&limited, 8);
+  assert_eq!(used, [start, start + round, start + 2 * round]);
+  let error = exited.expect("it ran out").expect_err("out of fuel");
+  assert!(error.message.contains("fuel"), "{error:?}");
+}
+
 /// How a module that exports Asyncify's controls by name, without having
 /// been through Asyncify, misbehaves once an import asks it to unwind.
 #[derive(Debug, Clone, Copy)]

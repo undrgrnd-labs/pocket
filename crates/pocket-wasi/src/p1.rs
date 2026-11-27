@@ -7,10 +7,10 @@ use pocket_abi::{
   Reply, Request, TimeSet, Timestamp, Whence, mode,
 };
 
-use crate::Append;
 use crate::guest::{
   BADF, Guest, INVAL, IO, MAX_TRANSFER, NOSYS, NOTSUP, RANGE, Status, count, take,
 };
+use crate::{Append, Cursor, Paging};
 
 const FST_ATIM: u32 = 1;
 const FST_ATIM_NOW: u32 = 2;
@@ -20,6 +20,8 @@ const EVENT_CLOCK: u8 = 0;
 const SUBSCRIPTION_BYTES: u32 = 48;
 const EVENT_BYTES: u32 = 32;
 const ABSTIME: u16 = 1;
+/// The bytes of a dirent before its name.
+const DIRENT_BYTES: usize = 24;
 
 fn at(fd: Fd, path: String) -> PathRef {
   PathRef {
@@ -348,31 +350,37 @@ impl Guest<'_> {
     self.u32(out, crate::guest::count(written)?)
   }
 
-  async fn listing(&mut self, fd: Fd) -> Status<Vec<(String, Kind)>> {
-    let mut listing = vec![
-      (".".to_owned(), Kind::Directory),
-      ("..".to_owned(), Kind::Directory),
-    ];
-    let mut cursor = None;
-    loop {
-      let (entries, next) = take(
-        self
-          .call(Request::Readdir {
-            path: at(fd, ".".to_owned()),
-            cursor,
-            limit: READDIR_PAGE,
-          })
-          .await?
-          .entries(),
-      )?;
-      listing.extend(entries.into_iter().map(|entry| (entry.name, entry.kind)));
-      match next {
-        Some(next) => cursor = Some(next),
-        None => return Ok(listing),
-      }
-    }
+  /// Asks the kernel for the next page of `paging`'s directory, `limit`
+  /// entries at most, and adds them to it.
+  async fn page(&mut self, fd: Fd, paging: &mut Paging, limit: u32) -> Status<()> {
+    let cursor = match std::mem::replace(&mut paging.cursor, Cursor::End) {
+      Cursor::Start => None,
+      Cursor::At(cursor) => Some(cursor),
+      Cursor::End => return Ok(()),
+    };
+    let (entries, next) = take(
+      self
+        .call(Request::Readdir {
+          path: at(fd, ".".to_owned()),
+          cursor,
+          limit,
+        })
+        .await?
+        .entries(),
+    )?;
+    paging
+      .entries
+      .extend(entries.into_iter().map(|entry| (entry.name, entry.kind)));
+    paging.cursor = next.map_or(Cursor::End, Cursor::At);
+    Ok(())
   }
 
+  /// Fills `buffer` with the directory's entries from `cookie` on, as
+  /// dirents, the last of which may be cut short; a cookie is an entry's
+  /// index, counting `.` and `..` first. Entries come from the kernel a
+  /// page at a time, and the descriptor keeps only the page it's partway
+  /// through (see [`Paging`]). A cookie of 0 starts over, and so does one
+  /// before that page, or one for a descriptor whose page was let go.
   pub(crate) async fn fd_readdir(
     &mut self,
     fd: Fd,
@@ -381,28 +389,52 @@ impl Guest<'_> {
     cookie: u64,
     out: u32,
   ) -> Status<()> {
-    if cookie == 0 || !self.wasi.listings.contains_key(&fd) {
-      let listing = self.listing(fd).await?;
-      self.wasi.listings.insert(fd, listing);
-    }
-    let start = usize::try_from(cookie).map_err(|_| INVAL)?;
+    let len = self.range(buffer, len)?.len();
+    let mut paging = match self.wasi.listings.remove(&fd) {
+      Some(paging) if cookie != 0 && cookie >= paging.at => paging,
+      _ => Paging::default(),
+    };
+    // Enough entries to fill the buffer if their names are a byte long.
+    let limit = u32::try_from(len / DIRENT_BYTES + 1)
+      .unwrap_or(u32::MAX)
+      .min(READDIR_PAGE);
     let mut bytes = Vec::new();
-    if let Some(listing) = self.wasi.listings.get(&fd) {
-      for (index, (name, kind)) in listing.iter().enumerate().skip(start) {
-        if bytes.len() >= len as usize {
-          break;
+    let mut index = cookie;
+    while bytes.len() < len {
+      let entry = match index {
+        0 => (".".to_owned(), Kind::Directory),
+        1 => ("..".to_owned(), Kind::Directory),
+        _ => {
+          paging.pass(index);
+          while paging.entries.is_empty() && paging.cursor != Cursor::End {
+            // Paging through to a cookie past this page takes whole pages,
+            // which are let go as soon as they're passed.
+            let limit = if paging.at < index {
+              READDIR_PAGE
+            } else {
+              limit
+            };
+            self.page(fd, &mut paging, limit).await?;
+            paging.pass(index);
+          }
+          match paging.entries.front() {
+            Some(entry) => entry.clone(),
+            None => break,
+          }
         }
-        bytes.extend_from_slice(&(index as u64 + 1).to_le_bytes());
-        bytes.extend_from_slice(&0_u64.to_le_bytes());
-        bytes.extend_from_slice(
-          &u32::try_from(name.len()).map_err(|_| INVAL)?.to_le_bytes(),
-        );
-        bytes.push(filetype(*kind));
-        bytes.extend_from_slice(&[0; 3]);
-        bytes.extend_from_slice(name.as_bytes());
-      }
+      };
+      let (name, kind) = entry;
+      index += 1;
+      bytes.extend_from_slice(&index.to_le_bytes());
+      bytes.extend_from_slice(&0_u64.to_le_bytes());
+      bytes
+        .extend_from_slice(&u32::try_from(name.len()).map_err(|_| INVAL)?.to_le_bytes());
+      bytes.push(filetype(kind));
+      bytes.extend_from_slice(&[0; 3]);
+      bytes.extend_from_slice(name.as_bytes());
     }
-    bytes.truncate(len as usize);
+    bytes.truncate(len);
+    self.wasi.keep_paging(fd, paging);
     self.write(buffer, &bytes)?;
     self.u32(out, count(bytes.len())?)
   }
@@ -696,10 +728,10 @@ mod tests {
   use std::pin::pin;
   use std::task::{Context, Poll, Waker};
 
-  use pocket_abi::{CallId, Kernel, Reply, Request, SysResult};
+  use pocket_abi::{CallId, DirEntry, Kernel, Kind, Reply, Request, SysResult};
 
-  use crate::Wasi;
   use crate::guest::{FAULT, Guest, INVAL, MAX_TRANSFER, OVERFLOW, count};
+  use crate::{LISTING_BYTES, Paging, Wasi};
 
   const MEMORY: usize = 4 << 20;
   const TABLE: u32 = 64;
@@ -714,6 +746,8 @@ mod tests {
     largest: usize,
     /// What a write reports having written, if not all of it.
     written: Option<u64>,
+    /// The entries every directory has, and how long their names are.
+    directory: (usize, usize),
   }
 
   impl Kernel for Spy {
@@ -737,6 +771,20 @@ mod tests {
           let len = (len as usize).min(64 * 1024);
           self.largest = self.largest.max(len);
           Reply::Bytes(vec![7; len])
+        }
+        Request::Readdir { cursor, limit, .. } => {
+          let (entries, width) = self.directory;
+          let start = cursor.map_or(0, |cursor| cursor.parse().expect("a cursor"));
+          let end = (start + limit as usize).min(entries);
+          Reply::Entries {
+            entries: (start..end)
+              .map(|index| DirEntry {
+                name: format!("{index:0>width$}"),
+                kind: Kind::File,
+              })
+              .collect(),
+            next: (end < entries).then(|| end.to_string()),
+          }
         }
         _ => Reply::Unit,
       })
@@ -887,5 +935,112 @@ mod tests {
       Err(OVERFLOW)
     );
     assert_eq!(count(usize::MAX), Err(OVERFLOW));
+  }
+
+  /// The names in the dirents `fd_readdir` wrote at `buffer`, with each
+  /// one's next cookie, leaving out one that was cut short.
+  fn dirents(harness: &Harness, buffer: u32) -> Vec<(u64, String)> {
+    let bytes = &harness.memory[buffer as usize..][..harness.count() as usize];
+    let mut dirents = Vec::new();
+    let mut rest = bytes;
+    while rest.len() >= 24 {
+      let next = u64::from_le_bytes(rest[..8].try_into().expect("eight bytes"));
+      let len = u32::from_le_bytes(rest[16..20].try_into().expect("four bytes")) as usize;
+      let Some(name) = rest.get(24..24 + len) else {
+        break;
+      };
+      dirents.push((next, String::from_utf8(name.to_vec()).expect("utf-8")));
+      rest = &rest[24 + len..];
+    }
+    dirents
+  }
+
+  fn kept(wasi: &Wasi) -> usize {
+    wasi.listings.values().map(Paging::bytes).sum()
+  }
+
+  #[test]
+  fn fd_readdir_keeps_a_page_of_each_directory_not_the_whole_of_it() {
+    // A directory of 20,000 long names, started on 100 descriptors, would
+    // keep half a GiB if each kept the whole listing.
+    let mut harness = Harness::new(&[]);
+    harness.spy.directory = (20_000, 250);
+    for fd in 10..110 {
+      assert_eq!(
+        ready(harness.guest().fd_readdir(fd, MIB, 64, 0, OUT)),
+        Ok(())
+      );
+      assert_eq!(dirents(&harness, MIB)[0].1, ".");
+    }
+    assert!(
+      kept(&harness.wasi) <= LISTING_BYTES,
+      "{}",
+      kept(&harness.wasi)
+    );
+
+    // A guest-sized buffer gets a page to suit, not a whole one.
+    harness.wasi.listings.clear();
+    assert_eq!(
+      ready(harness.guest().fd_readdir(10, MIB, 4096, 2, OUT)),
+      Ok(())
+    );
+    assert!(kept(&harness.wasi) < 64 << 10, "{}", kept(&harness.wasi));
+  }
+
+  /// Every name `fd` lists, read `len` bytes at a time from cookie 0, and
+  /// with `between` run before each call after the first.
+  fn list(
+    harness: &mut Harness,
+    fd: u32,
+    len: u32,
+    between: impl Fn(&mut Harness),
+  ) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut cookie = 0;
+    loop {
+      if cookie != 0 {
+        between(harness);
+      }
+      assert_eq!(
+        ready(harness.guest().fd_readdir(fd, MIB, len, cookie, OUT)),
+        Ok(())
+      );
+      let dirents = dirents(harness, MIB);
+      let Some((next, _)) = dirents.last() else {
+        return names;
+      };
+      cookie = *next;
+      names.extend(dirents.into_iter().map(|(_, name)| name));
+    }
+  }
+
+  #[test]
+  fn fd_readdir_lists_a_directory_through_its_cookies_across_pages() {
+    let mut harness = Harness::new(&[]);
+    harness.spy.directory = (3000, 6);
+    let mut expected = vec![".".to_owned(), "..".to_owned()];
+    expected.extend((0..3000).map(|index| format!("{index:0>6}")));
+    // Buffers that end partway through a dirent, and a page or less.
+    for len in [31, 50, 4096, 1 << 16] {
+      assert_eq!(list(&mut harness, 10, len, |_| {}), expected, "{len}");
+    }
+    // A descriptor whose page was let go pages through again to its cookie.
+    let calls = harness.spy.calls;
+    let evicted = list(&mut harness, 10, 4096, |harness| {
+      harness.wasi.listings.clear();
+    });
+    assert_eq!(evicted, expected);
+    assert!(harness.spy.calls > calls);
+    // Others' pages go before a descriptor's own: four pages of 683 names
+    // of 400 bytes are past the limit.
+    harness.wasi.listings.clear();
+    harness.spy.directory = (3000, 400);
+    for fd in 11..15 {
+      let status = ready(harness.guest().fd_readdir(fd, MIB, 1 << 14, 0, OUT));
+      assert_eq!(status, Ok(()));
+    }
+    assert!(harness.wasi.listings.contains_key(&14));
+    assert_eq!(harness.wasi.listings.len(), 3);
+    assert!(kept(&harness.wasi) <= LISTING_BYTES);
   }
 }

@@ -10,7 +10,7 @@ use pocket_abi::{
 use serde::{Deserialize, Serialize};
 use wasmtime::{
   Config, Engine, ExternType, Instance, Linker, Memory, Module, Mutability,
-  ResourceLimiter, Store, StoreLimits, StoreLimitsBuilder, Trap, Val, ValType,
+  ResourceLimiter, Store, StoreLimits, StoreLimitsBuilder, Trap, Val,
 };
 
 use crate::checkpoint::{Buffer, Phase, UNWIND_FUEL, WasiState};
@@ -155,28 +155,30 @@ impl fmt::Debug for Program {
 impl Program {
   /// Compiles `wasm` with no fuel limit.
   ///
-  /// It fails if the module doesn't compile or isn't ready to run here: it
+  /// It fails if the module isn't ready to run here or doesn't compile. It
   /// must export Asyncify's four controls and a mutable `i32`
   /// `__stack_pointer` (what linking with `--export=__stack_pointer` adds;
   /// `scripts/asyncify.sh` adds the controls), and `__pocket_v1`
   /// (what linking `libpocket.a` adds). The error names the missing export
   /// and the fix. A module with a start function is refused too: it would
   /// run on every instantiation, including each restore, outside any slice
-  /// or fuel limit a command runs under.
+  /// or fuel limit a command runs under. These checks read only the
+  /// sections before the module's code, before it's compiled, so a module
+  /// they refuse costs no compile.
   pub fn new(wasm: &[u8]) -> Result<Self, Error> {
     Self::with_fuel(wasm, None)
   }
 
   /// Compiles `wasm` as [`new`](Self::new) does, with `fuel` as the most a
   /// command may use over its whole run, or `None` for no limit. A command
-  /// that runs out ends as failed with "the guest ran out of fuel".
+  /// that runs out ends as failed with "the guest ran out of fuel". The run
+  /// spans swaps: a command's image records the fuel it has used, and a
+  /// [restore](Unwound::restore) counts that against the limit.
   pub fn with_fuel(wasm: &[u8], fuel: Option<u64>) -> Result<Self, Error> {
     Self::check_size(wasm.len())?;
-    no_start_function(wasm)?;
+    ready_to_run(wasm)?;
     let engine = engine()?;
     let module = Module::new(&engine, wasm).map_err(Error::host)?;
-    checkpointable(&module)?;
-    linked_libpocket(&module)?;
     Ok(Self {
       engine,
       module,
@@ -448,68 +450,92 @@ const ASYNCIFY_EXPORTS: [&str; 4] = [
   "asyncify_stop_rewind",
 ];
 
-fn checkpointable(module: &Module) -> Result<(), Error> {
-  for name in ASYNCIFY_EXPORTS {
-    if !matches!(module.get_export(name), Some(ExternType::Func(_))) {
-      return Err(Error::host(format!(
-        "the module does not export {name}; run it through scripts/asyncify.sh"
-      )));
-    }
-  }
-  let Some(ExternType::Global(stack_pointer)) = module.get_export("__stack_pointer")
-  else {
-    return Err(Error::host(
-      "the module does not export __stack_pointer; link it with --export=__stack_pointer",
-    ));
-  };
-  if !matches!(stack_pointer.content(), ValType::I32)
-    || stack_pointer.mutability() != Mutability::Var
-  {
-    return Err(Error::host(
-      "the module's __stack_pointer export is not a mutable i32 global",
-    ));
-  }
-  Ok(())
-}
-
-/// Refuses a module with a start function. Instantiating runs it, and a
-/// restore instantiates on the caller's thread, so one that loops or sleeps
-/// would hold that thread for good, and any calls it makes would repeat on
-/// every restore. wasi-libc commands start from `_start` instead, which runs
-/// as part of the command.
-fn no_start_function(wasm: &[u8]) -> Result<(), Error> {
-  for payload in wasmparser::Parser::new(0).parse_all(wasm) {
-    match payload.map_err(Error::host)? {
-      wasmparser::Payload::StartSection { .. } => {
-        return Err(Error::host(
-          "the module has a start function, which a command may not have; \
-           start from _start instead",
-        ));
-      }
-      // Sections after the code section can't add a start function.
-      wasmparser::Payload::CodeSectionStart { .. } => return Ok(()),
-      _ => {}
-    }
-  }
-  Ok(())
-}
-
 /// The export libpocket adds (`libpocket/src/abi.c`). Without libpocket a
 /// guest's wasi-libc resolves relative paths against its own cwd, `/`, rather
 /// than the process's, and nothing would fail loudly.
 const LIBPOCKET_EXPORT: &str = "__pocket_v1";
 
-fn linked_libpocket(module: &Module) -> Result<(), Error> {
-  if matches!(
-    module.get_export(LIBPOCKET_EXPORT),
-    Some(ExternType::Func(_))
-  ) {
-    return Ok(());
+/// Checks what [`Program::new`] requires of a module's exports, and that it
+/// has no start function, from the sections before its code. Reading those
+/// costs next to nothing next to compiling the module, so a module that
+/// would be refused is refused before any of its code is compiled.
+fn ready_to_run(wasm: &[u8]) -> Result<(), Error> {
+  use wasmparser::{ExternalKind, Payload, TypeRef};
+
+  let mut globals = Vec::new();
+  let mut exports = Vec::new();
+  for payload in wasmparser::Parser::new(0).parse_all(wasm) {
+    match payload.map_err(Error::host)? {
+      Payload::ImportSection(imports) => {
+        for import in imports.into_imports() {
+          if let TypeRef::Global(global) = import.map_err(Error::host)?.ty {
+            globals.push(global);
+          }
+        }
+      }
+      Payload::GlobalSection(section) => {
+        for global in section {
+          globals.push(global.map_err(Error::host)?.ty);
+        }
+      }
+      Payload::ExportSection(section) => {
+        for export in section {
+          let export = export.map_err(Error::host)?;
+          exports.push((export.name.to_owned(), export.kind, export.index));
+        }
+      }
+      Payload::StartSection { .. } => {
+        // Instantiating runs a start function, and a restore instantiates on
+        // the caller's thread, so one that loops or sleeps would hold that
+        // thread for good, and any calls it makes would repeat on every
+        // restore. wasi-libc commands start from `_start` instead, which runs
+        // as part of the command.
+        return Err(Error::host(
+          "the module has a start function, which a command may not have; \
+           start from _start instead",
+        ));
+      }
+      // Sections after the code section can't add an export or a start
+      // function.
+      Payload::CodeSectionStart { .. } => break,
+      _ => {}
+    }
   }
-  Err(Error::host(format!(
-    "the module does not export {LIBPOCKET_EXPORT}; link it with \
-     crates/pocket-wasi/libpocket/libpocket.a (see include/pocket.h)"
-  )))
+  let export = |name: &str| {
+    exports
+      .iter()
+      .find(|(export, ..)| export == name)
+      .map(|(_, kind, index)| (*kind, *index))
+  };
+  for name in ASYNCIFY_EXPORTS {
+    if !matches!(export(name), Some((ExternalKind::Func, _))) {
+      return Err(Error::host(format!(
+        "the module does not export {name}; run it through scripts/asyncify.sh"
+      )));
+    }
+  }
+  let Some((ExternalKind::Global, index)) = export("__stack_pointer") else {
+    return Err(Error::host(
+      "the module does not export __stack_pointer; link it with --export=__stack_pointer",
+    ));
+  };
+  let stack_pointer = usize::try_from(index)
+    .ok()
+    .and_then(|index| globals.get(index));
+  if !stack_pointer.is_some_and(|global| {
+    global.content_type == wasmparser::ValType::I32 && global.mutable
+  }) {
+    return Err(Error::host(
+      "the module's __stack_pointer export is not a mutable i32 global",
+    ));
+  }
+  if !matches!(export(LIBPOCKET_EXPORT), Some((ExternalKind::Func, _))) {
+    return Err(Error::host(format!(
+      "the module does not export {LIBPOCKET_EXPORT}; link it with \
+       crates/pocket-wasi/libpocket/libpocket.a (see include/pocket.h)"
+    )));
+  }
+  Ok(())
 }
 
 fn exit(result: wasmtime::Result<()>) -> Result<i32, Error> {
@@ -710,6 +736,12 @@ struct State {
   /// which Asyncify doesn't save.
   globals: Vec<(String, Value)>,
   wasi: WasiState,
+  /// The fuel the command had used when it was unwound, which a restore
+  /// takes off the program's limit, so a command swapped out and back in
+  /// doesn't start over with its whole allowance. An image from before this
+  /// field was kept has none, and its command starts over as it used to.
+  #[serde(default)]
+  fuel_used: u64,
 }
 
 const IMAGE_MAGIC: &[u8; 6] = b"PKWASI";
@@ -805,6 +837,11 @@ impl CommandImage {
   pub fn wake_at(&self) -> Option<Timestamp> {
     self.state.wasi.wake_at
   }
+
+  /// The fuel the command had used when it was unwound.
+  pub fn fuel_used(&self) -> u64 {
+    self.state.fuel_used
+  }
 }
 
 fn section(bytes: &mut Vec<u8>, data: &[u8]) {
@@ -864,14 +901,16 @@ impl Unwound {
   /// | memory length: u64 | linear memory
   /// ```
   ///
-  /// The state holds the buffer's place, the globals by name, and the
-  /// WASI layer's descriptor bookkeeping and the unwound import's journal.
+  /// The state holds the buffer's place, the globals by name, the fuel the
+  /// command has used, and the WASI layer's descriptor bookkeeping and the
+  /// unwound import's journal.
   /// Integers are little-endian.
   pub fn encode(&mut self) -> Result<Vec<u8>, Error> {
     let state = State {
       buffer: self.buffer()?,
       globals: self.globals()?,
       wasi: self.store.data().wasi.state(),
+      fuel_used: self.fuel_used()?,
     };
     let state = serde_json::to_vec(&state).expect("plain data encodes as JSON");
     let memory = self.memory.data(&self.store);
@@ -884,6 +923,13 @@ impl Unwound {
     section(&mut bytes, &self.program.wasm);
     section(&mut bytes, memory);
     Ok(bytes)
+  }
+
+  /// The fuel the command has used over its whole run, across any swaps
+  /// out and back in.
+  pub fn fuel_used(&self) -> Result<u64, Error> {
+    let left = self.store.get_fuel().map_err(Error::host)?;
+    Ok(self.program.fuel.unwrap_or(u64::MAX).saturating_sub(left))
   }
 
   fn buffer(&self) -> Result<Buffer, Error> {
@@ -922,7 +968,9 @@ impl Unwound {
   /// Puts back the command `image` saved, into a command of the same
   /// program that hasn't started ([`Program::unwound`]). Its kernel must
   /// already hold the descriptors the image's process had, as
-  /// `Sandbox::swap_in` and `Sandbox::restore_process` put back.
+  /// `Sandbox::swap_in` and `Sandbox::restore_process` put back. The fuel
+  /// the command had used counts against the program's limit, so what it
+  /// has left is what it had when it was unwound.
   pub fn restore(&mut self, image: &CommandImage) -> Result<(), Error> {
     if self.is_unwound() {
       return Err(Error::host("the command already holds an image"));
@@ -966,6 +1014,12 @@ impl Unwound {
         .set(&mut self.store, value.val())
         .map_err(Error::host)?;
     }
+    let left = self
+      .program
+      .fuel
+      .unwrap_or(u64::MAX)
+      .saturating_sub(image.state.fuel_used);
+    self.store.set_fuel(left).map_err(Error::host)?;
     let wasi = &mut self.store.data_mut().wasi;
     wasi.restore(image.state.wasi.clone());
     wasi.checkpoint.buffer = Some(image.state.buffer);

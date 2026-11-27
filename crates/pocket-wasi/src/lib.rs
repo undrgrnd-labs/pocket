@@ -45,7 +45,7 @@ mod guest;
 mod p1;
 mod program;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
@@ -75,8 +75,8 @@ pub(crate) const POCKET_MODULE: &str = "pocket";
 ///
 /// That is the preopened directory's descriptor, the process's arguments and
 /// environment, which it reads from the kernel the first time a guest asks,
-/// the descriptors whose writes append, the directory listings that
-/// `fd_readdir` is paging through, and the journal that lets a blocked
+/// the descriptors whose writes append, the page of each directory that
+/// `fd_readdir` is partway through, and the journal that lets a blocked
 /// command unwind and rewind (see the crate docs).
 #[derive(Debug, Default)]
 pub struct Wasi {
@@ -84,7 +84,7 @@ pub struct Wasi {
   args: Option<Vec<String>>,
   environ: Option<Vec<String>>,
   append: HashMap<Fd, Append>,
-  listings: HashMap<Fd, Vec<(String, Kind)>>,
+  listings: HashMap<Fd, Paging>,
   checkpoint: Checkpoint,
 }
 
@@ -96,6 +96,73 @@ pub(crate) enum Append {
   Kernel,
   /// Set later with `fd_fdstat_set_flags`: each write seeks to the end first.
   Emulated,
+}
+
+/// The most bytes of directory entries the pages `fd_readdir` keeps may
+/// hold, across all of a process's descriptors. Past it, the pages of other
+/// descriptors are let go, and theirs page through the directory again from
+/// the start on their next call.
+const LISTING_BYTES: usize = 1 << 20;
+
+/// What a kept directory entry costs besides its name: the `String` and the
+/// `Kind`.
+const ENTRY_BYTES: usize = 32;
+
+/// Where `fd_readdir` is in a directory: the entries of the page it's
+/// partway through, and the kernel's cursor for the next page. The entries
+/// before the page have been passed to the guest, and aren't kept.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Paging {
+  /// The cookie of the first entry kept: its index in the listing, which
+  /// starts with `.` and `..`.
+  pub(crate) at: u64,
+  pub(crate) entries: VecDeque<(String, Kind)>,
+  pub(crate) cursor: Cursor,
+}
+
+/// Where the next page of a directory starts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Cursor {
+  /// At the first entry: nothing has been asked of the kernel yet.
+  Start,
+  /// At the kernel's cursor.
+  At(String),
+  /// The kernel has given the last page.
+  End,
+}
+
+impl Default for Paging {
+  fn default() -> Self {
+    Self {
+      at: 2,
+      entries: VecDeque::new(),
+      cursor: Cursor::Start,
+    }
+  }
+}
+
+impl Paging {
+  /// Lets go of the entries before cookie `index`.
+  pub(crate) fn pass(&mut self, index: u64) {
+    while self.at < index && self.entries.pop_front().is_some() {
+      self.at += 1;
+    }
+  }
+
+  fn bytes(&self) -> usize {
+    let cursor = match &self.cursor {
+      Cursor::At(cursor) => cursor.len(),
+      Cursor::Start | Cursor::End => 0,
+    };
+    self
+      .entries
+      .iter()
+      .map(|(name, _)| name.len() + ENTRY_BYTES)
+      .sum::<usize>()
+      + cursor
+  }
 }
 
 impl Wasi {
@@ -126,6 +193,26 @@ impl Wasi {
     self.listings.remove(&fd);
     if self.preopen == Some(fd) {
       self.preopen = None;
+    }
+  }
+
+  /// Keeps `paging` for `fd`, then lets go of other descriptors' pages,
+  /// and at last of `fd`'s own, until what's kept is within
+  /// [`LISTING_BYTES`].
+  pub(crate) fn keep_paging(&mut self, fd: Fd, paging: Paging) {
+    self.listings.insert(fd, paging);
+    let mut kept: usize = self.listings.values().map(Paging::bytes).sum();
+    while kept > LISTING_BYTES {
+      let victim = self
+        .listings
+        .keys()
+        .copied()
+        .find(|other| *other != fd)
+        .unwrap_or(fd);
+      kept -= self
+        .listings
+        .remove(&victim)
+        .map_or(0, |paging| paging.bytes());
     }
   }
 

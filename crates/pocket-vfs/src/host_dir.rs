@@ -276,22 +276,39 @@ fn append_range(file: &mut cap_std::fs::File, data: &[u8]) -> std::io::Result<u6
 }
 
 /// Whether a relative symlink target stays inside the mount when the link sits
-/// `depth` directories below its root. The check is by name only: it counts
-/// `..` against the directories walked into, and never looks at the host.
+/// in a directory `depth` levels below its root. The target may climb with
+/// leading `..` components and then only descend: a `..` after a name climbs
+/// from wherever that name leads on the host, which a symlink can put
+/// anywhere, so it's refused. The check is by name only and never looks at
+/// the host, so `depth` must be where the directory really is, as
+/// [`HostDir::depth`] finds it.
 fn stays_inside(target: &Path, depth: usize) -> bool {
-  let mut depth = depth;
+  let mut climbs = 0;
+  let mut descended = false;
   for component in target.components() {
     match component {
-      Component::Normal(_) => depth += 1,
       Component::CurDir => {}
-      Component::ParentDir => match depth.checked_sub(1) {
-        Some(above) => depth = above,
-        None => return false,
-      },
-      Component::RootDir | Component::Prefix(_) => return false,
+      Component::Normal(_) => descended = true,
+      Component::ParentDir if !descended => climbs += 1,
+      Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+        return false;
+      }
     }
   }
-  true
+  climbs <= depth
+}
+
+fn leaves(path: &Path, target: &Path) -> SysError {
+  SysError::denied(format!(
+    "{}: symlink target {} leaves the host directory",
+    path.display(),
+    target.display()
+  ))
+}
+
+/// The directory holding `path`, the root for a name directly in it.
+fn parent(path: &Path) -> &Path {
+  path.parent().unwrap_or(Path::new(""))
 }
 
 #[cfg(unix)]
@@ -725,12 +742,8 @@ impl HostDir {
     {
       // The link sits in `path`'s parent, so a target that climbs out of the
       // mount would make the host's own tools follow it out of the directory.
-      let depth = path.components().count().saturating_sub(1);
-      if !stays_inside(Path::new(target), depth) {
-        return Err(SysError::denied(format!(
-          "{}: symlink target {target} leaves the host directory",
-          path.display()
-        )));
+      if !stays_inside(Path::new(target), self.depth(parent(&path))?) {
+        return Err(leaves(&path, Path::new(target)));
       }
       self
         .root
@@ -758,6 +771,13 @@ impl HostDir {
     let source = self.path(node)?;
     let path = self.child(dir, name)?;
     self.unaliased(&path)?;
+    if self
+      .root
+      .symlink_metadata(Self::relative(&source))
+      .is_ok_and(|metadata| metadata.is_symlink())
+    {
+      self.moves_links_inside(&source, &path)?;
+    }
     self
       .root
       .hard_link(Self::relative(&source), &self.root, Self::relative(&path))
@@ -905,11 +925,73 @@ impl HostDir {
         ));
       }
     }
+    self.moves_links_inside(&source, &target)?;
     self
       .root
       .rename(Self::relative(&source), &self.root, Self::relative(&target))
       .map_err(|error| io(&target, &error))?;
     self.table().rename(&source, &target);
+    Ok(())
+  }
+
+  /// How many directories below the root `dir` really is, following the
+  /// symlinks on the way as the host does. A node's recorded path can run
+  /// through a symlink, or be stale after the host changed under it, so its
+  /// own length says nothing about where the host puts it.
+  fn depth(&self, dir: &Path) -> SysResult<usize> {
+    let real = self
+      .root
+      .canonicalize(Self::relative(dir))
+      .map_err(|error| io(dir, &error))?;
+    Ok(
+      real
+        .components()
+        .filter(|component| matches!(component, Component::Normal(_)))
+        .count(),
+    )
+  }
+
+  /// Fails with `EACCES` if putting `source` at `target` would leave a
+  /// symlink, `source` itself or one anywhere under it, pointing out of the
+  /// mount. A link's leading `..` components are judged from the directory it
+  /// sits in, so a move to a shallower directory is checked link by link; a
+  /// link that already pointed outside, as a host tool may have made it, is
+  /// left alone.
+  fn moves_links_inside(&self, source: &Path, target: &Path) -> SysResult<()> {
+    if !cfg!(unix) {
+      return Ok(());
+    }
+    let from = self.depth(parent(source))?;
+    let to = self.depth(parent(target))?;
+    if to >= from {
+      return Ok(());
+    }
+    let mut pending = vec![(source.to_path_buf(), from)];
+    while let Some((path, depth)) = pending.pop() {
+      let relative = Self::relative(&path);
+      let metadata = self
+        .root
+        .symlink_metadata(relative)
+        .map_err(|error| io(&path, &error))?;
+      if metadata.is_symlink() {
+        let link = self
+          .root
+          .read_link_contents(relative)
+          .map_err(|error| io(&path, &error))?;
+        if stays_inside(&link, depth) && !stays_inside(&link, depth + to - from) {
+          return Err(leaves(&path, &link));
+        }
+      } else if metadata.is_dir() {
+        for entry in self
+          .root
+          .read_dir(relative)
+          .map_err(|error| io(&path, &error))?
+        {
+          let entry = entry.map_err(|error| io(&path, &error))?;
+          pending.push((path.join(entry.file_name()), depth + 1));
+        }
+      }
+    }
     Ok(())
   }
 
@@ -1138,14 +1220,18 @@ mod tests {
   fn target_climbing_above_the_root_is_judged_by_name() {
     assert!(stays_inside(Path::new("x/y"), 0));
     assert!(stays_inside(Path::new("./x"), 0));
-    assert!(stays_inside(Path::new("a/.."), 0));
     assert!(stays_inside(Path::new("../x"), 1));
     assert!(stays_inside(Path::new("../../x"), 2));
+    assert!(stays_inside(Path::new("./../x/./y"), 1));
     assert!(!stays_inside(Path::new(".."), 0));
     assert!(!stays_inside(Path::new("../x"), 0));
     assert!(!stays_inside(Path::new("../../x"), 1));
     assert!(!stays_inside(Path::new("a/../../x"), 0));
     assert!(!stays_inside(Path::new("/etc/passwd"), 3));
+    // A `..` after a name climbs from where the name leads, which a symlink
+    // can put anywhere.
+    assert!(!stays_inside(Path::new("a/.."), 0));
+    assert!(!stays_inside(Path::new("a/../x"), 5));
   }
 
   #[cfg(unix)]
@@ -1163,6 +1249,7 @@ mod tests {
       (root, "deep", "a/../../outside"),
       (sub, "up2", "../../outside"),
       (sub, "abs", "/etc/passwd"),
+      (sub, "back", "x/../.."),
     ] {
       let error = fs.symlink(parent, name, target).wait().unwrap_err();
       assert_eq!(error.errno, Errno::Eacces, "{target}: {error}");
@@ -1172,7 +1259,7 @@ mod tests {
 
     for (parent, name, target) in [
       (root, "down", "sub/file"),
-      (root, "dot", "./sub/.."),
+      (root, "dot", "./sub/."),
       (sub, "sibling", "../other"),
       (sub, "same", "file"),
     ] {

@@ -27,7 +27,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::future::poll_fn;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 
@@ -608,6 +608,11 @@ struct World {
   table: Mutex<Table>,
   /// Every process that hasn't finished, so the host can reach its held calls.
   processes: Mutex<BTreeMap<Pid, Weak<Inner>>>,
+  /// Whether the agent was swapped out of this sandbox, its calls kept or
+  /// [abandoned](Sandbox::abandon). A [`Caller`](crate::Caller) refuses
+  /// requests from then on: the agent comes back in another sandbox, and
+  /// whatever a request did here would be lost.
+  swapped_out: AtomicBool,
 }
 
 struct Inner {
@@ -2212,6 +2217,19 @@ impl Inner {
 }
 
 impl Process {
+  /// Fails with `ESTALE` once the agent was swapped out of this process's
+  /// sandbox, for a [`Caller`](crate::Caller) whose call outlived it.
+  pub(crate) fn still_here(&self) -> SysResult<()> {
+    if self.inner.world.swapped_out.load(Ordering::Acquire) {
+      return Err(SysError::new(
+        Errno::Estale,
+        "the agent was swapped out of the sandbox this call came from, so \
+         nothing done there would last; the call can't act on its files",
+      ));
+    }
+    Ok(())
+  }
+
   /// A new pid 0 context in this process's sandbox, for a host call.
   pub(crate) fn host_context(&self) -> SysResult<Process> {
     let world = &self.inner.world;

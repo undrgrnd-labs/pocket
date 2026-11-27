@@ -9,7 +9,9 @@
 //!
 //! While the agent is out, a [`Keeper`] keeps its calls to the outside world
 //! running and saves each reply into the slot with the draft
-//! ([`Manifests::save_reply`]) before it lets go of it. A swap-in reads the
+//! ([`Manifests::save_reply`]) before it lets go of it. The sandbox it left
+//! is done with: a kept tool call's [`Caller`](crate::Caller) refuses
+//! requests, since what they did there would be lost. A swap-in reads the
 //! draft back over a sandbox built on the same manifests, puts the files,
 //! held calls, outbox and effects back, and once the engine is restored,
 //! [resumes](Sandbox::resume) its calls: it takes the draft out of the slot
@@ -214,11 +216,24 @@ impl Sandbox {
   /// in the sandbox. A staged tool call adds to the outbox when it's done,
   /// which the draft has already saved, so it's canceled and issued again
   /// on swap-in instead. The sandbox stays in memory, held by the calls,
-  /// until the last of them finishes.
+  /// until the last of them finishes, but nothing a kept call does in it
+  /// would last: from here on, a request through a kept tool call's
+  /// [`Caller`](crate::Caller) fails with `ESTALE`.
   pub fn keep(&self, draft: &Draft) -> Keeper {
+    // Before the keeper first polls the calls, which may reach a caller.
+    self.swapped_out();
     let keeper = self.root.keep(draft);
     self.abandon();
     keeper
+  }
+
+  fn swapped_out(&self) {
+    self
+      .root
+      .inner
+      .world
+      .swapped_out
+      .store(true, std::sync::atomic::Ordering::Release);
   }
 }
 
@@ -477,8 +492,12 @@ impl Sandbox {
   /// does the same for its calls. Held calls stay held.
   ///
   /// Only do this once the engine is gone too: it would wait forever for
-  /// the replies.
+  /// the replies. A tool call that goes on past this, as one the host runs
+  /// on a thread of its own can, gets `ESTALE` for any request through its
+  /// [`Caller`](crate::Caller), rather than acting on a sandbox nobody will
+  /// read again.
   pub fn abandon(&self) {
+    self.swapped_out();
     for process in self.root.inner.world.live() {
       let futures = lock(&process.inner.pending).drain();
       drop(futures);

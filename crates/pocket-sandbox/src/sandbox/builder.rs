@@ -397,6 +397,7 @@ impl Builder {
         }),
         table: Mutex::new(table),
         processes: Mutex::default(),
+        swapped_out: std::sync::atomic::AtomicBool::new(false),
       }),
       pid,
       state: Mutex::new(State {

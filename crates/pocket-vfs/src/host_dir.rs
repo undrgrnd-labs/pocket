@@ -130,6 +130,22 @@ pub struct HostDir {
   held: Mutex<Held>,
   writable: bool,
   case_sensitive: bool,
+  /// Whether the host may match a name spelled differently from the one on
+  /// disk: by case, or by Unicode normalisation as APFS does even on a
+  /// case-sensitive volume.
+  folds: bool,
+}
+
+/// How a name the guest asked for compares with what the host holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Spelling {
+  /// Nothing by that name, under any spelling.
+  Missing,
+  /// An entry spelled exactly as asked.
+  Exact,
+  /// An entry the host matched under another spelling: `KEY` for `key`, or
+  /// a decomposed `café` for a composed one.
+  Other,
 }
 
 #[cfg(unix)]
@@ -197,6 +213,16 @@ fn case_sensitive(path: &Path) -> bool {
     (Ok(original), Ok(other)) => !same_file(&original, &other),
     _ => true,
   }
+}
+
+fn respelled(path: &Path) -> SysError {
+  SysError::new(
+    Errno::Eexist,
+    format!(
+      "{}: the host holds this name under another spelling",
+      path.display()
+    ),
+  )
 }
 
 fn system_time(time: Option<TimeSet>) -> Option<fs_set_times::SystemTimeSpec> {
@@ -307,6 +333,7 @@ impl HostDir {
       .map_err(|error| io(path, &error))?;
     let mut table = Table::default();
     table.id(PathBuf::new());
+    let case_sensitive = case_sensitive(path);
     Ok(Self {
       root,
       table: Mutex::new(table),
@@ -316,7 +343,8 @@ impl HostDir {
         limit: HELD,
       }),
       writable,
-      case_sensitive: case_sensitive(path),
+      case_sensitive,
+      folds: !case_sensitive || cfg!(any(target_vendor = "apple", windows)),
     })
   }
 
@@ -516,6 +544,7 @@ impl HostDir {
     exclusive: bool,
   ) -> SysResult<NodeId> {
     let path = self.child(dir, name)?;
+    self.unaliased(&path)?;
     let relative = Self::relative(&path);
     match kind {
       Kind::File => {
@@ -601,12 +630,57 @@ impl HostDir {
 }
 
 impl HostDir {
+  /// Whether `path`'s last component is on the host as spelled. The kernel
+  /// matches mount points and names by their exact bytes, so a name the host
+  /// matches under another spelling must not reach the entry: it would get
+  /// past a mount that hides it, and record a second path for one node.
+  fn spelling(&self, path: &Path) -> SysResult<Spelling> {
+    match self.root.symlink_metadata(Self::relative(path)) {
+      Ok(_) => {}
+      Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        return Ok(Spelling::Missing);
+      }
+      Err(error) => return Err(io(path, &error)),
+    }
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+      return Ok(Spelling::Exact);
+    };
+    if !self.folds {
+      return Ok(Spelling::Exact);
+    }
+    let entries = self
+      .root
+      .read_dir(Self::relative(parent))
+      .map_err(|error| io(parent, &error))?;
+    for entry in entries {
+      let entry = entry.map_err(|error| io(parent, &error))?;
+      if entry.file_name() == name {
+        return Ok(Spelling::Exact);
+      }
+    }
+    Ok(Spelling::Other)
+  }
+
+  /// Fails with `ENOENT` unless `path` is on the host as spelled.
+  fn exact(&self, path: &Path) -> SysResult<()> {
+    match self.spelling(path)? {
+      Spelling::Exact => Ok(()),
+      Spelling::Missing | Spelling::Other => Err(SysError::not_found(path.display())),
+    }
+  }
+
+  /// Fails with `EEXIST` if the host holds `path` under another spelling,
+  /// where making it would reach that entry instead.
+  fn unaliased(&self, path: &Path) -> SysResult<()> {
+    match self.spelling(path)? {
+      Spelling::Other => Err(respelled(path)),
+      Spelling::Missing | Spelling::Exact => Ok(()),
+    }
+  }
+
   fn lookup_in(&self, dir: NodeId, name: &str) -> SysResult<NodeId> {
     let path = self.path(dir)?.join(name);
-    self
-      .root
-      .symlink_metadata(Self::relative(&path))
-      .map_err(|error| io(&path, &error))?;
+    self.exact(&path)?;
     Ok(self.table().id(path))
   }
 
@@ -646,6 +720,7 @@ impl HostDir {
 
   fn symlink_at(&self, dir: NodeId, name: &str, target: &str) -> SysResult<NodeId> {
     let path = self.child(dir, name)?;
+    self.unaliased(&path)?;
     #[cfg(unix)]
     {
       // The link sits in `path`'s parent, so a target that climbs out of the
@@ -682,6 +757,7 @@ impl HostDir {
   fn link_node(&self, node: NodeId, dir: NodeId, name: &str) -> SysResult<()> {
     let source = self.path(node)?;
     let path = self.child(dir, name)?;
+    self.unaliased(&path)?;
     self
       .root
       .hard_link(Self::relative(&source), &self.root, Self::relative(&path))
@@ -810,6 +886,12 @@ impl HostDir {
   ) -> SysResult<()> {
     let source = self.child(from_dir, from)?;
     let target = self.child(to_dir, to)?;
+    self.exact(&source)?;
+    if self.spelling(&target)? == Spelling::Other
+      && !self.renames_in_place(&source, &target)
+    {
+      return Err(respelled(&target));
+    }
     match mode {
       RenameMode::Replace => {}
       RenameMode::NoReplace => {
@@ -831,8 +913,30 @@ impl HostDir {
     Ok(())
   }
 
+  /// Whether renaming `source` to `target` only respells it, as a rename
+  /// from `notes` to `Notes` does on a host that folds case.
+  fn renames_in_place(&self, source: &Path, target: &Path) -> bool {
+    #[cfg(unix)]
+    {
+      use cap_std::fs::MetadataExt;
+      match (
+        self.root.symlink_metadata(Self::relative(source)),
+        self.root.symlink_metadata(Self::relative(target)),
+      ) {
+        (Ok(from), Ok(to)) => from.dev() == to.dev() && from.ino() == to.ino(),
+        _ => false,
+      }
+    }
+    #[cfg(not(unix))]
+    {
+      let _ = (source, target);
+      false
+    }
+  }
+
   fn unlink_node(&self, dir: NodeId, name: &str, kind: RemoveKind) -> SysResult<()> {
     let path = self.child(dir, name)?;
+    self.exact(&path)?;
     let relative = Self::relative(&path);
     let directory = self.is_directory(&path);
     let removed = match (kind, directory) {

@@ -24,6 +24,7 @@ pocket-abi.workspace = true
 pocket-contracts.workspace = true
 pocket-store.workspace = true
 pocket-vfs.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 pocket-abi = { workspace = true, features = ["testing"] }

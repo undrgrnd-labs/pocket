@@ -76,6 +76,7 @@ pocket-vfs = { path = "crates/pocket-vfs" }
 pocket-wasmtime = { path = "crates/pocket-wasmtime" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
 tokio = { version = "1.48.0", default-features = false }
+url = "2.5.9"
 walrus = "0.28.0"
 # Pinned exactly: precompiled modules (pocket-wasmtime's build.rs) only load on
 # the wasmtime version that produced them, so the version must not drift.

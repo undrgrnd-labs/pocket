@@ -3,7 +3,9 @@
 //! Nothing gets out until an [`allow`](Builder::allow) rule admits it. A rule
 //! is an origin and a path prefix: `https://api.example.com/v1` admits
 //! `https://api.example.com/v1/models` but not `/v10`, another port, or
-//! `api.example.com.evil.test`. Redirects come back to the guest instead of
+//! `api.example.com.evil.test`. A path with a segment that a server might
+//! route out of the prefix, such as `..;` or `%2e%2e%2f`, is outside every
+//! prefix. Redirects come back to the guest instead of
 //! being followed, so a redirect can't carry a request past the rules; a guest
 //! that follows one asks again and is checked again.
 //!
@@ -232,12 +234,51 @@ impl Scope {
     }
     let path = url.path();
     let prefix = self.path.trim_end_matches('/');
-    prefix.is_empty()
-      || path == prefix
+    if prefix.is_empty() {
+      return true;
+    }
+    // A server or proxy may route a segment such as `..;`, `..%5c` or
+    // `%2e%2e%2f` out of the prefix, after it has been matched here. Such a
+    // path is outside every prefix, rather than inside one by its spelling.
+    if !path.split('/').all(plain_segment) {
+      return false;
+    }
+    path == prefix
       || path
         .strip_prefix(prefix)
         .is_some_and(|rest| rest.starts_with('/'))
   }
+}
+
+/// Whether a path segment means only itself: once percent-decoded, it isn't
+/// `.` or `..`, and holds no `/` or `\` that would split it, no `;` that
+/// some servers cut it at, and no NUL.
+fn plain_segment(segment: &str) -> bool {
+  let decoded = percent_decode(segment);
+  decoded != b"."
+    && decoded != b".."
+    && !decoded.iter().any(|byte| b"/\\;\0".contains(byte))
+}
+
+/// `text` with each `%XX` escape decoded, and any other `%` kept as it is.
+fn percent_decode(text: &str) -> Vec<u8> {
+  let bytes = text.as_bytes();
+  let mut decoded = Vec::with_capacity(bytes.len());
+  let mut index = 0;
+  while index < bytes.len() {
+    let escape = bytes
+      .get(index + 1..index + 3)
+      .filter(|hex| bytes[index] == b'%' && hex.iter().all(u8::is_ascii_hexdigit))
+      .and_then(|hex| u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok());
+    if let Some(byte) = escape {
+      decoded.push(byte);
+      index += 3;
+    } else {
+      decoded.push(bytes[index]);
+      index += 1;
+    }
+  }
+  decoded
 }
 
 fn origin(url: &Url) -> Option<(String, String, u16)> {
@@ -1111,6 +1152,35 @@ mod tests {
     assert!(!covers(
       "https://api.example.com/v1",
       "https://api.example.com/v1/%2e%2e/admin"
+    ));
+  }
+
+  #[test]
+  fn segments_a_server_may_route_elsewhere_are_outside_every_prefix() {
+    let rule = "http://api.example.com/v1";
+    for path in [
+      "/v1/..;/admin",
+      "/v1/.%2e;/admin",
+      "/v1/..%5cadmin",
+      "/v1/..%5Cadmin",
+      "/v1/..%2Fadmin",
+      "/v1/%2e%2e%2fadmin",
+      "/v1/%2E%2E/admin",
+      "/v1/models;jsessionid=1",
+      "/v1/a%00b",
+      "/v1;/x",
+    ] {
+      let url = format!("http://api.example.com{path}");
+      assert!(!covers(rule, &url), "{url}");
+    }
+    // Only the decoded segment matters: a `%` that isn't an escape, or an
+    // escape of an ordinary byte, is fine.
+    assert!(covers(rule, "http://api.example.com/v1/100%25/a%20b"));
+    assert!(covers(rule, "http://api.example.com/v1/50%off"));
+    // An origin rule has no prefix for a segment to climb out of.
+    assert!(covers(
+      "http://api.example.com",
+      "http://api.example.com/..;/x"
     ));
   }
 }

@@ -58,7 +58,7 @@ pub use driver::ProcessDriver;
 use files::severed;
 use pocket_contracts::{Budget, Charge};
 use pocket_store::{CallRecord, Timer};
-use pocket_store::{Delivery, HeldCall, Manifest, Manifests, ProcessImage};
+use pocket_store::{Delivery, HeldCall, Manifest, Manifests, ProcessImage, SavedReply};
 pub use writeback::{WritebackPolicy, WritebackTicks};
 
 /// How many fds one process can have open at once; an open past it fails with
@@ -274,6 +274,10 @@ struct Pending {
   /// A record of every call submitted and not yet answered, held ones
   /// included, dropped when its reply is delivered.
   calls: BTreeMap<Slot, CallRecord>,
+  /// The replies a swap-in answered calls with, from a draft or its keeper,
+  /// until the engine takes them. A draft taken before then carries them, so
+  /// the next swap-in answers those calls the same way.
+  answered: BTreeMap<Slot, SysResult<Reply>>,
   /// The slot of each call the engine has submitted and not yet taken the
   /// reply to, by the engine's id for it: the only place that id is looked
   /// up.
@@ -320,6 +324,7 @@ impl Pending {
       holding: HashMap::new(),
       closed: false,
       calls: BTreeMap::new(),
+      answered: BTreeMap::new(),
       ids: HashMap::new(),
       timer: None,
       waker: None,
@@ -397,13 +402,6 @@ impl Pending {
       .set(size);
   }
 
-  /// A new slot for the engine's `call`, whose reply is on its way.
-  fn claim(&mut self, call: CallId) -> Slot {
-    let slot = Slot::new();
-    self.ids.insert(call, slot);
-    slot
-  }
-
   /// Keeps `record` under `slot`, as the call the engine knows by
   /// `record.call`.
   fn track(&mut self, slot: Slot, record: CallRecord) {
@@ -416,6 +414,7 @@ impl Pending {
   fn forget(&mut self, slot: Slot, call: CallId) {
     self.aborts.remove(&slot);
     self.calls.remove(&slot);
+    self.answered.remove(&slot);
     self.replies.remove(&slot);
     self.holding.remove(&slot);
     if self.ids.get(&call) == Some(&slot) {
@@ -460,6 +459,7 @@ impl Pending {
       abort.abort();
     }
     self.replies.clear();
+    self.answered.clear();
     self.calls.retain(|_, record| record.held);
     let calls = &self.calls;
     self.ids.retain(|_, slot| calls.contains_key(slot));
@@ -1573,6 +1573,24 @@ impl Process {
     lock(&self.inner.pending).calls.values().cloned().collect()
   }
 
+  /// The replies a swap-in gave this process's calls that the engine hasn't
+  /// taken yet, for a draft to carry.
+  pub(crate) fn answered(&self) -> Vec<SavedReply> {
+    let pending = lock(&self.inner.pending);
+    pending
+      .answered
+      .iter()
+      .filter_map(|(slot, result)| {
+        let record = pending.calls.get(slot)?;
+        Some(SavedReply {
+          pid: record.pid,
+          call: record.call,
+          result: result.clone(),
+        })
+      })
+      .collect()
+  }
+
   /// This process's engine's timer, if it's idle waiting for one.
   pub(crate) fn timer(&self) -> Option<Timer> {
     lock(&self.inner.pending).timer.map(|deadline| Timer {
@@ -1969,20 +1987,29 @@ impl Kernel for Process {
   }
 }
 
-/// About how many bytes of host memory `reply` holds beyond its own size:
-/// its data, names and headers. A tool call's JSON comes from the host, so
-/// it isn't counted.
 /// `request` in the one form everything after admission sees: Policy, the
 /// call's record, a hold the host reviews, the network's classification and
 /// the fetch itself. A fetch's method is upper case, and must be an HTTP
-/// token, and its header names are lower case. Turning the guest's spelling
-/// into this once, before anything checks it, means no check can pass on
-/// one spelling while what runs uses another.
+/// token; its URL is an absolute http(s) URL as the WHATWG parser writes it
+/// back, so tabs and newlines are gone, the scheme and host are lower case
+/// and the host is in its ASCII form; its header names are lower case, and
+/// no header value holds CR, LF or NUL. Turning the guest's spelling into
+/// this once, before anything checks it, means no check can pass on one
+/// spelling while what runs uses another.
 fn canonical(mut request: Request) -> SysResult<Request> {
   if let Request::Fetch {
-    method, headers, ..
+    method,
+    url,
+    headers,
+    ..
   } = &mut request
   {
+    let parsed = url::Url::parse(url)
+      .map_err(|error| SysError::invalid(format!("{url:?} is not a URL: {error}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+      return Err(SysError::invalid(format!("{url:?} is not an http(s) URL")));
+    }
+    *url = parsed.into();
     let token = |text: &str| {
       !text.is_empty()
         && text
@@ -2003,10 +2030,21 @@ fn canonical(mut request: Request) -> SysResult<Request> {
       }
       name.make_ascii_lowercase();
     }
+    if let Some((name, _)) = headers
+      .iter()
+      .find(|(_, value)| value.bytes().any(|byte| matches!(byte, b'\r' | b'\n' | 0)))
+    {
+      return Err(SysError::invalid(format!(
+        "the {name} header's value holds CR, LF or NUL"
+      )));
+    }
   }
   Ok(request)
 }
 
+/// About how many bytes of host memory `reply` holds beyond its own size:
+/// its data, names and headers. A tool call's JSON comes from the host, so
+/// it isn't counted.
 fn reply_bytes(reply: &Reply) -> usize {
   let pairs = |pairs: &[(String, String)]| -> usize {
     pairs

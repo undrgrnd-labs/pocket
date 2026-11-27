@@ -1,6 +1,6 @@
 //! What a guest writes in a request is read once, when the request comes in,
-//! and nothing the host decides later rests on it: Policy sees a fetch in
-//! the form that runs, a hold is released by the ticket the host was given,
+//! and nothing the host decides later rests on it: Policy sees a fetch, its
+//! URL included, in the form that runs, a hold is released by the ticket the host was given,
 //! and a guest's idempotency key doesn't make a call safe to send again.
 
 use pocket_abi::{
@@ -88,6 +88,72 @@ fn a_method_or_header_name_that_is_not_an_http_token_is_refused() {
     (1, fetch("PO ST", &[])),
     (2, fetch("", &[])),
     (3, fetch("GET", &[("X Trace", "1")])),
+  ] {
+    let reply = sandbox.root().clone().submit(call, request);
+    assert_eq!(reply.unwrap().unwrap_err().errno, Errno::Einval);
+  }
+}
+
+fn fetch_url(url: &str, headers: &[(&str, &str)]) -> Request {
+  let mut request = fetch("POST", headers);
+  if let Request::Fetch { url: guest, .. } = &mut request {
+    *guest = url.into();
+  }
+  request
+}
+
+#[test]
+fn policy_sees_the_url_that_runs() {
+  let sandbox = sandbox(
+    &MemoryStore::new(MountCaps::VERSIONED),
+    &MemoryManifests::new("urls"),
+    GatedNetwork::new(),
+  );
+  for (call, guest, runs) in [
+    (1, "http://12\t7.0.0.1/", "http://127.0.0.1/"),
+    (
+      2,
+      " HTTP://LOCALHOST:80/a/./b/../c ",
+      "http://localhost/a/c",
+    ),
+    (3, "http://%31%32%37.0.0.1/x", "http://127.0.0.1/x"),
+    (4, "https://b\r\nank.invalid", "https://bank.invalid/"),
+  ] {
+    assert!(
+      sandbox
+        .root()
+        .clone()
+        .submit(call, fetch_url(guest, &[]))
+        .is_none()
+    );
+    let held = only_held(&sandbox);
+    let Request::Fetch { url, .. } = &held.request else {
+      panic!("held a fetch");
+    };
+    assert_eq!(url, runs, "{guest:?}");
+    sandbox
+      .reject(&held, pocket_abi::SysError::denied("no"))
+      .unwrap();
+    sandbox.root().clone().ready();
+  }
+}
+
+#[test]
+fn a_url_that_is_not_http_or_a_header_value_with_a_line_break_is_refused() {
+  let sandbox = sandbox(
+    &MemoryStore::new(MountCaps::VERSIONED),
+    &MemoryManifests::new("refused"),
+    GatedNetwork::new(),
+  );
+  for (call, request) in [
+    (1, fetch_url("file:///etc/passwd", &[])),
+    (2, fetch_url("/relative", &[])),
+    (
+      3,
+      fetch_url("https://bank.invalid/", &[("x-a", "1\r\nhost: evil")]),
+    ),
+    (4, fetch_url("https://bank.invalid/", &[("x-a", "1\n")])),
+    (5, fetch_url("https://bank.invalid/", &[("x-a", "1\0")])),
   ] {
     let reply = sandbox.root().clone().submit(call, request);
     assert_eq!(reply.unwrap().unwrap_err().errno, Errno::Einval);

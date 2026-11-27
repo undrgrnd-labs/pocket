@@ -36,7 +36,8 @@ use futures_util::future::{AbortHandle, BoxFuture};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use futures_util::task::noop_waker;
 use pocket_abi::{
-  CallId, Completion, Errno, Pid, Publish, SysError, SysResult, Writes, block_on, lock,
+  CallId, Completion, Errno, Pid, Publish, Reply, SysError, SysResult, Writes, block_on,
+  lock,
 };
 use pocket_vfs::{BlockingPool, Txn, Version};
 
@@ -702,15 +703,16 @@ impl Process {
       .filter(|record| record.pid == self.inner.pid)
     {
       let call = record.call;
-      if let Some(saved) = replies.iter().find(|saved| saved.call == call) {
-        let slot = lock(&self.inner.pending).claim(call);
-        self.complete(slot, call, saved.result.clone());
+      if let Some(saved) = replies
+        .iter()
+        .find(|saved| saved.pid == record.pid && saved.call == call)
+      {
+        self.answer(record, saved.result.clone());
         continue;
       }
       if let Some(index) = unsaved.iter().position(|reply| reply.id == call) {
         let reply = unsaved.swap_remove(index);
-        let slot = lock(&self.inner.pending).claim(call);
-        self.complete(slot, call, reply.result);
+        self.answer(record, reply.result);
         continue;
       }
       if let Some(&slot) = running.get(&call) {
@@ -719,33 +721,48 @@ impl Process {
         lock(&self.inner.pending).track(slot, record.clone());
         continue;
       }
-      let slot = Slot::new();
-      let reply = match &record.request {
+      match &record.request {
         Some(request) if record.reissuable() => {
           // The call was let in before the swap, so it's counted whatever
           // the limit now.
+          let slot = Slot::new();
           let charge = lock(&self.inner.pending).kept(request.payload_bytes());
-          self.dispatch(slot, call, request.clone(), charge)
+          if let Some(reply) = self.dispatch(slot, call, request.clone(), charge) {
+            self.complete(slot, call, reply);
+          }
         }
         _ => {
           unknown.push(record.clone());
-          Some(Err(SysError::new(
-            OUTCOME_UNKNOWN,
-            format!(
-              "{} (call {call}) was in flight when the agent was swapped out, \
-               and its reply was lost: it may or may not have taken effect",
-              record.name
-            ),
-          )))
+          self.answer(
+            record,
+            Err(SysError::new(
+              OUTCOME_UNKNOWN,
+              format!(
+                "{} (call {call}) was in flight when the agent was swapped out, \
+                 and its reply was lost: it may or may not have taken effect",
+                record.name
+              ),
+            )),
+          );
         }
-      };
-      if let Some(reply) = reply {
-        lock(&self.inner.pending).ids.insert(call, slot);
-        self.complete(slot, call, reply);
       }
     }
     self.inner.common().unknown.extend(unknown.iter().cloned());
     Ok(unknown)
+  }
+
+  /// Answers the drafted call `record` with `result`, keeping its record
+  /// and the reply until the engine takes it, so a draft taken before then
+  /// still lists the call and carries its reply.
+  fn answer(&self, record: &CallRecord, result: SysResult<Reply>) {
+    let slot = Slot::new();
+    {
+      let mut pending = lock(&self.inner.pending);
+      pending.track(slot, record.clone());
+      pending.answered.insert(slot, result.clone());
+    }
+    self.inner.charge_reply(Some(slot), &result);
+    self.complete(slot, record.call, result);
   }
 }
 
@@ -821,7 +838,7 @@ impl Inner {
         .filter(|record| !record.held)
         .collect(),
       timers: live.iter().filter_map(Process::timer).collect(),
-      replies: Vec::new(),
+      replies: live.iter().flat_map(Process::answered).collect(),
       reads,
       kernel: Some(kernel),
     };

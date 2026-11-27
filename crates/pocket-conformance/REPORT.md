@@ -145,5 +145,5 @@ Every case passes.
 | `full.exclusive-create` the wx flag refuses existing files | Full | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | n/a | ✅ | ✅ |
 | `full.unlinked-open` an open file outlives its name | Full | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | n/a | ❌ | ➖ |
 | `full.stable-inode` inode numbers survive a rename | Full | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | n/a | ✅ | ➖ |
-| `full.case-matches-features` names differing only in case behave as `case_sensitive` declares | Full | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | n/a | ✅ | ✅ |
+| `full.case-matches-features` names differing only in case behave as `case_sensitive` declares, or are refused | Full | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | n/a | ✅ | ✅ |
 | `full.unicode-names` Unicode, spaces and dots in names | Full | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | n/a | ✅ | ➖ |

@@ -753,3 +753,53 @@ fn nothing_reaches_outside_the_directory() {
   );
   assert!(dir.path().join("a.txt").exists());
 }
+
+/// Whether the host matches `a.txt` when asked for `A.TXT`.
+fn host_folds_case(dir: &tempfile::TempDir) -> bool {
+  dir.path().join("A.TXT").exists()
+}
+
+#[test]
+fn names_resolve_only_as_spelled_on_the_host() {
+  let dir = host();
+  let fs = writable(&dir);
+  let root = fs.root();
+  let file = lookup(&fs, root, "a.txt");
+  assert_eq!(errno(wait(fs.lookup(root, "A.TXT"))), Errno::Enoent);
+  assert_eq!(errno(wait(fs.lookup(root, "SUB"))), Errno::Enoent);
+  assert_eq!(
+    errno(wait(fs.unlink(root, "A.TXT", RemoveKind::File))),
+    Errno::Enoent
+  );
+
+  if host_folds_case(&dir) {
+    // Making a name the host would fold onto an existing one is refused,
+    // rather than reach that entry under a second path.
+    for kind in [Kind::File, Kind::Directory] {
+      assert_eq!(
+        errno(wait(fs.create(root, "A.TXT", kind, 0o644, false))),
+        Errno::Eexist
+      );
+    }
+    assert_eq!(
+      errno(wait(fs.rename(
+        (root, "empty"),
+        (root, "SUB"),
+        RenameMode::Replace
+      ))),
+      Errno::Eexist
+    );
+    assert_eq!(on_host(&dir, "a.txt"), b"alpha");
+
+    // Respelling a name in place still works.
+    wait(fs.rename((root, "a.txt"), (root, "A.txt"), RenameMode::Replace)).unwrap();
+    let names: Vec<_> = std::fs::read_dir(dir.path())
+      .unwrap()
+      .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+      .collect();
+    assert!(names.contains(&"A.txt".to_owned()), "{names:?}");
+    assert_eq!(errno(wait(fs.lookup(root, "a.txt"))), Errno::Enoent);
+    assert_eq!(on_host(&dir, "A.txt"), b"alpha");
+    let _ = file;
+  }
+}

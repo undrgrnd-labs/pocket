@@ -1,7 +1,7 @@
 use super::effects::FETCH_TOOL;
 use super::{
-  Builder, Common, GuestWasm, Inner, OpenFile, Pending, Process, STDERR, STDIN, STDOUT,
-  Sandbox, State, Target, Terminal, World, check_out, held_calls,
+  Builder, Common, GuestWasm, Inner, OpenFile, Pending, Presence, Process, STDERR, STDIN,
+  STDOUT, Sandbox, State, Target, Terminal, World, check_out, held_calls,
 };
 use crate::Budget;
 use crate::Host;
@@ -399,7 +399,7 @@ impl Builder {
         }),
         table: Mutex::new(table),
         processes: Mutex::default(),
-        swapped_out: std::sync::atomic::AtomicBool::new(false),
+        presence: Presence::default(),
       }),
       pid,
       state: Mutex::new(State {

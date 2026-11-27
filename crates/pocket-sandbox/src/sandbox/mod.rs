@@ -27,7 +27,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::future::poll_fn;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 
@@ -290,9 +290,13 @@ struct Pending {
   /// A record of every call submitted and not yet answered, held ones
   /// included, dropped when its reply is delivered.
   calls: BTreeMap<Slot, CallRecord>,
-  /// The replies a swap-in answered calls with, from a draft or its keeper,
-  /// until the engine takes them. A draft taken before then carries them, so
-  /// the next swap-in answers those calls the same way.
+  /// The replies that are ready and that the engine hasn't taken, of the
+  /// calls answered at once rather than by a future in flight: by the host
+  /// on release or reject, by a cancel, by a swap-in from a draft or its
+  /// keeper, or by a call it issued again. A draft taken before the engine
+  /// takes them carries them, so the next swap-in answers those calls the
+  /// same way rather than issuing them again, which would repeat what they
+  /// did, as a staged call adding to the outbox twice.
   answered: BTreeMap<Slot, SysResult<Reply>>,
   /// The slot of each call the engine has submitted and not yet taken the
   /// reply to, by the engine's id for it: the only place that id is looked
@@ -635,11 +639,76 @@ struct World {
   table: Mutex<Table>,
   /// Every process that hasn't finished, so the host can reach its held calls.
   processes: Mutex<BTreeMap<Pid, Weak<Inner>>>,
-  /// Whether the agent was swapped out of this sandbox, its calls kept or
-  /// [abandoned](Sandbox::abandon). A [`Caller`](crate::Caller) refuses
-  /// requests from then on: the agent comes back in another sandbox, and
-  /// whatever a request did here would be lost.
-  swapped_out: AtomicBool,
+  /// Whether the agent is here, may be leaving or has left, for a tool
+  /// call's [`Caller`](crate::Caller), which acts on the sandbox only while
+  /// the agent is here.
+  presence: Presence,
+}
+
+/// Whether the agent is in a sandbox, as a tool call's
+/// [`Caller`](crate::Caller) sees it.
+///
+/// A draft makes it [`DRAFTED`](Self::DRAFTED): the agent may be swapped out
+/// of the sandbox, and whatever a request did there after the draft would
+/// then be lost, while a kept call's reply told the agent it was done. So a
+/// `Caller` refuses requests until the host decides. Keeping the calls or
+/// [abandoning](Sandbox::abandon) them makes it [`GONE`](Self::GONE) for
+/// good; the engine moving past the draft, by submitting a request or taking
+/// a reply, puts it back [`HERE`](Self::HERE).
+///
+/// A draft sets it while the capture holds every request out, and a
+/// `Caller` checks it once its request is let in, so a request either ran
+/// before the draft, which then holds what it did, or sees the draft.
+#[derive(Default)]
+struct Presence(AtomicU8);
+
+impl Presence {
+  const HERE: u8 = 0;
+  const DRAFTED: u8 = 1;
+  const GONE: u8 = 2;
+
+  /// Notes that a draft was taken, unless the agent has left already.
+  fn drafted(&self) {
+    let _ = self.0.compare_exchange(
+      Self::HERE,
+      Self::DRAFTED,
+      Ordering::AcqRel,
+      Ordering::Acquire,
+    );
+  }
+
+  /// Notes that the engine carries on here after a draft.
+  fn carry_on(&self) {
+    let _ = self.0.compare_exchange(
+      Self::DRAFTED,
+      Self::HERE,
+      Ordering::AcqRel,
+      Ordering::Acquire,
+    );
+  }
+
+  /// Notes that the agent was swapped out, for good.
+  fn leave(&self) {
+    self.0.store(Self::GONE, Ordering::Release);
+  }
+
+  /// Fails with `ESTALE` unless the agent is here.
+  fn check(&self) -> SysResult<()> {
+    match self.0.load(Ordering::Acquire) {
+      Self::HERE => Ok(()),
+      Self::DRAFTED => Err(SysError::new(
+        Errno::Estale,
+        "a draft was taken of the sandbox this call came from, and the agent \
+         may be swapped out of it, so nothing done there may last; the call \
+         can't act on its files",
+      )),
+      _ => Err(SysError::new(
+        Errno::Estale,
+        "the agent was swapped out of the sandbox this call came from, so \
+         nothing done there would last; the call can't act on its files",
+      )),
+    }
+  }
 }
 
 struct Inner {
@@ -1274,6 +1343,21 @@ impl Process {
   /// child, so it blocks the thread until then.
   pub fn request(&self, request: Request) -> SysResult<Reply> {
     let _admission = self.inner.world.capture.admit()?;
+    self.serve(request)
+  }
+
+  /// Runs `request` for a tool call's [`Caller`](crate::Caller), as
+  /// [`request`](Self::request) does, if the agent is
+  /// [still here](Self::still_here). It checks once the request is let in,
+  /// and no capture starts while a request is in, so the request either
+  /// runs wholly before a draft, which then holds what it did, or fails.
+  pub(crate) fn request_for_call(&self, request: Request) -> SysResult<Reply> {
+    let _admission = self.inner.world.capture.admit()?;
+    self.still_here()?;
+    self.serve(request)
+  }
+
+  fn serve(&self, request: Request) -> SysResult<Reply> {
     if let Some(error) = self.inner.refused(&request) {
       return Err(error);
     }
@@ -1456,12 +1540,20 @@ impl Process {
   }
 
   /// Answers the call in `slot`, which the engine knows by `call`, with
-  /// `result`.
+  /// `result`. While the call has a record, the reply is kept in
+  /// [`Pending::answered`] too until the engine takes it, so a draft taken
+  /// before then carries it rather than issuing the call again.
   fn complete(&self, slot: Slot, call: CallId, result: SysResult<Reply>) {
-    let completion = Completion { id: call, result };
-    lock(&self.inner.pending)
-      .futures
-      .push(ready(Finished { slot, completion }).boxed());
+    {
+      let mut pending = lock(&self.inner.pending);
+      if pending.calls.contains_key(&slot) {
+        pending.answered.insert(slot, result.clone());
+      }
+      let completion = Completion { id: call, result };
+      pending
+        .futures
+        .push(ready(Finished { slot, completion }).boxed());
+    }
     self.nudge();
   }
 
@@ -1584,8 +1676,20 @@ impl Process {
     lock(&self.inner.pending).calls.values().cloned().collect()
   }
 
-  /// The replies a swap-in gave this process's calls that the engine hasn't
-  /// taken yet, for a draft to carry.
+  /// This process's first call in flight that a draft can't carry: one that
+  /// can't be [drafted](CallRecord::draftable) and has no reply ready for
+  /// the draft to carry instead.
+  pub(crate) fn undraftable(&self) -> Option<CallRecord> {
+    let pending = lock(&self.inner.pending);
+    pending
+      .calls
+      .iter()
+      .find(|(slot, record)| !record.draftable() && !pending.answered.contains_key(slot))
+      .map(|(_, record)| record.clone())
+  }
+
+  /// The replies ready for this process's calls that the engine hasn't
+  /// taken yet, for a draft to carry (see [`Pending::answered`]).
   pub(crate) fn answered(&self) -> Vec<SavedReply> {
     let pending = lock(&self.inner.pending);
     pending
@@ -1695,6 +1799,10 @@ impl Process {
       }
     }
     polling.finish(&ready);
+    if !ready.is_empty() {
+      // The engine took replies, so it carries on here after any draft.
+      self.inner.world.presence.carry_on();
+    }
     ready
       .into_iter()
       .map(|finished| finished.completion)
@@ -1877,6 +1985,7 @@ impl Kernel for Process {
       Ok(admission) => admission,
       Err(error) => return Some(Err(error)),
     };
+    self.inner.world.presence.carry_on();
     if let Request::Cancel { call: target } = request {
       return Some(self.cancel(target));
     }
@@ -1932,6 +2041,7 @@ impl Kernel for Process {
       Ok(admission) => admission,
       Err(error) => return Blocked::Ready(Err(error)),
     };
+    self.inner.world.presence.carry_on();
     let request = match canonical(request) {
       Ok(request) => request,
       Err(error) => return Blocked::Ready(Err(error)),
@@ -2223,17 +2333,11 @@ impl Inner {
 }
 
 impl Process {
-  /// Fails with `ESTALE` once the agent was swapped out of this process's
-  /// sandbox, for a [`Caller`](crate::Caller) whose call outlived it.
+  /// Fails with `ESTALE` once a draft was taken of this process's sandbox,
+  /// until the engine carries on here, and for good once the agent was
+  /// swapped out: see [`Presence`].
   pub(crate) fn still_here(&self) -> SysResult<()> {
-    if self.inner.world.swapped_out.load(Ordering::Acquire) {
-      return Err(SysError::new(
-        Errno::Estale,
-        "the agent was swapped out of the sandbox this call came from, so \
-         nothing done there would last; the call can't act on its files",
-      ));
-    }
-    Ok(())
+    self.inner.world.presence.check()
   }
 
   /// A new pid 0 context in this process's sandbox, for a host call.

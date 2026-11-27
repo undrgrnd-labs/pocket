@@ -909,6 +909,7 @@ dependencies = [
  "futures-channel",
  "futures-util",
  "getrandom",
+ "icu_normalizer",
  "pocket-abi",
  "pocket-contracts",
  "pocket-store",

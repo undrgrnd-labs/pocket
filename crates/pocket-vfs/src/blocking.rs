@@ -458,6 +458,10 @@ impl<T: FileSystem + ?Sized + 'static> FileSystem for Offload<T> {
     self.inner.features()
   }
 
+  fn folds_names(&self) -> bool {
+    self.inner.folds_names()
+  }
+
   fn blocking(&self) -> bool {
     false
   }

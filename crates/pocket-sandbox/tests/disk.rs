@@ -937,7 +937,8 @@ fn effect(name: &str) -> pocket_sandbox::EffectRecord {
     name: name.to_owned().into(),
     effect: pocket_abi::Effect::Immediate { idempotent: false },
     tool: None,
-    input: None,
+    arguments: None,
+    count: 1,
   }
 }
 
@@ -1001,9 +1002,12 @@ fn a_draft_or_reply_that_would_not_read_back_is_refused_and_the_slot_keeps_what_
     .expect("draft");
 
   let mut deep = draft.clone();
-  deep.effects.push(pocket_sandbox::EffectRecord {
-    input: Some(nested(126)),
-    ..effect("notes.post")
+  deep.outbox.push(OutboxEntry {
+    sequence: 1,
+    tool: "notes.post".to_owned(),
+    arguments: nested(126),
+    receipt: json!(null),
+    key: None,
   });
   let error = log.save_draft(deep).wait().expect_err("unreadable");
   assert_eq!(error.errno, Errno::Einval, "{error}");

@@ -82,20 +82,27 @@ impl Inner {
     Ok(target)
   }
 
-  pub(super) fn record(&self, request: &Request, effect: Effect) {
-    let (tool, input) = match request {
-      Request::Call {
-        name, arguments, ..
-      } => (Some(name.clone()), Some(arguments.clone())),
-      _ => (None, None),
-    };
-    self.common().record_effect(EffectRecord {
-      opcode: request.opcode(),
-      name: request.name().into(),
-      effect,
-      tool,
-      input,
-    });
+  /// Records `effect`, admitted for `request`, if it's `Immediate`: the
+  /// other classes need no record (see [`EffectRecord`]). Before the effect
+  /// acts, a record the budget has no room for refuses it with `EAGAIN`.
+  pub(super) fn record(&self, request: &Request, effect: Effect) -> SysResult<()> {
+    self.keep_record(request, effect, true)
+  }
+
+  fn keep_record(
+    &self,
+    request: &Request,
+    effect: Effect,
+    refuse: bool,
+  ) -> SysResult<()> {
+    if !matches!(effect, Effect::Immediate { .. }) {
+      return Ok(());
+    }
+    // Digesting the arguments can take a while, so it's done unlocked.
+    let record = EffectRecord::new(request, effect);
+    self
+      .common()
+      .record_effect(record, &self.world.budget, refuse)
   }
 
   pub(super) fn wrote(&self, request: &Request, loc: Loc) {
@@ -105,7 +112,8 @@ impl Inner {
       });
     }
     if let Some(effect) = self.world.vfs.caps(loc).write_effect() {
-      self.record(request, effect);
+      // The write has happened, so its record is kept whatever the budget.
+      let _ = self.keep_record(request, effect, false);
     }
   }
 

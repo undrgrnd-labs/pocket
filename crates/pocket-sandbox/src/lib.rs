@@ -22,10 +22,11 @@
 //!   than a cancellation, and can allow it, deny it or hold it until the host
 //!   approves it.
 //! - **Effects.** Fetches, tool calls and writes to mounts are each classed
-//!   as an [`Effect`](pocket_abi::Effect), which the sandbox records. A [`Network`] serves fetches and a [`Host`] serves tool
-//!   calls. A `Staged` fetch or tool call is saved in an outbox, and
-//!   delivered once a commit has made it durable ([`Sandbox::deliver`]); an
-//!   `Immediate` one acts at once and can't be undone.
+//!   as an [`Effect`](pocket_abi::Effect). A [`Network`] serves fetches and
+//!   a [`Host`] serves tool calls. A `Staged` fetch or tool call is saved in
+//!   an outbox, and delivered once a commit has made it durable
+//!   ([`Sandbox::deliver`]); an `Immediate` one acts at once and can't be
+//!   undone, so the sandbox records it until a generation takes it in.
 //!
 //! # Durability
 //!
@@ -78,12 +79,12 @@ pub use pocket_contracts::{
   OutboxEntry, Policy, Verdict, method_effect,
 };
 pub use pocket_store::{
-  CallRecord, ClockState, Collected, Delivery, Descriptor, Draft, DurableStore,
-  EffectRecord, EntropyState, FileState, FsDraft, HeldCall, KERNEL_STATE_VERSION,
-  KernelState, Log, Manifest, Manifests, MemoryManifests, MountReads, MountRecovery,
-  MountVersion, NodeRef, Orphan, PipeState, ProcessEntry, ProcessImage, ProcessState,
-  ProcessTableState, Promotion, Reachable, Retention, RuntimeState, SavedReply, Side,
-  Stored, TargetState,
+  Arguments, CallRecord, ClockState, Collected, Delivery, Descriptor, Draft,
+  DurableStore, EffectRecord, EntropyState, FileState, FsDraft, HeldCall,
+  KERNEL_STATE_VERSION, KernelState, Log, Manifest, Manifests, MemoryManifests,
+  MountReads, MountRecovery, MountVersion, NodeRef, Orphan, PipeState, ProcessEntry,
+  ProcessImage, ProcessState, ProcessTableState, Promotion, Reachable, Retention,
+  RuntimeState, SavedReply, Side, Stored, TargetState,
 };
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 pub use pocket_store::{DirManifests, DirStore};

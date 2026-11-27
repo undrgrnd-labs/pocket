@@ -1,3 +1,10 @@
+//! Byte buffers in JSON. Inside [`encode`] and [`decode`], each buffer is
+//! carried beside the JSON and the JSON holds `{"$buf": index}` in its
+//! place, which is how requests and replies cross into and out of an engine.
+//! Anywhere else, such as a manifest or a draft written to disk, a buffer is
+//! [`base64`](crate::base64) text. Reading also takes the array of numbers
+//! that buffers outside a scope were written as before.
+
 use std::cell::RefCell;
 use std::fmt;
 
@@ -149,7 +156,7 @@ pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S:
       map.serialize_entry(KEY, &index)?;
       map.end()
     }
-    None => serializer.collect_seq(bytes),
+    None => serializer.serialize_str(&crate::base64::encode(bytes)),
   }
 }
 
@@ -165,7 +172,14 @@ impl<'de> Visitor<'de> for Bytes {
   type Value = Vec<u8>;
 
   fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-    write!(formatter, "an array of bytes or {{\"{KEY}\": index}}")
+    write!(
+      formatter,
+      "base64 text, an array of bytes or {{\"{KEY}\": index}}"
+    )
+  }
+
+  fn visit_str<E: de::Error>(self, text: &str) -> Result<Self::Value, E> {
+    crate::base64::decode(text).ok_or_else(|| E::custom("invalid base64"))
   }
 
   fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
@@ -270,15 +284,37 @@ mod tests {
   }
 
   #[test]
-  fn plain_json_keeps_byte_arrays() {
-    let text = serde_json::to_string(&write(vec![7, 8])).expect("json");
-    assert!(text.contains(r#""data":[7,8]"#), "{text}");
+  fn plain_json_holds_bytes_as_base64() {
+    let text = serde_json::to_string(&write(vec![7, 8, 255])).expect("json");
+    assert!(text.contains(r#""data":"Bwj/""#), "{text}");
     let back: Request = serde_json::from_str(&text).expect("parse");
-    assert_eq!(back, write(vec![7, 8]));
+    assert_eq!(back, write(vec![7, 8, 255]));
     assert_eq!(
       decode::<Request>(text.as_bytes(), Vec::new()).expect("decode"),
-      write(vec![7, 8])
+      write(vec![7, 8, 255])
     );
+    assert!(
+      serde_json::from_str::<Request>(r#"{"op":"write","fd":3,"data":"B"}"#).is_err()
+    );
+  }
+
+  #[test]
+  fn byte_arrays_written_before_still_read() {
+    let old = r#"{"op":"write","fd":3,"offset":4,"data":[7,8]}"#;
+    let back: Request = serde_json::from_str(old).expect("parse");
+    assert_eq!(back, write(vec![7, 8]));
+  }
+
+  /// A 1 MiB body in plain JSON was about 3.6 MiB as an array of numbers.
+  #[test]
+  fn a_large_buffer_in_plain_json_is_a_third_over_its_size() {
+    let data: Vec<u8> = (0..1_u32 << 20)
+      .map(|index| u8::try_from(index % 251).expect("a byte"))
+      .collect();
+    let text = serde_json::to_vec(&write(data.clone())).expect("json");
+    assert!(text.len() < data.len() * 4 / 3 + 128, "{}", text.len());
+    let back: Request = serde_json::from_slice(&text).expect("parse");
+    assert_eq!(back, write(data));
   }
 
   #[test]

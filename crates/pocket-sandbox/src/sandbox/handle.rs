@@ -218,7 +218,7 @@ impl Inner {
         let fs = self.world.vfs.fs(loc);
         let effect = fs.control_effect(loc.node, name, value.as_ref())?;
         self.admit(&request, effect)?;
-        self.record(&request, effect);
+        self.record(&request, effect)?;
         self.admitted(call, effect);
         Ok(Reply::Json(
           fs.control(loc.node, name, value.clone()).await?,

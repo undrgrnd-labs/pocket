@@ -20,28 +20,76 @@ use serde_json::Value;
 pub(super) const FETCH_TOOL: &str = "fetch";
 
 impl Common {
-  pub(super) fn record_effect(&mut self, record: EffectRecord) {
-    let name = match &record.name {
-      Cow::Owned(name) => name.capacity() as u64,
-      Cow::Borrowed(_) => 0,
+  /// Adds `record`, an `Immediate` effect, to the effects no generation has
+  /// taken in yet, [absorbed](EffectRecord::absorb) into the last one if
+  /// that's the same effect and no generation or draft has it yet. With
+  /// `refuse`, a record the sandbox's budget has no room for is refused
+  /// with `EAGAIN`, for an effect not yet acted on; otherwise it's counted
+  /// whatever the limit, since the effect has happened.
+  pub(super) fn record_effect(
+    &mut self,
+    record: EffectRecord,
+    budget: &Budget,
+    refuse: bool,
+  ) -> SysResult<()> {
+    if self.effects.len() + self.taken > self.sealed
+      && let Some(last) = self.effects.last_mut()
+      && last.absorb(&record)
+    {
+      self.interrupted |= record.effect.interrupts();
+      return Ok(());
+    }
+    let size = record_bytes(&record);
+    let charge = if refuse {
+      budget.take(size).map_err(|mut error| {
+        error.message.push_str(
+          "; a commit moves the effects it records out of memory and makes room",
+        );
+        error
+      })?
+    } else {
+      let mut charge = budget.charge();
+      charge.set(size);
+      charge
     };
-    self.effect_bytes = self
-      .effect_bytes
-      .saturating_add(name)
-      .saturating_add(
-        record
-          .tool
-          .as_ref()
-          .map_or(0, |tool| tool.capacity() as u64),
-      )
-      .saturating_add(
-        record
-          .input
-          .as_ref()
-          .map_or(0, |input| pocket_abi::json_bytes(input) as u64),
-      );
+    self.interrupted |= record.effect.interrupts();
     self.effects.push(record);
+    self.effect_charges.push(charge);
+    Ok(())
   }
+
+  /// Lets go of the effects a generation took in, the first `end` of every
+  /// record this sandbox has kept, and of what they held against the budget.
+  fn forget_effects(&mut self, end: usize) {
+    let count = end.saturating_sub(self.taken).min(self.effects.len());
+    if count == 0 {
+      return;
+    }
+    self.effects.drain(..count);
+    self.effect_charges.drain(..count);
+    self.taken += count;
+    if self.effects.capacity() > 2 * self.effects.len() {
+      self.effects.shrink_to_fit();
+      self.effect_charges.shrink_to_fit();
+    }
+  }
+}
+
+/// About how many bytes an effect record holds in memory.
+fn record_bytes(record: &EffectRecord) -> usize {
+  let name = match &record.name {
+    Cow::Owned(name) => name.capacity(),
+    Cow::Borrowed(_) => 0,
+  };
+  size_of::<EffectRecord>()
+    .saturating_add(name)
+    .saturating_add(record.tool.as_ref().map_or(0, String::capacity))
+    .saturating_add(
+      record
+        .arguments
+        .as_ref()
+        .map_or(0, |arguments| arguments.sha256.capacity()),
+    )
 }
 
 /// About how many bytes an outbox entry holds in memory.
@@ -392,21 +440,20 @@ impl Inner {
   }
 
   /// The `Immediate` effects no generation has taken in yet, oldest first,
-  /// and how far into the effect list they reach.
+  /// and how far into every record this sandbox has kept they reach. They're
+  /// sealed: a repeat of the last one admitted after this gets a record of
+  /// its own, so [`recorded`](Self::recorded) lets go of exactly these.
   pub(super) fn unrecorded(&self) -> (usize, Vec<EffectRecord>) {
-    let common = self.common();
-    let effects = common.effects[common.recorded..]
-      .iter()
-      .filter(|record| matches!(record.effect, Effect::Immediate { .. }))
-      .cloned()
-      .collect();
-    (common.effects.len(), effects)
+    let mut common = self.common();
+    let end = common.taken + common.effects.len();
+    common.sealed = end;
+    (end, common.effects.clone())
   }
 
-  /// Notes that a generation took in the effects before `recorded`.
+  /// Notes that a generation took in the effects before `recorded`, and
+  /// lets them go.
   fn recorded(&self, recorded: usize) {
-    let mut common = self.common();
-    common.recorded = common.recorded.max(recorded);
+    self.common().forget_effects(recorded);
   }
 
   /// Sends every outbox entry no generation has delivered yet. Refused with
@@ -532,7 +579,7 @@ impl Inner {
     };
     let effect = network.classify(&fetch, effect)?;
     self.admit(request, effect)?;
-    self.record(request, effect);
+    self.record(request, effect)?;
     self.admitted(call, effect);
 
     if effect == Effect::Staged {
@@ -647,7 +694,7 @@ impl Inner {
     } else {
       None
     };
-    self.record(request, effect);
+    self.record(request, effect)?;
     self.admitted(call, effect);
     let caller = crate::host::caller(Process::unowned(Arc::clone(self)));
     let value = host.call(&caller, name, arguments.clone(), effect).await?;

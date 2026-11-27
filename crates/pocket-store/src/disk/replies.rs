@@ -216,7 +216,7 @@ impl DirManifests {
     let path = self.draft_path();
     let mut keep = None;
     let data = if draft.replies.is_empty() {
-      let data = serde_json::to_vec_pretty(draft).expect("plain data encodes as JSON");
+      let data = serde_json::to_vec(draft).expect("plain data encodes as JSON");
       readable(&path, &data, parse_slot)?;
       data
     } else {

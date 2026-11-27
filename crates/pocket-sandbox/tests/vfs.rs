@@ -715,14 +715,11 @@ fn host_directories_mount_read_only() {
 }
 
 #[test]
-fn staged_writes_are_recorded_as_staged_effects() {
+fn staged_writes_leave_no_effect_record() {
   let sandbox = sandbox();
   ok(&sandbox, write("/out", "x"));
 
-  let effects = sandbox.effects();
-  assert_eq!(effects.len(), 1);
-  assert_eq!(effects[0].effect, Effect::Staged);
-  assert_eq!(effects[0].opcode, 0x010D);
+  assert_eq!(sandbox.unrecorded(), []);
   assert!(!sandbox.interrupted());
 }
 
@@ -999,7 +996,7 @@ fn policy_can_deny_guest_controls_by_name() {
     set("gated.locked").map_err(|error| error.errno),
     Err(Errno::Eacces)
   );
-  assert_eq!(sandbox.effects(), []);
+  assert_eq!(sandbox.unrecorded(), []);
   assert_eq!(set("gated.open"), Ok(Reply::Json(serde_json::json!(1))));
 }
 
@@ -1095,7 +1092,7 @@ fn undeclared_controls_are_refused_before_execution_when_contained() {
     assert_eq!(sandbox.request(request).unwrap_err().errno, Errno::Eacces);
   }
   assert_eq!(*gated.controls.lock().unwrap(), BTreeMap::new());
-  assert_eq!(sandbox.effects(), []);
+  assert_eq!(sandbox.unrecorded(), []);
 }
 
 #[test]
@@ -1115,7 +1112,7 @@ fn admitted_controls_keep_their_effect_even_if_the_backend_fails() {
     Errno::Einval
   );
   assert_eq!(gated.controls.lock().unwrap()["gated.fail"], 1);
-  let effects = sandbox.effects();
+  let effects = sandbox.unrecorded();
   assert_eq!(effects.len(), 1);
   assert_eq!(effects[0].effect, Effect::Immediate { idempotent: false });
   assert_eq!(effects[0].opcode, request.opcode());
@@ -1147,7 +1144,7 @@ fn held_controls_still_need_effect_admission_after_release() {
     };
     let mut guest = sandbox.root();
     assert_eq!(guest.submit(7, request.clone()), None);
-    assert_eq!(sandbox.effects(), []);
+    assert_eq!(sandbox.unrecorded(), []);
     assert_eq!(*gated.controls.lock().unwrap(), BTreeMap::new());
     let held = sandbox.held();
     assert_eq!(held.len(), 1);
@@ -1158,13 +1155,13 @@ fn held_controls_still_need_effect_admission_after_release() {
     if contained {
       assert_eq!(ready[0].result.as_ref().unwrap_err().errno, Errno::Eacces);
       assert_eq!(*gated.controls.lock().unwrap(), BTreeMap::new());
-      assert_eq!(sandbox.effects(), []);
+      assert_eq!(sandbox.unrecorded(), []);
     } else {
       assert_eq!(ready[0].result, Ok(Reply::Json(serde_json::json!(1))));
       assert_eq!(gated.controls.lock().unwrap()["gated.message"], 1);
-      assert_eq!(sandbox.effects().len(), 1);
+      assert_eq!(sandbox.unrecorded().len(), 1);
       assert_eq!(
-        sandbox.effects()[0].effect,
+        sandbox.unrecorded()[0].effect,
         Effect::Immediate { idempotent: false }
       );
     }
@@ -1192,7 +1189,6 @@ fn content_addressed_controls_allow_guest_reads_and_host_mutations() {
     guest.block(request(None)).unwrap(),
     Reply::Json(true.into())
   );
-  assert_eq!(sandbox.effects()[1].effect, Effect::Staged);
   assert_eq!(sandbox.unrecorded(), []);
 }
 
@@ -1220,7 +1216,7 @@ fn guests_cannot_enable_content_addressed_merge_rules() {
         Err(Errno::Eacces)
       );
     }
-    assert_eq!(sandbox.effects(), []);
+    assert_eq!(sandbox.unrecorded(), []);
     assert_eq!(
       control(&sandbox, "/", pocket_vfs::ADDRESSED, None),
       Ok(false.into())
@@ -1294,7 +1290,7 @@ fn released_guest_controls_cannot_mark_content_addressed_memory() {
     assert_eq!(ready.len(), 1);
     assert_eq!(ready[0].id, 7);
     assert_eq!(ready[0].result.as_ref().unwrap_err().errno, Errno::Eacces);
-    assert_eq!(sandbox.effects(), []);
+    assert_eq!(sandbox.unrecorded(), []);
     assert_eq!(
       control(&sandbox, "/", pocket_vfs::ADDRESSED, None),
       Ok(false.into())

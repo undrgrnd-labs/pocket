@@ -634,7 +634,9 @@ impl Process {
     common.replace_outbox(draft.outbox.clone(), &self.inner.world.budget);
     common.sequence = common.sequence.max(draft.sequence);
     for effect in &draft.effects {
-      common.record_effect(effect.clone());
+      // The draft's effects have happened, so they're kept whatever the
+      // budget.
+      let _ = common.record_effect(effect.clone(), &self.inner.world.budget, false);
     }
     common.drafted = Some(draft.id.clone());
     Ok(())

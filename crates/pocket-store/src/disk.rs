@@ -1350,6 +1350,11 @@ fn is_newer(data: &[u8], latest: u32) -> bool {
 /// in `data` alone, and rewriting the record would drop them. A field
 /// `data` holds as `null`, `[]` or `{}` says nothing, so it doesn't count
 /// when it's missing from `record`.
+///
+/// Two differences come from this version's own changes to the format, not
+/// from a newer one, so they don't count either: bytes `data` holds as an
+/// array of numbers, which this version writes as base64 text, and the
+/// effect record's `input`, which this version no longer keeps.
 fn lossless<T: Serialize>(record: &T, data: &[u8]) -> bool {
   fn empty(value: &serde_json::Value) -> bool {
     match value {
@@ -1364,7 +1369,7 @@ fn lossless<T: Serialize>(record: &T, data: &[u8]) -> bool {
       (serde_json::Value::Object(encoded), serde_json::Value::Object(read)) => {
         read.iter().all(|(key, read)| match encoded.get(key) {
           Some(encoded) => holds(encoded, read),
-          None => empty(read),
+          None => empty(read) || key == "input",
         })
       }
       (serde_json::Value::Array(encoded), serde_json::Value::Array(read)) => {
@@ -1374,6 +1379,9 @@ fn lossless<T: Serialize>(record: &T, data: &[u8]) -> bool {
             .zip(read)
             .all(|(encoded, read)| holds(encoded, read))
       }
+      (serde_json::Value::String(_), serde_json::Value::Array(read)) => read
+        .iter()
+        .all(|byte| byte.as_u64().is_some_and(|byte| byte <= 255)),
       (encoded, read) => encoded == read,
     }
   }
@@ -1403,7 +1411,7 @@ fn readable<T>(
 
 /// `manifest` as the JSON its generation file holds, checked to read back.
 fn encode_manifest(path: &Path, manifest: &Manifest) -> SysResult<Vec<u8>> {
-  let data = serde_json::to_vec_pretty(manifest).expect("plain data encodes as JSON");
+  let data = serde_json::to_vec(manifest).expect("plain data encodes as JSON");
   readable(path, &data, parse_manifest)?;
   Ok(data)
 }
@@ -2507,13 +2515,14 @@ mod tests {
         key: None,
       }],
       sequence: 2,
-      effects: vec![EffectRecord {
-        opcode: 0,
-        name: "call".into(),
-        effect: pocket_abi::Effect::Immediate { idempotent: false },
-        tool: Some("messages.post".into()),
-        input: Some(serde_json::json!({"message": "already sent"})),
-      }],
+      effects: vec![EffectRecord::new(
+        &pocket_abi::Request::Call {
+          name: "messages.post".into(),
+          arguments: serde_json::json!({"message": "already sent"}),
+          effect: None,
+        },
+        pocket_abi::Effect::Immediate { idempotent: false },
+      )],
       calls: Vec::new(),
       timers: Vec::new(),
       replies: Vec::new(),
@@ -2534,6 +2543,94 @@ mod tests {
 
   fn temporaries(store: &DirStore) -> usize {
     read_dir(&store.root.join("tmp")).unwrap().len()
+  }
+
+  /// A call held with a 1 MiB body, as a manifest and a draft keep it.
+  fn held_post() -> (crate::HeldCall, usize) {
+    let body: Vec<u8> = (0..1_u32 << 20)
+      .map(|index| u8::try_from(index % 251).expect("a byte"))
+      .collect();
+    let held = crate::HeldCall {
+      pid: 1,
+      call: 7,
+      ticket: 1,
+      request: pocket_abi::Request::Fetch {
+        method: "POST".into(),
+        url: "https://example.com/".into(),
+        headers: Vec::new(),
+        body: pocket_abi::Body::Bytes(body),
+        response: pocket_abi::ResponseMode::Buffered,
+        effect: None,
+      },
+    };
+    (held, 1 << 20)
+  }
+
+  #[test]
+  fn held_bodies_are_written_compactly_and_read_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = DirStore::open(dir.path()).unwrap();
+    let log = store.manifests("agent").unwrap();
+    let (held, size) = held_post();
+    let mut draft = effect_draft(&log);
+    let manifest = Manifest {
+      format: Manifest::FORMAT,
+      generation: 1,
+      held: vec![held.clone()],
+      ..Manifest::default()
+    };
+    log.swap(None, manifest).wait().unwrap();
+    let written = fs::metadata(log.generation_path(1)).unwrap().len();
+    // As a pretty-printed array of numbers it was over 17 MB.
+    assert!(written < (size as u64) * 4 / 3 + 4096, "{written}");
+    assert_eq!(
+      log.head().wait().unwrap().unwrap().held,
+      std::slice::from_ref(&held)
+    );
+
+    draft.base = Some(1);
+    draft.held = vec![held.clone()];
+    log.save_draft(draft.clone()).wait().unwrap();
+    let written = fs::metadata(log.draft_path()).unwrap().len();
+    assert!(written < (size as u64) * 4 / 3 + 4096, "{written}");
+    assert_eq!(log.draft().wait().unwrap().unwrap().held, [held]);
+  }
+
+  #[test]
+  fn a_held_body_written_as_an_array_of_numbers_still_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = DirStore::open(dir.path()).unwrap();
+    let log = store.manifests("agent").unwrap();
+    let manifest = Manifest {
+      format: Manifest::FORMAT,
+      generation: 1,
+      held: vec![crate::HeldCall {
+        pid: 1,
+        call: 7,
+        ticket: 1,
+        request: pocket_abi::Request::Fetch {
+          method: "POST".into(),
+          url: "https://example.com/".into(),
+          headers: Vec::new(),
+          body: pocket_abi::Body::Bytes(vec![104, 105]),
+          response: pocket_abi::ResponseMode::Buffered,
+          effect: None,
+        },
+      }],
+      ..Manifest::default()
+    };
+    log.swap(None, manifest.clone()).wait().unwrap();
+    let path = log.generation_path(1);
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains(r#"{"bytes":"aGk="}"#), "{text}");
+    fs::write(
+      &path,
+      text.replace(r#"{"bytes":"aGk="}"#, r#"{"bytes":[104,105]}"#),
+    )
+    .unwrap();
+    let reopened = DirStore::open(dir.path()).unwrap();
+    let log = reopened.manifests("agent").unwrap();
+    assert_eq!(log.head().wait().unwrap().unwrap().held, manifest.held);
   }
 
   #[test]
@@ -2813,7 +2910,8 @@ mod tests {
       name: "fetch".into(),
       effect: pocket_abi::Effect::Immediate { idempotent: false },
       tool: None,
-      input: None,
+      arguments: None,
+      count: 1,
     };
     log.commit(None, &generation(1, vec![effect])).unwrap();
     log.commit(Some(1), &generation(2, Vec::new())).unwrap();
@@ -2855,6 +2953,40 @@ mod tests {
     let other = three_generations(&store, "other");
     assert_eq!(other.prune(Retention::last(2)).unwrap(), [1]);
     assert_eq!(other.read(2).unwrap().unwrap().effects.len(), 1);
+  }
+
+  #[test]
+  fn a_prune_rewrites_what_an_earlier_version_of_this_format_wrote() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = DirStore::open(dir.path()).unwrap();
+    let log = three_generations(&store, "agent");
+    rewrite(&log, 2, |value| {
+      let mut effect = serde_json::to_value(EffectRecord {
+        opcode: 1,
+        name: "call".into(),
+        effect: pocket_abi::Effect::Immediate { idempotent: false },
+        tool: Some("search".into()),
+        arguments: None,
+        count: 1,
+      })
+      .unwrap();
+      effect["input"] = serde_json::json!({"q": "kept whole before"});
+      value["effects"] = serde_json::json!([effect]);
+    });
+    assert_eq!(log.prune(Retention::last(2)).unwrap(), [1]);
+    let effects = log.read(2).unwrap().unwrap().effects;
+    assert_eq!(effects.len(), 2, "{effects:?}");
+
+    // Bytes held as an array of numbers read, and are written as base64.
+    let write = pocket_abi::Request::Write {
+      fd: 3,
+      offset: None,
+      data: vec![1, 2, 255],
+    };
+    let old = br#"{"op": "write", "fd": 3, "offset": null, "data": [1, 2, 255]}"#;
+    assert!(lossless(&write, old));
+    let unknown = br#"{"op": "write", "fd": 3, "data": [1, 2, 255], "later": 1}"#;
+    assert!(!lossless(&write, unknown));
   }
 
   #[test]

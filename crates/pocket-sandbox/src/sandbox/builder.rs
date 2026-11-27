@@ -386,8 +386,10 @@ impl Builder {
         common: Mutex::new(Common {
           entropy: self.entropy,
           effects: Vec::new(),
-          effect_bytes: 0,
-          recorded: 0,
+          effect_charges: Vec::new(),
+          taken: 0,
+          sealed: 0,
+          interrupted: false,
           outbox: Vec::new(),
           staged: Vec::new(),
           sequence: 0,

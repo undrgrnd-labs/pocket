@@ -98,15 +98,15 @@ fn fetch_methods_map_to_effect_classes() {
   assert!(!sandbox.interrupted());
   sandbox.request(fetch("POST", None)).expect("post");
 
+  // A read needs no record: only `Immediate` effects are kept.
   let effects: Vec<Effect> = sandbox
-    .effects()
+    .unrecorded()
     .into_iter()
     .map(|record| record.effect)
     .collect();
   assert_eq!(
     effects,
     [
-      Effect::LIVE_READ,
       Effect::Immediate { idempotent: true },
       Effect::Immediate { idempotent: false },
     ]
@@ -142,7 +142,7 @@ fn trace_and_connect_are_denied_and_effects_cannot_be_lowered() {
       .errno,
     Errno::Einval
   );
-  assert_eq!(sandbox.effects(), []);
+  assert_eq!(sandbox.unrecorded(), []);
 }
 
 #[test]

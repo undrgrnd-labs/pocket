@@ -106,12 +106,7 @@ fn a_contained_sandbox_refuses_what_it_cannot_undo() {
   );
   call(&sandbox, "tickets.create").expect("staged calls queue");
   assert_eq!(sandbox.outbox().len(), 1);
-  assert!(
-    sandbox
-      .effects()
-      .iter()
-      .all(|record| !matches!(record.effect, Effect::Immediate { .. }))
-  );
+  assert_eq!(sandbox.unrecorded(), []);
   sandbox.commit().expect("everything here can be committed");
 }
 

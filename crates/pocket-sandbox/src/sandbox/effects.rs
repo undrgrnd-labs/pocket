@@ -556,11 +556,21 @@ impl Inner {
     }
 
     let budget = lock(&self.pending).budget.clone();
-    let response = network.fetch(fetch, budget).await?;
+    let FetchResponse {
+      status,
+      headers,
+      body,
+      charge,
+    } = network.fetch(fetch, budget).await?;
+    // The network's charge has held the response since it arrived, and
+    // goes on holding it as the reply's until the engine takes it.
+    if let Some(call) = call {
+      lock(&self.pending).adopt(call, charge);
+    }
     Ok(Reply::Response {
-      status: response.status,
-      headers: response.headers,
-      body: response.body,
+      status,
+      headers,
+      body,
     })
   }
 

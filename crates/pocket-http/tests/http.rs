@@ -534,6 +534,28 @@ fn a_body_past_the_budget_fails_and_is_not_retried() {
 }
 
 #[test]
+fn a_response_holds_its_bytes_against_the_budget_until_it_is_dropped() {
+  let http = fast().allow(server()).build();
+  let budget = Budget::new("process", 150_000);
+  let first = http
+    .fetch(request("GET", "/big", &[], ""), budget.clone())
+    .wait()
+    .expect("room for one");
+  assert!(
+    budget.used() >= first.body.len(),
+    "{budget:?} for a body of {}",
+    first.body.len()
+  );
+  let error = http
+    .fetch(request("GET", "/big", &[], ""), budget.clone())
+    .wait()
+    .expect_err("no room beside the first");
+  assert_eq!(error.errno, Errno::Eagain, "{error}");
+  drop(first);
+  assert_eq!(budget.used(), 0);
+}
+
+#[test]
 fn the_gate_can_refuse_after_the_rules_admit() {
   let left = Mutex::new(2_usize);
   let http = Http::builder()

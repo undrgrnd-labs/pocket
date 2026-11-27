@@ -69,6 +69,16 @@ impl Budget {
     self.0.as_ref().map(|account| account.limit)
   }
 
+  /// Whether `charge` is held against this budget itself, rather than
+  /// against another, or one inside this one. An unlimited budget holds
+  /// nothing.
+  pub fn holds(&self, charge: &Charge) -> bool {
+    match (&self.0, &charge.account) {
+      (Some(budget), Some(account)) => Arc::ptr_eq(budget, account),
+      _ => false,
+    }
+  }
+
   /// A charge of no bytes, to [grow](Charge::grow) as the buffer does.
   pub fn charge(&self) -> Charge {
     Charge {
@@ -276,6 +286,18 @@ mod tests {
     assert_eq!(budget.used(), 7);
     assert!(charge.resize(9).is_err());
     assert_eq!(charge.size(), 2);
+  }
+
+  #[test]
+  fn a_budget_holds_only_its_own_charges() {
+    let sandbox = Budget::new("sandbox", 10);
+    let process = sandbox.child("process", 10);
+    let charge = process.take(1).unwrap();
+    assert!(process.holds(&charge));
+    assert!(process.clone().holds(&charge), "a clone is the same budget");
+    assert!(!sandbox.holds(&charge));
+    assert!(!Budget::new("process", 10).holds(&charge));
+    assert!(!Budget::unlimited().holds(&Budget::unlimited().charge()));
   }
 
   #[test]

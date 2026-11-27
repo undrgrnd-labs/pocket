@@ -104,18 +104,35 @@ pub fn nesting(json: &[u8]) -> usize {
   deepest
 }
 
-/// [`decode`] for a header a guest wrote: one that nests deeper than
-/// [`MAX_NESTING`] is refused before it's parsed.
+/// The longest header a guest's request may have, in bytes. Byte buffers,
+/// such as a write's data or a fetch's body, travel beside the header as
+/// attachments, so the header holds only the request's other fields: paths,
+/// a fetch's URL and headers, a spawn's arguments and environment, and a
+/// tool call's arguments or a control's value. Parsing a header holds many
+/// times its length on the host while it runs, so a longer one is refused
+/// before it's parsed.
+pub const MAX_HEADER: usize = 1 << 20;
+
+/// [`decode`] for a header a guest wrote: one longer than [`MAX_HEADER`], or
+/// that nests deeper than [`MAX_NESTING`], is refused before it's parsed.
 pub fn decode_guest<T: DeserializeOwned>(
   header: &[u8],
   buffers: Vec<Vec<u8>>,
 ) -> serde_json::Result<T> {
+  if header.len() > MAX_HEADER {
+    return Err(de::Error::custom(too_long(header.len())));
+  }
   if nesting(header) > MAX_NESTING {
     return Err(de::Error::custom(format!(
       "a request nests JSON more than {MAX_NESTING} levels deep"
     )));
   }
   decode(header, buffers)
+}
+
+/// Why a guest's header of `len` bytes is refused.
+pub(crate) fn too_long(len: usize) -> String {
+  format!("a request's header is {len} bytes, over the limit of {MAX_HEADER}")
 }
 
 pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
@@ -191,7 +208,7 @@ impl<'de> Visitor<'de> for Bytes {
 
 #[cfg(test)]
 mod tests {
-  use super::{MAX_NESTING, decode, decode_guest, nesting};
+  use super::{MAX_HEADER, MAX_NESTING, decode, decode_guest, nesting};
   use crate::Request;
 
   fn call(depth: usize) -> String {
@@ -224,6 +241,24 @@ mod tests {
     let error =
       decode_guest::<Request>(deep.as_bytes(), Vec::new()).expect_err("refused");
     assert!(error.to_string().contains("levels deep"), "{error}");
+  }
+
+  /// A `stat` of a path long enough that its header is `len` bytes.
+  fn stat(len: usize) -> String {
+    let frame = r#"{"op":"stat","path":"/"}"#.len();
+    format!(r#"{{"op":"stat","path":"/{}"}}"#, "a".repeat(len - frame))
+  }
+
+  #[test]
+  fn guest_headers_over_the_limit_are_refused() {
+    let fits = stat(MAX_HEADER);
+    assert_eq!(fits.len(), MAX_HEADER);
+    assert!(decode_guest::<Request>(fits.as_bytes(), Vec::new()).is_ok());
+    let long = stat(MAX_HEADER + 1);
+    assert!(decode::<Request>(long.as_bytes(), Vec::new()).is_ok());
+    let error =
+      decode_guest::<Request>(long.as_bytes(), Vec::new()).expect_err("refused");
+    assert!(error.to_string().contains("over the limit"), "{error}");
   }
 
   fn write(data: Vec<u8>) -> Request {

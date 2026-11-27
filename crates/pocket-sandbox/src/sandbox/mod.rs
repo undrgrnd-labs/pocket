@@ -263,7 +263,8 @@ struct Pending {
   tickets: u64,
   /// What each running or answered call keeps on the host for its reply,
   /// by call, until the reply is taken: what a read set aside before it
-  /// read, and then what the reply holds.
+  /// read, or what a fetch's response held as it arrived, and then what
+  /// the reply holds.
   replies: HashMap<Slot, Charge>,
   /// What each held call's request holds, by call, until it's released,
   /// rejected or canceled.
@@ -381,6 +382,17 @@ impl Pending {
       .entry(call)
       .or_insert_with(|| budget.charge())
       .resize(size)
+  }
+
+  /// Takes `charge`, which a network read `call`'s response against, as the
+  /// charge for the reply, in place of what was counted before, so the bytes
+  /// stay counted from when they arrived until the reply is taken. A charge
+  /// against some other budget is dropped, and the reply is counted as any
+  /// other when it's ready.
+  fn adopt(&mut self, call: Slot, charge: Charge) {
+    if self.calls.contains_key(&call) && self.budget.holds(&charge) {
+      self.replies.insert(call, charge);
+    }
   }
 
   /// Counts `size` bytes for `call`'s reply from now until it's taken, in

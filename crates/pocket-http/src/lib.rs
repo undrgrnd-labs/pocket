@@ -992,8 +992,9 @@ impl Inner {
       .await
       .map_err(|error| transport(url, &error))?;
     let status = response.status().as_u16();
-    // What this attempt reads counts against the process's budget until the
-    // response is handed back, when the sandbox counts it as the reply.
+    // What this attempt reads counts against the process's budget, and the
+    // charge goes back with the response, so the bytes stay counted until
+    // the sandbox takes them as the reply.
     let mut charge = budget.charge();
     let over =
       |error: SysError| SysError::new(error.errno, format!("{url}: {}", error.message));
@@ -1041,6 +1042,7 @@ impl Inner {
         status,
         headers,
         body,
+        charge,
       },
       retry_after,
     ))

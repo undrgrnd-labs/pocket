@@ -898,6 +898,7 @@ fn staged_fetches_are_sent_after_commit_with_an_idempotency_key() {
         status: 201,
         headers: Vec::new(),
         body: Vec::new(),
+        ..FetchResponse::default()
       })
     }
   }
@@ -1367,6 +1368,7 @@ impl Network for Answers {
       status: *self.answer.lock().expect("lock"),
       headers: Vec::new(),
       body: Vec::new(),
+      ..FetchResponse::default()
     })
   }
 }

@@ -66,6 +66,7 @@ impl Network for Gated {
         status: 200,
         headers: Vec::new(),
         body: Vec::new(),
+        ..FetchResponse::default()
       })
     })
   }

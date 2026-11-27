@@ -28,6 +28,7 @@ impl Network for Recorder {
         ("set-cookie".to_owned(), "b=2".to_owned()),
       ],
       body,
+      ..FetchResponse::default()
     })
   }
 }

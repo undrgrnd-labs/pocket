@@ -56,6 +56,7 @@ impl Network for Echo {
       status: 200,
       headers: Vec::new(),
       body: every_byte(),
+      ..FetchResponse::default()
     })
   }
 }

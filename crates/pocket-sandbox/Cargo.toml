@@ -18,7 +18,6 @@ testing = []
 futures-channel.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
-icu_normalizer.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 pocket-abi.workspace = true

@@ -780,39 +780,44 @@ fn a_symlink_is_judged_from_where_its_directory_really_is() {
   let b = directory(&fs, a, "B");
 
   // Another mount of the same directory, or a host tool, moves `A` away and
-  // puts a link to the root in its place: the path recorded for `b`, `A/B`,
-  // now reaches `root/B`, one level shallower than it reads.
+  // puts a link to the root in its place: the route recorded for `b`, `A/B`,
+  // now runs through a symlink to `root/B`, one level shallower, which isn't
+  // `b` at all.
   let other = HostDir::writable(&root).unwrap();
   let other_top = other.root();
   wait(other.rename((other_top, "A"), (other_top, "old"), RenameMode::Replace)).unwrap();
   directory(&other, other_top, "B");
   wait(other.symlink(other_top, "A", ".")).unwrap();
-  assert_eq!(
-    errno(wait(fs.symlink(b, "x", "../../outside"))),
-    Errno::Eacces
-  );
+  assert!(wait(fs.symlink(b, "x", "../../outside")).is_err());
 
-  // The same through a node looked up by way of a symlink.
+  // Nothing is looked up through a symlink.
   let through = lookup(&fs, top, "A");
-  let b = lookup(&fs, through, "B");
+  assert!(wait(fs.lookup(through, "B")).is_err());
+
+  // The `B` now in the root is judged from there.
+  let shallow = lookup(&fs, top, "B");
+  assert_ne!(shallow, b);
   assert_eq!(
-    errno(wait(fs.symlink(b, "y", "../../outside"))),
+    errno(wait(fs.symlink(shallow, "y", "../../outside"))),
     Errno::Eacces
   );
   // A target that names a link and then climbs climbs from where the link
   // leads, so it's refused wherever it sits.
-  wait(fs.symlink(b, "here", ".")).unwrap();
+  wait(fs.symlink(shallow, "here", ".")).unwrap();
   assert_eq!(
-    errno(wait(fs.symlink(b, "z", "here/../../outside"))),
+    errno(wait(fs.symlink(shallow, "z", "here/../../outside"))),
     Errno::Eacces
   );
-  for name in ["B/x", "B/y", "B/z"] {
+  for name in ["B/x", "B/y", "B/z", "old/B/x"] {
     assert!(
       std::fs::symlink_metadata(root.join(name)).is_err(),
       "{name}"
     );
   }
-  wait(fs.symlink(b, "fine", "../old/B")).unwrap();
+
+  // `b` itself, found again where it is, is two levels down.
+  assert_eq!(lookup(&fs, lookup(&fs, top, "old"), "B"), b);
+  wait(fs.symlink(b, "fine", "../../outside")).unwrap();
 }
 
 #[cfg(unix)]
@@ -858,59 +863,153 @@ fn host_folds_case(dir: &tempfile::TempDir) -> bool {
 }
 
 #[test]
-fn names_resolve_only_as_spelled_on_the_host() {
+fn every_spelling_the_host_matches_is_the_same_node() {
   let dir = host();
   let fs = writable(&dir);
   let root = fs.root();
   let file = lookup(&fs, root, "a.txt");
-  assert_eq!(errno(wait(fs.lookup(root, "A.TXT"))), Errno::Enoent);
-  assert_eq!(errno(wait(fs.lookup(root, "SUB"))), Errno::Enoent);
-  assert_eq!(
-    errno(wait(fs.unlink(root, "A.TXT", RemoveKind::File))),
-    Errno::Enoent
-  );
-
-  if host_folds_case(&dir) {
-    // Making a name the host would fold onto an existing one is refused,
-    // rather than reach that entry under a second path.
-    for kind in [Kind::File, Kind::Directory] {
-      assert_eq!(
-        errno(wait(fs.create(root, "A.TXT", kind, 0o644, false))),
-        Errno::Eexist
-      );
-    }
-    assert_eq!(
-      errno(wait(fs.rename(
-        (root, "empty"),
-        (root, "SUB"),
-        RenameMode::Replace
-      ))),
-      Errno::Eexist
-    );
-    assert_eq!(on_host(&dir, "a.txt"), b"alpha");
-
-    // Respelling a name in place still works.
-    wait(fs.rename((root, "a.txt"), (root, "A.txt"), RenameMode::Replace)).unwrap();
-    let names: Vec<_> = std::fs::read_dir(dir.path())
-      .unwrap()
-      .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-      .collect();
-    assert!(names.contains(&"A.txt".to_owned()), "{names:?}");
-    assert_eq!(errno(wait(fs.lookup(root, "a.txt"))), Errno::Enoent);
-    assert_eq!(on_host(&dir, "A.txt"), b"alpha");
-    let _ = file;
+  let sub = lookup(&fs, root, "sub");
+  if !host_folds_case(&dir) {
+    assert_eq!(errno(wait(fs.lookup(root, "A.TXT"))), Errno::Enoent);
+    return;
   }
+  assert_eq!(lookup(&fs, root, "A.TXT"), file);
+  assert_eq!(lookup(&fs, root, "SUB"), sub);
+  assert_eq!(
+    lookup(&fs, lookup(&fs, root, "Sub"), "B.txt"),
+    lookup(&fs, sub, "b.txt")
+  );
+  // Making what is there under another spelling finds it, as on the host.
+  assert_eq!(
+    wait(fs.create(root, "A.TXT", Kind::File, 0o644, false)).unwrap(),
+    file
+  );
+  assert_eq!(
+    errno(wait(fs.create(root, "SUB", Kind::Directory, 0o755, true))),
+    Errno::Eexist
+  );
+  assert_eq!(on_host(&dir, "a.txt"), b"alpha");
+
+  // Respelling a name in place keeps the node.
+  wait(fs.rename((root, "a.txt"), (root, "A.txt"), RenameMode::Replace)).unwrap();
+  let names: Vec<_> = std::fs::read_dir(dir.path())
+    .unwrap()
+    .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+    .collect();
+  assert!(names.contains(&"A.txt".to_owned()), "{names:?}");
+  assert_eq!(lookup(&fs, root, "a.txt"), file);
+  assert_eq!(wait(fs.read(file, 0, 10)).unwrap(), b"alpha");
 }
 
 #[test]
-fn a_host_dir_says_whether_it_matches_names_under_other_spellings() {
+fn a_composed_and_a_decomposed_name_the_host_matches_are_the_same_node() {
+  let dir = host();
+  std::fs::create_dir(dir.path().join("cafe\u{301}")).unwrap();
+  let fs = writable(&dir);
+  let root = fs.root();
+  let decomposed = lookup(&fs, root, "cafe\u{301}");
+  match wait(fs.lookup(root, "caf\u{e9}")) {
+    Ok(composed) => assert_eq!(composed, decomposed),
+    Err(error) => assert_eq!(error.errno, Errno::Enoent),
+  }
+}
+
+#[cfg(unix)]
+#[test]
+fn renaming_one_hard_link_onto_another_leaves_both_and_one_node() {
   let dir = host();
   let fs = writable(&dir);
-  std::fs::create_dir(dir.path().join("cafe\u{301}")).unwrap();
-  let normalises = dir.path().join("caf\u{e9}").exists();
+  let root = fs.root();
+  let a = lookup(&fs, root, "a.txt");
+  wait(fs.link(a, root, "hard")).unwrap();
+  assert_eq!(lookup(&fs, root, "hard"), a);
+  wait(fs.rename((root, "hard"), (root, "a.txt"), RenameMode::Replace)).unwrap();
+  assert_eq!(on_host(&dir, "a.txt"), b"alpha");
+  assert_eq!(lookup(&fs, root, "a.txt"), a);
+  assert_eq!(wait(fs.read(a, 0, 10)).unwrap(), b"alpha");
+  wait(fs.unlink(root, "a.txt", RemoveKind::File)).unwrap();
+  assert_eq!(errno(wait(fs.lookup(root, "a.txt"))), Errno::Enoent);
+}
+
+#[cfg(unix)]
+#[test]
+fn changing_a_symlink_never_changes_what_it_points_to() {
+  use std::os::unix::fs::PermissionsExt;
+
+  let dir = host();
+  std::fs::set_permissions(
+    dir.path().join("a.txt"),
+    std::fs::Permissions::from_mode(0o600),
+  )
+  .unwrap();
+  std::os::unix::fs::symlink("a.txt", dir.path().join("link")).unwrap();
+  let before = std::fs::metadata(dir.path().join("a.txt")).unwrap();
+  let fs = writable(&dir);
+  let root = fs.root();
+  let link = lookup(&fs, root, "link");
+
+  let truncate = Attr {
+    size: Some(0),
+    ..Attr::default()
+  };
+  assert!(wait(fs.setattr(link, truncate)).is_err());
+  // A link's mode is its own: macOS changes it, Linux can't.
+  let _ = wait(fs.setattr(
+    link,
+    Attr {
+      mode: Some(0o777),
+      ..Attr::default()
+    },
+  ));
+  wait(fs.setattr(
+    link,
+    Attr {
+      mtime: Some(TimeSet::At(Timestamp::from_nanos(1_000_000_000))),
+      ..Attr::default()
+    },
+  ))
+  .unwrap();
+  assert!(wait(fs.write(link, 0, b"X".to_vec())).is_err());
+  assert!(wait(fs.read(link, 0, 10)).is_err());
+  wait(fs.open(link)).unwrap();
+  assert!(wait(fs.read(link, 0, 10)).is_err());
+  fs.forget(link);
+
+  let after = std::fs::metadata(dir.path().join("a.txt")).unwrap();
+  assert_eq!(on_host(&dir, "a.txt"), b"alpha");
+  assert_eq!(after.permissions().mode() & 0o7777, 0o600);
+  assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+}
+
+#[test]
+fn a_node_whose_name_now_holds_another_file_is_stale() {
+  let dir = host();
+  let fs = writable(&dir);
+  let root = fs.root();
+  let a = lookup(&fs, root, "a.txt");
+  std::fs::write(dir.path().join("new"), "replaced").unwrap();
+  std::fs::rename(dir.path().join("new"), dir.path().join("a.txt")).unwrap();
+  assert_eq!(errno(wait(fs.read(a, 0, 10))), Errno::Estale);
+  assert_eq!(errno(wait(fs.write(a, 0, b"x".to_vec()))), Errno::Estale);
+  assert_eq!(errno(wait(fs.getattr(a))), Errno::Estale);
+  let replaced = lookup(&fs, root, "a.txt");
+  assert_ne!(replaced, a);
+  assert_eq!(wait(fs.read(replaced, 0, 10)).unwrap(), b"replaced");
+}
+
+#[test]
+fn a_directory_the_host_moved_is_the_same_node_where_it_is_found_next() {
+  let dir = host();
+  let fs = writable(&dir);
+  let root = fs.root();
+  let sub = lookup(&fs, root, "sub");
+  let b = lookup(&fs, sub, "b.txt");
+  std::fs::rename(dir.path().join("sub"), dir.path().join("moved")).unwrap();
+  assert_eq!(errno(wait(fs.read(b, 0, 10))), Errno::Enoent);
+  assert_eq!(lookup(&fs, root, "moved"), sub);
+  assert_eq!(wait(fs.read(b, 0, 10)).unwrap(), b"beta");
   assert_eq!(
-    fs.folds_names(),
-    host_folds_case(&dir) || normalises || cfg!(any(target_vendor = "apple", windows))
+    wait(fs.parent(sub)).unwrap(),
+    Some((root, "moved".to_owned()))
   );
-  assert!(!pocket_vfs::Memory::new().folds_names());
 }

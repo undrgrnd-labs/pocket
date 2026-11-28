@@ -21,10 +21,9 @@ serde_json.workspace = true
 sha2.workspace = true
 pocket-abi.workspace = true
 
-# HostDir reads a directory on the host, which the browser doesn't have.
-[target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies]
-cap-std.workspace = true
-fs-set-times.workspace = true
+# HostDir reads a directory on a Unix host, through descriptors.
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
 
 [dev-dependencies]
 pocket-abi = { workspace = true, features = ["testing"] }

@@ -1,14 +1,21 @@
 use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
-use cap_std::ambient_authority;
-use cap_std::fs::{Dir, OpenOptions};
 use pocket_abi::{
   DirEntry, Errno, Kind, LockScope, Metadata, MountCaps, MountFeatures, OWNER,
   RemoveKind, RenameMode, SysError, SysResult, TimeSet, Timestamp, lock, mode,
 };
+use rustix::fs::{
+  AtFlags, FileType, Mode, OFlags, RenameFlags, Stat, Timespec, Timestamps,
+};
+use rustix::io::Errno as HostErrno;
 
 use crate::Op;
 use crate::fs::{Attr, FileSystem, NodeId, Page, span, stale};
@@ -16,55 +23,141 @@ use crate::txn::Txn;
 
 const ROOT: NodeId = 1;
 
-#[derive(Debug, Default)]
+/// What a host file is, whatever it's called and however it's reached: its
+/// device and inode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Key {
+  dev: u64,
+  ino: u64,
+}
+
+impl Key {
+  #[allow(
+    clippy::cast_sign_loss,
+    clippy::unnecessary_cast,
+    reason = "dev_t is signed on some hosts; only equality matters"
+  )]
+  fn of(stat: &Stat) -> Self {
+    Self {
+      dev: stat.st_dev as u64,
+      ino: stat.st_ino as u64,
+    }
+  }
+}
+
+/// Where a node was last found: a name in a directory. It is a route to the
+/// node's file, not the file itself; every use checks that the route still
+/// leads to [`key`](Self::key).
+#[derive(Debug)]
+struct Entry {
+  parent: NodeId,
+  name: String,
+  key: Key,
+}
+
+/// The host files the guest has reached, one node each: every name for a
+/// file, under any spelling the host matches and through any hard link, is
+/// the same node.
+#[derive(Debug)]
 struct Table {
-  by_id: HashMap<NodeId, PathBuf>,
-  by_path: HashMap<PathBuf, NodeId>,
+  nodes: HashMap<NodeId, Entry>,
+  by_key: HashMap<Key, NodeId>,
   next: NodeId,
 }
 
 impl Table {
-  fn id(&mut self, path: PathBuf) -> NodeId {
-    if let Some(id) = self.by_path.get(&path) {
-      return *id;
+  fn new(root: Key) -> Self {
+    let mut table = Self {
+      nodes: HashMap::new(),
+      by_key: HashMap::new(),
+      next: ROOT + 1,
+    };
+    table.nodes.insert(
+      ROOT,
+      Entry {
+        parent: ROOT,
+        name: String::new(),
+        key: root,
+      },
+    );
+    table.by_key.insert(root, ROOT);
+    table
+  }
+
+  /// The node for the file `key`, just found as `name` in `parent`, which
+  /// becomes its route.
+  fn found(&mut self, parent: NodeId, name: &str, key: Key) -> NodeId {
+    if let Some(&node) = self.by_key.get(&key) {
+      if node != ROOT
+        && let Some(entry) = self.nodes.get_mut(&node)
+      {
+        entry.parent = parent;
+        if entry.name != name {
+          name.clone_into(&mut entry.name);
+        }
+      }
+      return node;
     }
-    let id = ROOT + self.next;
+    let node = self.next;
     self.next += 1;
-    self.by_id.insert(id, path.clone());
-    self.by_path.insert(path, id);
-    id
+    self.nodes.insert(
+      node,
+      Entry {
+        parent,
+        name: name.to_owned(),
+        key,
+      },
+    );
+    self.by_key.insert(key, node);
+    node
   }
 
-  fn under(&self, path: &Path) -> Vec<(NodeId, PathBuf)> {
-    self
-      .by_id
-      .iter()
-      .filter(|(_, known)| known.starts_with(path))
-      .map(|(id, known)| (*id, known.clone()))
-      .collect()
-  }
-
-  fn forget(&mut self, path: &Path) {
-    for (id, known) in self.under(path) {
-      self.by_id.remove(&id);
-      self.by_path.remove(&known);
+  /// The names from the root to `node`, and the file they should lead to.
+  fn route(&self, node: NodeId) -> SysResult<(Vec<String>, Key)> {
+    let key = self.nodes.get(&node).ok_or_else(|| stale(node))?.key;
+    let mut names = Vec::new();
+    let mut at = node;
+    while at != ROOT {
+      let entry = self.nodes.get(&at).ok_or_else(|| stale(node))?;
+      names.push(entry.name.clone());
+      at = entry.parent;
+      // Routes recorded before the host moved directories around can loop.
+      if names.len() > self.nodes.len() {
+        return Err(stale(node));
+      }
     }
+    names.reverse();
+    Ok((names, key))
   }
 
-  fn rename(&mut self, from: &Path, to: &Path) {
-    self.forget(to);
-    for (id, known) in self.under(from) {
-      let Ok(rest) = known.strip_prefix(from) else {
-        continue;
-      };
-      let moved = if rest.as_os_str().is_empty() {
-        to.to_path_buf()
-      } else {
-        to.join(rest)
-      };
-      self.by_path.remove(&known);
-      self.by_path.insert(moved.clone(), id);
-      self.by_id.insert(id, moved);
+  /// Drops the node for the file `key`, and, for a directory, every node
+  /// whose route ran through it.
+  fn forget(&mut self, key: Key, directory: bool) {
+    let Some(node) = self.by_key.get(&key).copied() else {
+      return;
+    };
+    if node == ROOT {
+      return;
+    }
+    self.by_key.remove(&key);
+    self.nodes.remove(&node);
+    if !directory {
+      return;
+    }
+    loop {
+      let orphans: Vec<(NodeId, Key)> = self
+        .nodes
+        .iter()
+        .filter(|(id, entry)| **id != ROOT && !self.nodes.contains_key(&entry.parent))
+        .map(|(id, entry)| (*id, entry.key))
+        .collect();
+      if orphans.is_empty() {
+        return;
+      }
+      for (id, key) in orphans {
+        self.nodes.remove(&id);
+        self.by_key.remove(&key);
+      }
     }
   }
 }
@@ -79,7 +172,7 @@ const HELD: usize = 64;
 /// one mount runs side by side.
 #[derive(Debug)]
 struct Handle {
-  file: Arc<Mutex<cap_std::fs::File>>,
+  file: Arc<Mutex<File>>,
   opens: usize,
   readable: bool,
   writable: bool,
@@ -88,7 +181,7 @@ struct Handle {
 }
 
 /// The open host files, at most `limit`. A node whose file was evicted is
-/// reached by path, like a node that was never held.
+/// reached by its route, like a node that was never held.
 #[derive(Debug)]
 struct Held {
   handles: HashMap<NodeId, Handle>,
@@ -123,142 +216,216 @@ fn full() -> SysError {
   SysError::new(Errno::Emfile, "host directory has too many open files")
 }
 
-#[derive(Debug)]
+/// A directory on the host, as a [`FileSystem`].
+///
+/// A node is a host file, known by its device and inode, not by a path. Each
+/// call reaches it from the root one name at a time, opening every directory
+/// on the way without following a symlink, checks that it found the node's
+/// own file, and then acts through that descriptor or on one name in it. So
+/// a symlink on the host is only ever read, never followed (the sandbox
+/// follows it, through its own mounts), a name the host matches under
+/// another spelling is the same node as the one it matches, and a path
+/// changed under a call fails with `ESTALE` rather than reaching another file.
 pub struct HostDir {
-  root: Dir,
+  root: OwnedFd,
   table: Mutex<Table>,
   held: Mutex<Held>,
+  /// Held shared while a symlink is judged and made, and exclusively while
+  /// anything is renamed, so a symlink's depth can't change between being
+  /// judged and being made.
+  shape: RwLock<()>,
   writable: bool,
   case_sensitive: bool,
-  /// Whether the host may match a name spelled differently from the one on
-  /// disk: by case, or by Unicode normalisation as APFS does even on a
-  /// case-sensitive volume.
-  folds: bool,
+  /// Runs while a symlink is being made, after its target is judged.
+  #[cfg(test)]
+  judged: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
-/// How a name the guest asked for compares with what the host holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Spelling {
-  /// Nothing by that name, under any spelling.
-  Missing,
-  /// An entry spelled exactly as asked.
-  Exact,
-  /// An entry the host matched under another spelling: `KEY` for `key`, or
-  /// a decomposed `café` for a composed one.
-  Other,
-}
-
-#[cfg(unix)]
-fn links(metadata: &cap_std::fs::Metadata) -> u32 {
-  use cap_std::fs::MetadataExt;
-  u32::try_from(metadata.nlink()).unwrap_or(u32::MAX)
-}
-
-#[cfg(not(unix))]
-fn links(_metadata: &cap_std::fs::Metadata) -> u32 {
-  1
-}
-
-#[cfg(unix)]
-fn inode(metadata: &cap_std::fs::Metadata, _node: NodeId) -> u64 {
-  use cap_std::fs::MetadataExt;
-  metadata.ino()
-}
-
-#[cfg(not(unix))]
-fn inode(_metadata: &cap_std::fs::Metadata, node: NodeId) -> u64 {
-  node
-}
-
-fn swap_case(name: &str) -> String {
-  name
-    .chars()
-    .flat_map(|character| {
-      if character.is_lowercase() {
-        character.to_uppercase().collect::<Vec<_>>()
-      } else {
-        character.to_lowercase().collect()
-      }
-    })
-    .collect()
-}
-
-fn same_file(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
-  #[cfg(unix)]
-  {
-    use std::os::unix::fs::MetadataExt;
-    left.dev() == right.dev() && left.ino() == right.ino()
-  }
-  #[cfg(not(unix))]
-  {
-    left.len() == right.len() && left.modified().ok() == right.modified().ok()
+impl std::fmt::Debug for HostDir {
+  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    formatter
+      .debug_struct("HostDir")
+      .field("root", &self.root)
+      .field("writable", &self.writable)
+      .field("case_sensitive", &self.case_sensitive)
+      .finish_non_exhaustive()
   }
 }
 
-fn case_sensitive(path: &Path) -> bool {
-  let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-    return true;
-  };
-  let swapped = swap_case(name);
-  let Some(parent) = path.parent() else {
-    return true;
-  };
-  if swapped == name {
-    return true;
-  }
-  match (
-    std::fs::metadata(path),
-    std::fs::metadata(parent.join(swapped)),
-  ) {
-    (Ok(original), Ok(other)) => !same_file(&original, &other),
-    _ => true,
+/// A file open on the host, with the route it was reached by.
+struct Reached {
+  fd: OwnedFd,
+  /// How many directories below the root it is.
+  depth: usize,
+  path: PathBuf,
+}
+
+/// A node's own entry: the directory holding it, its name there, and what
+/// the host holds under that name, checked to be the node's file. The root
+/// is `.` in itself.
+struct Place {
+  dir: OwnedFd,
+  name: String,
+  stat: Stat,
+  path: PathBuf,
+}
+
+/// How a directory is opened to reach or change what's in it: only to look
+/// in it, and never through a symlink in its place.
+fn through() -> OFlags {
+  #[cfg(any(target_os = "linux", target_os = "android"))]
+  let access = OFlags::PATH;
+  #[cfg(not(any(target_os = "linux", target_os = "android")))]
+  let access = OFlags::RDONLY;
+  access | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+}
+
+/// How a file is opened to read or write it. Never blocking, so a FIFO the
+/// host left in the directory can't stall the mount.
+fn opened(access: OFlags) -> OFlags {
+  access | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK
+}
+
+fn joined(names: &[String]) -> PathBuf {
+  if names.is_empty() {
+    PathBuf::from(".")
+  } else {
+    names.iter().collect()
   }
 }
 
-fn respelled(path: &Path) -> SysError {
-  SysError::new(
-    Errno::Eexist,
-    format!(
-      "{}: the host holds this name under another spelling",
-      path.display()
-    ),
-  )
-}
-
-fn system_time(time: Option<TimeSet>) -> Option<fs_set_times::SystemTimeSpec> {
-  match time? {
-    TimeSet::Omit => None,
-    TimeSet::Now => Some(fs_set_times::SystemTimeSpec::SymbolicNow),
-    TimeSet::At(at) => Some(fs_set_times::SystemTimeSpec::Absolute(at.to_system())),
+/// A host error on `path`. The kernel's ELOOP and ESTALE keep their meaning,
+/// which `std::io` has no kind for.
+fn host(path: &Path, error: HostErrno) -> SysError {
+  if error == HostErrno::LOOP {
+    return SysError::new(
+      Errno::Eloop,
+      format!("{}: is a symbolic link", path.display()),
+    );
   }
+  if error == HostErrno::STALE {
+    return moved(path);
+  }
+  if error == HostErrno::BUSY {
+    return SysError::new(Errno::Ebusy, format!("{}: busy", path.display()));
+  }
+  io(path, &std::io::Error::from(error))
 }
 
 fn io(path: &Path, error: &std::io::Error) -> SysError {
   SysError::from_io(path, error)
 }
 
-/// A file time as a timestamp. A time before 1970 becomes the epoch, since a
-/// [`Timestamp`] counts from there.
-fn timestamp(time: cap_std::time::SystemTime) -> Timestamp {
-  Timestamp::from_system(time.into_std())
+fn moved(path: &Path) -> SysError {
+  SysError::new(
+    Errno::Estale,
+    format!("{}: the host has another file there now", path.display()),
+  )
 }
 
-fn read_range(
-  file: &mut cap_std::fs::File,
-  offset: u64,
-  len: u32,
-) -> std::io::Result<Vec<u8>> {
+/// `name` as one entry in a directory: not empty, `.` or `..`, and with no
+/// `/` or NUL, so a call on it stays in that directory.
+fn entry(name: &str) -> SysResult<&str> {
+  if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
+    return Err(SysError::invalid(format!(
+      "{name:?}: not a name in a directory"
+    )));
+  }
+  Ok(name)
+}
+
+fn kind_of(file_type: FileType) -> Kind {
+  match file_type {
+    FileType::Directory => Kind::Directory,
+    FileType::Symlink => Kind::Symlink,
+    _ => Kind::File,
+  }
+}
+
+fn file_type(stat: &Stat) -> FileType {
+  FileType::from_raw_mode(stat.st_mode)
+}
+
+/// `mode`'s permission bits as a host mode. The setuid, setgid and sticky
+/// bits of a guest's mode don't reach the host, where a guest-made setuid
+/// file would run as the host user.
+#[allow(
+  clippy::cast_possible_truncation,
+  clippy::unnecessary_cast,
+  reason = "0o777 fits every host's mode_t"
+)]
+fn perms(mode: u32) -> Mode {
+  Mode::from_bits_truncate((mode & 0o777) as rustix::fs::RawMode)
+}
+
+/// A file time as a timestamp. A time before 1970 becomes the epoch, since a
+/// [`Timestamp`] counts from there.
+fn stamp(seconds: i64, nanos: i64) -> Timestamp {
+  let (Ok(whole), Ok(fraction)) = (u128::try_from(seconds), u128::try_from(nanos)) else {
+    return Timestamp::default();
+  };
+  Timestamp::from_nanos(whole * 1_000_000_000 + fraction)
+}
+
+#[allow(
+  clippy::cast_possible_truncation,
+  clippy::cast_possible_wrap,
+  clippy::cast_sign_loss,
+  clippy::unnecessary_cast,
+  clippy::unnecessary_fallible_conversions,
+  clippy::useless_conversion,
+  reason = "stat's field types differ from host to host"
+)]
+fn metadata(stat: &Stat) -> Metadata {
+  let modified = stamp(stat.st_mtime as i64, stat.st_mtime_nsec as i64);
+  Metadata {
+    kind: kind_of(file_type(stat)),
+    size: u64::try_from(stat.st_size).unwrap_or(0),
+    mode: u32::from(stat.st_mode) & mode::PERMS,
+    ino: stat.st_ino as u64,
+    dev: 0,
+    nlink: u32::try_from(stat.st_nlink).unwrap_or(u32::MAX),
+    uid: OWNER,
+    gid: OWNER,
+    modified,
+    changed: modified,
+    accessed: Some(stamp(stat.st_atime as i64, stat.st_atime_nsec as i64)),
+    version: None,
+  }
+}
+
+#[allow(
+  clippy::cast_possible_truncation,
+  clippy::cast_possible_wrap,
+  clippy::useless_conversion,
+  reason = "the host's nanosecond type is a C long"
+)]
+fn timespec(time: Option<TimeSet>) -> Timespec {
+  let (seconds, nanos) = match time {
+    None | Some(TimeSet::Omit) => (0, rustix::fs::UTIME_OMIT),
+    Some(TimeSet::Now) => (0, rustix::fs::UTIME_NOW),
+    Some(TimeSet::At(at)) => {
+      let total = at.as_nanos();
+      (
+        i64::try_from(total / 1_000_000_000).unwrap_or(i64::MAX),
+        (total % 1_000_000_000) as i64 as rustix::fs::Nsecs,
+      )
+    }
+  };
+  Timespec {
+    tv_sec: seconds,
+    tv_nsec: nanos,
+  }
+}
+
+fn read_range(file: &mut File, offset: u64, len: u32) -> std::io::Result<Vec<u8>> {
   file.seek(SeekFrom::Start(offset))?;
   let mut bytes = Vec::new();
   Read::take(&mut *file, u64::from(len)).read_to_end(&mut bytes)?;
   Ok(bytes)
 }
 
-fn write_range(
-  file: &mut cap_std::fs::File,
-  offset: u64,
-  data: &[u8],
-) -> std::io::Result<u64> {
+fn write_range(file: &mut File, offset: u64, data: &[u8]) -> std::io::Result<u64> {
   file.seek(SeekFrom::Start(offset))?;
   file.write_all(data)?;
   Ok(data.len() as u64)
@@ -266,7 +433,7 @@ fn write_range(
 
 /// Appends `data` at the end of `file`, returning where it starts, unless
 /// that would take the file past [`MAX_FILE_SIZE`](pocket_abi::MAX_FILE_SIZE).
-fn append_range(file: &mut cap_std::fs::File, data: &[u8]) -> std::io::Result<u64> {
+fn append_range(file: &mut File, data: &[u8]) -> std::io::Result<u64> {
   let start = file.seek(SeekFrom::End(0))?;
   if span(start, data.len() as u64).is_err() {
     return Err(std::io::ErrorKind::FileTooLarge.into());
@@ -275,13 +442,72 @@ fn append_range(file: &mut cap_std::fs::File, data: &[u8]) -> std::io::Result<u6
   Ok(start)
 }
 
+/// The entries of the directory `dir`, other than `.` and `..`, with the
+/// kind the listing gives, which may be unknown.
+fn entries(dir: BorrowedFd<'_>) -> rustix::io::Result<Vec<(Vec<u8>, FileType)>> {
+  let readable = rustix::fs::openat(
+    dir,
+    ".",
+    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+    Mode::empty(),
+  )?;
+  let mut list = Vec::new();
+  for entry in rustix::fs::Dir::new(readable)? {
+    let entry = entry?;
+    let name = entry.file_name().to_bytes();
+    if name == b"." || name == b".." {
+      continue;
+    }
+    list.push((name.to_vec(), entry.file_type()));
+  }
+  Ok(list)
+}
+
+/// The kind of `name` in `dir` as a listing gave it, asking the host when
+/// the listing didn't say.
+fn listed_kind(
+  dir: BorrowedFd<'_>,
+  name: &OsStr,
+  listed: FileType,
+) -> rustix::io::Result<FileType> {
+  if listed == FileType::Unknown {
+    Ok(file_type(&rustix::fs::statat(
+      dir,
+      name,
+      AtFlags::SYMLINK_NOFOLLOW,
+    )?))
+  } else {
+    Ok(listed)
+  }
+}
+
+/// Removes `name` from `dir`, and everything under it if it's a directory,
+/// without following a symlink anywhere.
+fn remove_tree(dir: BorrowedFd<'_>, name: &OsStr) -> rustix::io::Result<()> {
+  let sub = rustix::fs::openat(
+    dir,
+    name,
+    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+    Mode::empty(),
+  )?;
+  for (entry, listed) in entries(sub.as_fd())? {
+    let entry = OsStr::from_bytes(&entry);
+    if listed_kind(sub.as_fd(), entry, listed)? == FileType::Directory {
+      remove_tree(sub.as_fd(), entry)?;
+    } else {
+      rustix::fs::unlinkat(&sub, entry, AtFlags::empty())?;
+    }
+  }
+  rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR)
+}
+
 /// Whether a relative symlink target stays inside the mount when the link sits
 /// in a directory `depth` levels below its root. The target may climb with
 /// leading `..` components and then only descend: a `..` after a name climbs
 /// from wherever that name leads on the host, which a symlink can put
 /// anywhere, so it's refused. The check is by name only and never looks at
-/// the host, so `depth` must be where the directory really is, as
-/// [`HostDir::depth`] finds it.
+/// the host, so `depth` must be where the directory really is, as the route
+/// it was just reached by says.
 fn stays_inside(target: &Path, depth: usize) -> bool {
   let mut climbs = 0;
   let mut descended = false;
@@ -306,33 +532,52 @@ fn leaves(path: &Path, target: &Path) -> SysError {
   ))
 }
 
-/// The directory holding `path`, the root for a name directly in it.
-fn parent(path: &Path) -> &Path {
-  path.parent().unwrap_or(Path::new(""))
+fn swap_case(name: &str) -> String {
+  name
+    .chars()
+    .flat_map(|character| {
+      if character.is_lowercase() {
+        character.to_uppercase().collect::<Vec<_>>()
+      } else {
+        character.to_lowercase().collect()
+      }
+    })
+    .collect()
 }
 
-#[cfg(unix)]
-fn mode_of(metadata: &cap_std::fs::Metadata) -> u32 {
-  use cap_std::fs::PermissionsExt;
-  metadata.permissions().mode() & mode::PERMS
-}
-
-#[cfg(not(unix))]
-fn mode_of(metadata: &cap_std::fs::Metadata) -> u32 {
-  match (metadata.is_dir(), metadata.permissions().readonly()) {
-    (true, _) => 0o555,
-    (false, true) => 0o444,
-    (false, false) => mode::FILE,
+/// Whether the host matches names in `root` only as spelled. Judged by a
+/// name in the root itself, so a root that is its own case-folding mount is
+/// judged by its own rules, or, with no name to try, by the root's own name
+/// in its parent.
+fn case_sensitive(root: &OwnedFd, path: &Path) -> bool {
+  let differs = |dir: BorrowedFd<'_>, name: &OsStr, other: &str| match (
+    rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW),
+    rustix::fs::statat(dir, other, AtFlags::SYMLINK_NOFOLLOW),
+  ) {
+    (Ok(original), Ok(swapped)) => Key::of(&original) != Key::of(&swapped),
+    _ => true,
+  };
+  for (name, _) in entries(root.as_fd()).unwrap_or_default() {
+    let Ok(name) = String::from_utf8(name) else {
+      continue;
+    };
+    let swapped = swap_case(&name);
+    if swapped != name {
+      return differs(root.as_fd(), OsStr::new(&name), &swapped);
+    }
   }
-}
-
-fn kind_of(file_type: cap_std::fs::FileType) -> Kind {
-  if file_type.is_dir() {
-    Kind::Directory
-  } else if file_type.is_symlink() {
-    Kind::Symlink
-  } else {
-    Kind::File
+  let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+    return true;
+  };
+  let Some(swapped) = name.to_str().map(swap_case) else {
+    return true;
+  };
+  if swapped.as_str() == name {
+    return true;
+  }
+  match rustix::fs::open(parent, through(), Mode::empty()) {
+    Ok(parent) => differs(parent.as_fd(), name, &swapped),
+    Err(_) => true,
   }
 }
 
@@ -346,36 +591,166 @@ impl HostDir {
   }
 
   fn new(path: &Path, writable: bool) -> SysResult<Self> {
-    let root = Dir::open_ambient_dir(path, ambient_authority())
-      .map_err(|error| io(path, &error))?;
-    let mut table = Table::default();
-    table.id(PathBuf::new());
-    let case_sensitive = case_sensitive(path);
+    let root = rustix::fs::open(
+      path,
+      OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+      Mode::empty(),
+    )
+    .map_err(|error| host(path, error))?;
+    let key = Key::of(&rustix::fs::fstat(&root).map_err(|error| host(path, error))?);
+    let case_sensitive = case_sensitive(&root, path);
     Ok(Self {
       root,
-      table: Mutex::new(table),
+      table: Mutex::new(Table::new(key)),
       held: Mutex::new(Held {
         handles: HashMap::new(),
         clock: 0,
         limit: HELD,
       }),
+      shape: RwLock::new(()),
       writable,
       case_sensitive,
-      folds: !case_sensitive || cfg!(any(target_vendor = "apple", windows)),
+      #[cfg(test)]
+      judged: Mutex::new(None),
     })
+  }
+
+  fn table(&self) -> MutexGuard<'_, Table> {
+    lock(&self.table)
+  }
+
+  fn held(&self) -> MutexGuard<'_, Held> {
+    lock(&self.held)
+  }
+
+  /// Opens the file at `names` below the root, with `flags` for the last
+  /// one, never following a symlink on the way or at the end.
+  fn open_route(&self, names: &[String], flags: OFlags) -> rustix::io::Result<OwnedFd> {
+    let Some((last, ancestors)) = names.split_last() else {
+      return rustix::fs::openat(&self.root, ".", flags | OFlags::CLOEXEC, Mode::empty());
+    };
+    let flags = flags | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+      use rustix::fs::ResolveFlags;
+      let resolve =
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS;
+      match rustix::fs::openat2(&self.root, joined(names), flags, Mode::empty(), resolve)
+      {
+        // Kernels before 5.6, and sandboxes that filter the call, open one
+        // name at a time instead.
+        Err(HostErrno::NOSYS | HostErrno::PERM | HostErrno::INVAL) => {}
+        done => return done,
+      }
+    }
+    #[cfg(target_vendor = "apple")]
+    match rustix::fs::openat(
+      &self.root,
+      joined(names),
+      flags | OFlags::NOFOLLOW_ANY,
+      Mode::empty(),
+    ) {
+      // A macOS too old to know the flag opens one name at a time instead.
+      Err(HostErrno::INVAL) => {}
+      done => return done,
+    }
+    let mut dir: Option<OwnedFd> = None;
+    for name in ancestors {
+      let at = dir.as_ref().map_or(self.root.as_fd(), AsFd::as_fd);
+      dir = Some(rustix::fs::openat(
+        at,
+        name.as_str(),
+        through(),
+        Mode::empty(),
+      )?);
+    }
+    let at = dir.as_ref().map_or(self.root.as_fd(), AsFd::as_fd);
+    rustix::fs::openat(at, last.as_str(), flags, Mode::empty())
+  }
+
+  /// `node`'s own file, opened with `flags`, checked to be that file.
+  fn reach(&self, node: NodeId, flags: OFlags) -> SysResult<Reached> {
+    let (names, key) = self.table().route(node)?;
+    let path = joined(&names);
+    let fd = self
+      .open_route(&names, flags)
+      .map_err(|error| host(&path, error))?;
+    let stat = rustix::fs::fstat(&fd).map_err(|error| host(&path, error))?;
+    if Key::of(&stat) != key {
+      return Err(moved(&path));
+    }
+    Ok(Reached {
+      fd,
+      depth: names.len(),
+      path,
+    })
+  }
+
+  /// The directory `node`, to act on the names in it.
+  fn directory(&self, node: NodeId) -> SysResult<Reached> {
+    self.reach(node, through())
+  }
+
+  fn place(&self, node: NodeId) -> SysResult<Place> {
+    let (names, key) = self.table().route(node)?;
+    let path = joined(&names);
+    let (ancestors, name) = match names.split_last() {
+      Some((last, ancestors)) => (ancestors, last.clone()),
+      None => (&names[..], ".".to_owned()),
+    };
+    let dir = self
+      .open_route(ancestors, through())
+      .map_err(|error| host(&path, error))?;
+    let stat = rustix::fs::statat(&dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+      .map_err(|error| host(&path, error))?;
+    if Key::of(&stat) != key {
+      return Err(moved(&path));
+    }
+    Ok(Place {
+      dir,
+      name,
+      stat,
+      path,
+    })
+  }
+
+  /// The route to `node` for an error, or its id once it has none.
+  fn named(&self, node: NodeId) -> PathBuf {
+    match self.table().route(node) {
+      Ok((names, _)) => joined(&names),
+      Err(_) => PathBuf::from(format!("node {node}")),
+    }
+  }
+
+  /// A host I/O error on a node, mapped the same way whether the node's file
+  /// was held or reached by its route.
+  fn fault(&self, node: NodeId, error: &std::io::Error) -> SysError {
+    io(&self.named(node), error)
+  }
+
+  fn writes(&self) -> SysResult<()> {
+    if self.writable {
+      Ok(())
+    } else {
+      Err(SysError::read_only("host directory"))
+    }
+  }
+
+  /// `node`'s file opened to read, or to write.
+  fn file(&self, node: NodeId, write: bool) -> SysResult<File> {
+    let access = if write {
+      OFlags::WRONLY
+    } else {
+      OFlags::RDONLY
+    };
+    Ok(File::from(self.reach(node, opened(access))?.fd))
   }
 
   fn hold(&self, node: NodeId) -> SysResult<()> {
     if self.held().reopen(node) {
       return Ok(());
     }
-    let path = self.path(node)?;
-    let relative = Self::relative(&path);
-    let metadata = self
-      .root
-      .symlink_metadata(relative)
-      .map_err(|error| io(&path, &error))?;
-    if !metadata.is_file() {
+    if file_type(&self.place(node)?.stat) != FileType::RegularFile {
       return Ok(());
     }
     {
@@ -390,31 +765,23 @@ impl HostDir {
     // Opened outside the lock, so a slow open doesn't stall the mount.
     let writable = self
       .writable
-      .then(|| {
-        self
-          .root
-          .open_with(relative, OpenOptions::new().read(true).write(true))
-          .ok()
-      })
+      .then(|| self.reach(node, opened(OFlags::RDWR)).ok())
       .flatten();
-    let (file, readable, writable) = match writable {
-      Some(file) => (file, true, true),
-      None => match self.root.open(relative) {
-        Ok(file) => (file, true, false),
+    let (fd, readable, writable) = match writable {
+      Some(reached) => (reached.fd, true, true),
+      None => match self.reach(node, opened(OFlags::RDONLY)) {
+        Ok(reached) => (reached.fd, true, false),
         // A file the host user can write but not read, such as one with
         // mode 0o200 or one just created with mode 0, is held write-only,
         // so an open for writing works as it does on the host.
-        Err(error) if self.writable => match self
-          .root
-          .open_with(relative, OpenOptions::new().write(true))
-        {
-          Ok(file) => (file, false, true),
-          Err(_) => return Err(io(&path, &error)),
+        Err(error) if self.writable => match self.reach(node, opened(OFlags::WRONLY)) {
+          Ok(reached) => (reached.fd, false, true),
+          Err(_) => return Err(error),
         },
-        Err(error) => return Err(io(&path, &error)),
+        Err(error) => return Err(error),
       },
     };
-    self.keep(node, file, readable, writable, 1)
+    self.keep(node, File::from(fd), readable, writable, 1)
   }
 
   /// Puts `file` in the held map for `node` with `opens` opens, unless an
@@ -423,7 +790,7 @@ impl HostDir {
   fn keep(
     &self,
     node: NodeId,
-    file: cap_std::fs::File,
+    file: File,
     readable: bool,
     writable: bool,
     opens: usize,
@@ -458,17 +825,9 @@ impl HostDir {
     Ok(())
   }
 
-  fn held(&self) -> MutexGuard<'_, Held> {
-    lock(&self.held)
-  }
-
   /// The host file held for `node`, if there is one that can do the job,
   /// marked as just used. The caller locks it after the map is unlocked.
-  fn held_file(
-    &self,
-    node: NodeId,
-    writing: bool,
-  ) -> Option<Arc<Mutex<cap_std::fs::File>>> {
+  fn held_file(&self, node: NodeId, writing: bool) -> Option<Arc<Mutex<File>>> {
     let mut held = self.held();
     let clock = held.tick();
     let handle = held.handles.get_mut(&node)?;
@@ -479,77 +838,146 @@ impl HostDir {
     Some(Arc::clone(&handle.file))
   }
 
-  /// A host I/O error on a node, mapped the same way whether the node's file
-  /// was held or reached by path. A node with no path is named by its id.
-  fn fault(&self, node: NodeId, error: &std::io::Error) -> SysError {
-    match self.path(node) {
-      Ok(path) => io(&path, error),
-      Err(_) => io(Path::new(&format!("node {node}")), error),
-    }
+  /// The host file held for `node`, whatever it was opened for.
+  fn held_any(&self, node: NodeId) -> Option<Arc<Mutex<File>>> {
+    let held = self.held();
+    held
+      .handles
+      .get(&node)
+      .map(|handle| Arc::clone(&handle.file))
   }
 
-  fn metadata(&self, node: NodeId) -> SysResult<cap_std::fs::Metadata> {
-    match self.path(node) {
-      Ok(path) => self
-        .root
-        .symlink_metadata(Self::relative(&path))
-        .map_err(|error| io(&path, &error)),
-      Err(error) => match self.held_file(node, false) {
-        Some(file) => lock(&file)
-          .metadata()
-          .map_err(|error| self.fault(node, &error)),
-        None => Err(error),
-      },
-    }
-  }
-
-  fn child(&self, dir: NodeId, name: &str) -> SysResult<PathBuf> {
-    self.writes()?;
-    Ok(self.path(dir)?.join(name))
-  }
-
-  fn writes(&self) -> SysResult<()> {
-    if self.writable {
-      Ok(())
-    } else {
-      Err(SysError::read_only("host directory"))
-    }
-  }
-
-  fn file(&self, path: &Path) -> SysResult<cap_std::fs::File> {
-    self
-      .root
-      .open_with(Self::relative(path), OpenOptions::new().write(true))
-      .map_err(|error| io(path, &error))
-  }
-
-  /// Sets the permission bits and nothing else: the setuid, setgid and sticky
-  /// bits of a guest's mode don't reach the host, where a guest-made setuid
-  /// file would run as the host user.
-  fn chmod(&self, path: &Path, mode: u32) -> SysResult<()> {
-    #[cfg(unix)]
+  /// Sets the permission bits of `name` in `dir`, which must still be the
+  /// file `key`, without following it if it's a symlink.
+  fn set_mode(
+    dir: BorrowedFd<'_>,
+    name: &str,
+    key: Key,
+    mode: u32,
+    path: &Path,
+  ) -> SysResult<()> {
+    let fault = |error| host(path, error);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-      use cap_std::fs::PermissionsExt;
-      self
-        .root
-        .set_permissions(
-          Self::relative(path),
-          cap_std::fs::Permissions::from_mode(mode & 0o777),
-        )
-        .map_err(|error| io(path, &error))
+      // Linux can't change a mode through a path-only descriptor, or without
+      // following a symlink, so it goes through the descriptor's own entry in
+      // /proc, which names exactly this file.
+      use std::os::fd::AsRawFd;
+      let fd = rustix::fs::openat(
+        dir,
+        name,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+      )
+      .map_err(fault)?;
+      let stat = rustix::fs::fstat(&fd).map_err(fault)?;
+      if Key::of(&stat) != key {
+        return Err(moved(path));
+      }
+      if file_type(&stat) == FileType::Symlink {
+        return Err(SysError::unsupported("changing a symlink's mode"));
+      }
+      rustix::fs::chmodat(
+        rustix::fs::CWD,
+        format!("/proc/self/fd/{}", fd.as_raw_fd()),
+        perms(mode),
+        AtFlags::empty(),
+      )
+      .map_err(fault)
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
-      let _ = (path, mode);
-      Ok(())
+      if let Ok(fd) = rustix::fs::openat(dir, name, opened(OFlags::RDONLY), Mode::empty())
+      {
+        if Key::of(&rustix::fs::fstat(&fd).map_err(fault)?) != key {
+          return Err(moved(path));
+        }
+        return rustix::fs::fchmod(&fd, perms(mode)).map_err(fault);
+      }
+      // A file the host user can't read, or a symlink, changed where it is.
+      let stat =
+        rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(fault)?;
+      if Key::of(&stat) != key {
+        return Err(moved(path));
+      }
+      rustix::fs::chmodat(dir, name, perms(mode), AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(fault)
     }
   }
 
-  fn is_directory(&self, path: &Path) -> bool {
-    self
-      .root
-      .symlink_metadata(Self::relative(path))
-      .is_ok_and(|metadata| metadata.is_dir())
+  /// Fails with `EACCES` if putting `name` in `dir`, `from` directories
+  /// below the root, `to` directories below it instead would leave a
+  /// symlink, `name` itself or one anywhere under it, pointing out of the
+  /// mount. A link's leading `..` components are judged from the directory it
+  /// sits in, so a move to a shallower directory is checked link by link; a
+  /// link that already pointed outside, as a host tool may have made it, is
+  /// left alone. Nothing on the way is followed.
+  fn moves_links_inside(
+    dir: BorrowedFd<'_>,
+    name: &str,
+    (from, to): (usize, usize),
+    path: &Path,
+  ) -> SysResult<()> {
+    if to >= from {
+      return Ok(());
+    }
+    let shallower = from - to;
+    let fault = |error| host(path, error);
+    let origin = Rc::new(dir.try_clone_to_owned().map_err(|error| io(path, &error))?);
+    let mut pending = vec![(origin, name.as_bytes().to_vec(), from)];
+    while let Some((parent, name, depth)) = pending.pop() {
+      let name = OsStr::from_bytes(&name);
+      let stat =
+        rustix::fs::statat(&*parent, name, AtFlags::SYMLINK_NOFOLLOW).map_err(fault)?;
+      match file_type(&stat) {
+        FileType::Symlink => {
+          let link = rustix::fs::readlinkat(&*parent, name, Vec::new()).map_err(fault)?;
+          let link = Path::new(OsStr::from_bytes(link.as_bytes()));
+          if stays_inside(link, depth) && !stays_inside(link, depth - shallower) {
+            return Err(leaves(&path.join(name), link));
+          }
+        }
+        FileType::Directory => {
+          let sub = Rc::new(
+            rustix::fs::openat(&*parent, name, through(), Mode::empty())
+              .map_err(fault)?,
+          );
+          for (entry, _) in entries(sub.as_fd()).map_err(fault)? {
+            pending.push((Rc::clone(&sub), entry, depth + 1));
+          }
+        }
+        _ => {}
+      }
+    }
+    Ok(())
+  }
+
+  fn lookup_in(&self, dir: NodeId, name: &str) -> SysResult<NodeId> {
+    let name = entry(name)?;
+    let dir_fd = self.directory(dir)?;
+    let path = dir_fd.path.join(name);
+    let stat = rustix::fs::statat(&dir_fd.fd, name, AtFlags::SYMLINK_NOFOLLOW)
+      .map_err(|error| host(&path, error))?;
+    Ok(self.table().found(dir, name, Key::of(&stat)))
+  }
+
+  fn parent_of(&self, dir: NodeId) -> SysResult<Option<(NodeId, String)>> {
+    let table = self.table();
+    let entry = table.nodes.get(&dir).ok_or_else(|| stale(dir))?;
+    if dir == ROOT {
+      return Ok(None);
+    }
+    Ok(Some((entry.parent, entry.name.clone())))
+  }
+
+  fn stat(&self, node: NodeId) -> SysResult<Metadata> {
+    // A held file is the node's own, even after its last name is gone.
+    if let Some(file) = self.held_any(node) {
+      let stat = rustix::fs::fstat(&*lock(&file))
+        .map_err(|error| host(&self.named(node), error))?;
+      return Ok(metadata(&stat));
+    }
+    Ok(metadata(&self.place(node)?.stat))
   }
 
   fn create_node(
@@ -560,229 +988,124 @@ impl HostDir {
     mode: u32,
     exclusive: bool,
   ) -> SysResult<NodeId> {
-    let path = self.child(dir, name)?;
-    self.unaliased(&path)?;
-    let relative = Self::relative(&path);
+    self.writes()?;
+    let name = entry(name)?;
+    let at = self.directory(dir)?;
+    let path = at.path.join(name);
+    let fault = |error| host(&path, error);
+    let existing = || -> SysResult<Stat> {
+      rustix::fs::statat(&at.fd, name, AtFlags::SYMLINK_NOFOLLOW).map_err(fault)
+    };
     match kind {
       Kind::File => {
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create_new(true);
-        #[cfg(unix)]
-        {
-          use cap_std::fs::OpenOptionsExt;
-          options.mode(mode & 0o777);
-        }
-        let file = match self.root.open_with(relative, &options) {
-          Ok(file) => file,
-          Err(error)
-            if !exclusive && error.kind() == std::io::ErrorKind::AlreadyExists =>
-          {
-            let metadata = self
-              .root
-              .symlink_metadata(relative)
-              .map_err(|error| io(&path, &error))?;
-            if metadata.is_dir() {
-              return Err(SysError::is_directory(path.display()));
+        let flags = opened(OFlags::RDWR | OFlags::CREATE | OFlags::EXCL);
+        match rustix::fs::openat(&at.fd, name, flags, perms(mode)) {
+          Ok(fd) => {
+            // The mode as asked for, not as the host's umask left it.
+            rustix::fs::fchmod(&fd, perms(mode)).map_err(fault)?;
+            let stat = rustix::fs::fstat(&fd).map_err(fault)?;
+            let node = self.table().found(dir, name, Key::of(&stat));
+            if mode & 0o600 != 0o600 {
+              // Its creator can still use it, as on the host.
+              let _ = self.keep(node, File::from(fd), true, true, 0);
             }
-            if metadata.is_symlink() {
-              return Err(SysError::new(
+            Ok(node)
+          }
+          Err(HostErrno::EXIST) if !exclusive => {
+            let stat = existing()?;
+            match file_type(&stat) {
+              FileType::Directory => Err(SysError::is_directory(path.display())),
+              FileType::Symlink => Err(SysError::new(
                 Errno::Eloop,
                 format!("{}: is a symbolic link", path.display()),
-              ));
+              )),
+              _ => Ok(self.table().found(dir, name, Key::of(&stat))),
             }
-            return Ok(self.table().id(path));
           }
-          Err(error) => return Err(io(&path, &error)),
-        };
-        #[cfg(unix)]
-        {
-          use cap_std::fs::PermissionsExt;
-          file
-            .set_permissions(cap_std::fs::Permissions::from_mode(mode & 0o777))
-            .map_err(|error| io(&path, &error))?;
-        }
-        if mode & 0o600 != 0o600 {
-          let node = self.table().id(path);
-          let _ = self.keep(node, file, true, true, 0);
-          return Ok(node);
+          Err(error) => Err(fault(error)),
         }
       }
-      Kind::Directory => match self.root.create_dir(relative) {
-        Ok(()) => self.chmod(&path, mode)?,
-        Err(error)
-          if error.kind() == std::io::ErrorKind::AlreadyExists
-            && !exclusive
-            && self.is_directory(&path) => {}
-        Err(error) => return Err(io(&path, &error)),
+      Kind::Directory => match rustix::fs::mkdirat(&at.fd, name, perms(mode)) {
+        Ok(()) => {
+          let stat = existing()?;
+          Self::set_mode(at.fd.as_fd(), name, Key::of(&stat), mode, &path)?;
+          Ok(self.table().found(dir, name, Key::of(&stat)))
+        }
+        Err(HostErrno::EXIST) if !exclusive => {
+          let stat = existing()?;
+          if file_type(&stat) != FileType::Directory {
+            return Err(SysError::exists(path.display()));
+          }
+          Ok(self.table().found(dir, name, Key::of(&stat)))
+        }
+        Err(error) => Err(fault(error)),
       },
-      other => {
-        return Err(SysError::unsupported(format_args!(
-          "creating a {other:?} in a host directory"
-        )));
-      }
+      other => Err(SysError::unsupported(format_args!(
+        "creating a {other:?} in a host directory"
+      ))),
     }
-    Ok(self.table().id(path))
-  }
-
-  fn table(&self) -> MutexGuard<'_, Table> {
-    lock(&self.table)
-  }
-
-  fn path(&self, node: NodeId) -> SysResult<PathBuf> {
-    self
-      .table()
-      .by_id
-      .get(&node)
-      .cloned()
-      .ok_or_else(|| stale(node))
-  }
-
-  fn relative(path: &Path) -> &Path {
-    if path.as_os_str().is_empty() {
-      Path::new(".")
-    } else {
-      path
-    }
-  }
-}
-
-impl HostDir {
-  /// Whether `path`'s last component is on the host as spelled. The kernel
-  /// matches mount points and names by their exact bytes, so a name the host
-  /// matches under another spelling must not reach the entry: it would get
-  /// past a mount that hides it, and record a second path for one node.
-  fn spelling(&self, path: &Path) -> SysResult<Spelling> {
-    match self.root.symlink_metadata(Self::relative(path)) {
-      Ok(_) => {}
-      Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-        return Ok(Spelling::Missing);
-      }
-      Err(error) => return Err(io(path, &error)),
-    }
-    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-      return Ok(Spelling::Exact);
-    };
-    if !self.folds {
-      return Ok(Spelling::Exact);
-    }
-    let entries = self
-      .root
-      .read_dir(Self::relative(parent))
-      .map_err(|error| io(parent, &error))?;
-    for entry in entries {
-      let entry = entry.map_err(|error| io(parent, &error))?;
-      if entry.file_name() == name {
-        return Ok(Spelling::Exact);
-      }
-    }
-    Ok(Spelling::Other)
-  }
-
-  /// Fails with `ENOENT` unless `path` is on the host as spelled.
-  fn exact(&self, path: &Path) -> SysResult<()> {
-    match self.spelling(path)? {
-      Spelling::Exact => Ok(()),
-      Spelling::Missing | Spelling::Other => Err(SysError::not_found(path.display())),
-    }
-  }
-
-  /// Fails with `EEXIST` if the host holds `path` under another spelling,
-  /// where making it would reach that entry instead.
-  fn unaliased(&self, path: &Path) -> SysResult<()> {
-    match self.spelling(path)? {
-      Spelling::Other => Err(respelled(path)),
-      Spelling::Missing | Spelling::Exact => Ok(()),
-    }
-  }
-
-  fn lookup_in(&self, dir: NodeId, name: &str) -> SysResult<NodeId> {
-    let path = self.path(dir)?.join(name);
-    self.exact(&path)?;
-    Ok(self.table().id(path))
-  }
-
-  fn parent_of(&self, dir: NodeId) -> SysResult<Option<(NodeId, String)>> {
-    let path = self.path(dir)?;
-    let Some(parent) = path.parent() else {
-      return Ok(None);
-    };
-    let name = path
-      .file_name()
-      .map(|name| name.to_string_lossy().into_owned())
-      .unwrap_or_default();
-    Ok(Some((self.table().id(parent.to_path_buf()), name)))
-  }
-
-  fn stat(&self, node: NodeId) -> SysResult<Metadata> {
-    let metadata = self.metadata(node)?;
-    let modified = metadata
-      .modified()
-      .map_err(|error| self.fault(node, &error))?;
-    let modified = timestamp(modified);
-    Ok(Metadata {
-      kind: kind_of(metadata.file_type()),
-      size: metadata.len(),
-      mode: mode_of(&metadata),
-      ino: inode(&metadata, node),
-      dev: 0,
-      nlink: links(&metadata),
-      uid: OWNER,
-      gid: OWNER,
-      modified,
-      changed: modified,
-      accessed: metadata.accessed().ok().map(timestamp),
-      version: None,
-    })
   }
 
   fn symlink_at(&self, dir: NodeId, name: &str, target: &str) -> SysResult<NodeId> {
-    let path = self.child(dir, name)?;
-    self.unaliased(&path)?;
-    #[cfg(unix)]
-    {
-      // The link sits in `path`'s parent, so a target that climbs out of the
-      // mount would make the host's own tools follow it out of the directory.
-      if !stays_inside(Path::new(target), self.depth(parent(&path))?) {
-        return Err(leaves(&path, Path::new(target)));
-      }
-      self
-        .root
-        .symlink(target, Self::relative(&path))
-        .map_err(|error| io(&path, &error))?;
-      Ok(self.table().id(path))
+    self.writes()?;
+    let name = entry(name)?;
+    let _shape = self.shape.read().unwrap_or_else(PoisonError::into_inner);
+    let at = self.directory(dir)?;
+    let path = at.path.join(name);
+    // The link sits in `at`, so a target that climbs out of the mount would
+    // make the host's own tools follow it out of the directory.
+    if !stays_inside(Path::new(target), at.depth) {
+      return Err(leaves(&path, Path::new(target)));
     }
-    #[cfg(not(unix))]
-    {
-      let _ = (path, target);
-      Err(SysError::unsupported("symlinks in a host directory"))
+    #[cfg(test)]
+    if let Some(judged) = lock(&self.judged).take() {
+      judged();
     }
+    let fault = |error| host(&path, error);
+    rustix::fs::symlinkat(target, &at.fd, name).map_err(fault)?;
+    let stat =
+      rustix::fs::statat(&at.fd, name, AtFlags::SYMLINK_NOFOLLOW).map_err(fault)?;
+    Ok(self.table().found(dir, name, Key::of(&stat)))
   }
 
   fn read_link(&self, node: NodeId) -> SysResult<String> {
-    let path = self.path(node)?;
-    let target = self
-      .root
-      .read_link(Self::relative(&path))
-      .map_err(|error| io(&path, &error))?;
-    Ok(target.to_string_lossy().into_owned())
+    let place = self.place(node)?;
+    if file_type(&place.stat) != FileType::Symlink {
+      return Err(SysError::invalid(format!(
+        "{}: not a symbolic link",
+        place.path.display()
+      )));
+    }
+    let target = rustix::fs::readlinkat(&place.dir, place.name.as_str(), Vec::new())
+      .map_err(|error| host(&place.path, error))?;
+    Ok(String::from_utf8_lossy(target.as_bytes()).into_owned())
   }
 
   fn link_node(&self, node: NodeId, dir: NodeId, name: &str) -> SysResult<()> {
-    let source = self.path(node)?;
-    let path = self.child(dir, name)?;
-    self.unaliased(&path)?;
-    if self
-      .root
-      .symlink_metadata(Self::relative(&source))
-      .is_ok_and(|metadata| metadata.is_symlink())
-    {
-      self.moves_links_inside(&source, &path)?;
+    self.writes()?;
+    let name = entry(name)?;
+    let _shape = self.shape.read().unwrap_or_else(PoisonError::into_inner);
+    let source = self.place(node)?;
+    let at = self.directory(dir)?;
+    let path = at.path.join(name);
+    if file_type(&source.stat) == FileType::Symlink {
+      let from = source.path.components().count().saturating_sub(1);
+      Self::moves_links_inside(
+        source.dir.as_fd(),
+        &source.name,
+        (from, at.depth),
+        &source.path,
+      )?;
     }
-    self
-      .root
-      .hard_link(Self::relative(&source), &self.root, Self::relative(&path))
-      .map_err(|error| io(&path, &error))?;
-    self.table().id(path);
+    rustix::fs::linkat(
+      &source.dir,
+      source.name.as_str(),
+      &at.fd,
+      name,
+      AtFlags::empty(),
+    )
+    .map_err(|error| host(&path, error))?;
+    self.table().found(dir, name, Key::of(&source.stat));
     Ok(())
   }
 
@@ -791,12 +1114,8 @@ impl HostDir {
       return read_range(&mut lock(&file), offset, len)
         .map_err(|error| self.fault(node, &error));
     }
-    let path = self.path(node)?;
-    let mut file = self
-      .root
-      .open(Self::relative(&path))
-      .map_err(|error| io(&path, &error))?;
-    read_range(&mut file, offset, len).map_err(|error| io(&path, &error))
+    let mut file = self.file(node, false)?;
+    read_range(&mut file, offset, len).map_err(|error| self.fault(node, &error))
   }
 
   fn write_at(&self, node: NodeId, offset: u64, data: &[u8]) -> SysResult<u64> {
@@ -808,13 +1127,12 @@ impl HostDir {
       return write_range(&mut lock(&file), offset, data)
         .map_err(|error| self.fault(node, &error));
     }
-    let path = self.path(node)?;
-    let mut file = self.file(&path)?;
-    write_range(&mut file, offset, data).map_err(|error| io(&path, &error))
+    let mut file = self.file(node, true)?;
+    write_range(&mut file, offset, data).map_err(|error| self.fault(node, &error))
   }
 
   fn append_to(&self, node: NodeId, data: &[u8]) -> SysResult<u64> {
-    let at_end = |file: &mut cap_std::fs::File| append_range(file, data);
+    let at_end = |file: &mut File| append_range(file, data);
     self.writes()?;
     // The map stays locked across the seek and the write, so appends through
     // this filesystem don't interleave. This is the one place it's held over
@@ -827,75 +1145,84 @@ impl HostDir {
       handle.used = clock;
       return at_end(&mut lock(&handle.file)).map_err(|error| self.fault(node, &error));
     }
-    let path = self.path(node)?;
-    at_end(&mut self.file(&path)?).map_err(|error| io(&path, &error))
+    at_end(&mut self.file(node, true)?).map_err(|error| self.fault(node, &error))
   }
 
   fn set_attr(&self, node: NodeId, attr: &Attr) -> SysResult<()> {
     self.writes()?;
-    let path = self.path(node)?;
+    let place = self.place(node)?;
+    let fault = |error| host(&place.path, error);
     // Checked before anything changes, times included, so a refused truncate
     // leaves the file as it was.
     if let Some(size) = attr.size {
       span(0, size).map_err(|error| {
         SysError::new(
           error.errno,
-          format!("{}: {}", path.display(), error.message),
+          format!("{}: {}", place.path.display(), error.message),
         )
       })?;
     }
-    let (atime, mtime) = (system_time(attr.atime), system_time(attr.mtime));
-    if atime.is_some() || mtime.is_some() {
-      use fs_set_times::SetTimes;
-      // A read-only open, for directories too: on Linux `open_dir` gives an
-      // `O_PATH` descriptor, which can't set times (`EBADF`).
-      self
-        .root
-        .open(Self::relative(&path))
-        .and_then(|file| file.set_times(atime, mtime))
-        .map_err(|error| io(&path, &error))?;
+    if attr.atime.is_some() || attr.mtime.is_some() {
+      let times = Timestamps {
+        last_access: timespec(attr.atime),
+        last_modification: timespec(attr.mtime),
+      };
+      rustix::fs::utimensat(
+        &place.dir,
+        place.name.as_str(),
+        &times,
+        AtFlags::SYMLINK_NOFOLLOW,
+      )
+      .map_err(fault)?;
     }
     if let Some(size) = attr.size {
-      self
-        .file(&path)?
-        .set_len(size)
-        .map_err(|error| io(&path, &error))?;
+      if let Some(file) = self.held_file(node, true) {
+        lock(&file)
+          .set_len(size)
+          .map_err(|error| self.fault(node, &error))?;
+      } else {
+        let reached = self.reach(node, opened(OFlags::WRONLY))?;
+        rustix::fs::ftruncate(&reached.fd, size).map_err(fault)?;
+      }
     }
     if let Some(mode) = attr.mode {
-      self.chmod(&path, mode)?;
+      Self::set_mode(
+        place.dir.as_fd(),
+        &place.name,
+        Key::of(&place.stat),
+        mode,
+        &place.path,
+      )?;
     }
     Ok(())
   }
 
   fn list(&self, dir: NodeId, cursor: Option<&str>, limit: u32) -> SysResult<Page> {
-    let path = self.path(dir)?;
-    let mut entries = Vec::new();
-    for entry in self
-      .root
-      .read_dir(Self::relative(&path))
-      .map_err(|error| io(&path, &error))?
-    {
-      let entry = entry.map_err(|error| io(&path, &error))?;
-      let name = entry.file_name().into_string().map_err(|_| {
+    let at = self.directory(dir)?;
+    let fault = |error| host(&at.path, error);
+    let mut listed = Vec::new();
+    for (name, kind) in entries(at.fd.as_fd()).map_err(fault)? {
+      let kind =
+        listed_kind(at.fd.as_fd(), OsStr::from_bytes(&name), kind).map_err(fault)?;
+      let name = String::from_utf8(name).map_err(|_| {
         SysError::invalid(format!(
           "{}: directory entry name isn't UTF-8",
-          Self::relative(&path).display()
+          at.path.display()
         ))
       })?;
       if cursor.is_some_and(|cursor| name.as_str() <= cursor) {
         continue;
       }
-      let kind = entry
-        .file_type()
-        .map(kind_of)
-        .map_err(|error| io(&path, &error))?;
-      entries.push(DirEntry { name, kind });
+      listed.push(DirEntry {
+        name,
+        kind: kind_of(kind),
+      });
     }
-    entries.sort_by(|left, right| left.name.cmp(&right.name));
+    listed.sort_by(|left, right| left.name.cmp(&right.name));
     let limit = limit.max(1) as usize;
-    let next = (entries.len() > limit).then(|| entries[limit - 1].name.clone());
-    entries.truncate(limit);
-    Ok((entries, next))
+    let next = (listed.len() > limit).then(|| listed[limit - 1].name.clone());
+    listed.truncate(limit);
+    Ok((listed, next))
   }
 
   fn rename_node(
@@ -904,19 +1231,58 @@ impl HostDir {
     (to_dir, to): (NodeId, &str),
     mode: RenameMode,
   ) -> SysResult<()> {
-    let source = self.child(from_dir, from)?;
-    let target = self.child(to_dir, to)?;
-    self.exact(&source)?;
-    if self.spelling(&target)? == Spelling::Other
-      && !self.renames_in_place(&source, &target)
-    {
-      return Err(respelled(&target));
-    }
-    match mode {
-      RenameMode::Replace => {}
+    self.writes()?;
+    let (from, to) = (entry(from)?, entry(to)?);
+    let _shape = self.shape.write().unwrap_or_else(PoisonError::into_inner);
+    let source = self.directory(from_dir)?;
+    let target = self.directory(to_dir)?;
+    let (from_path, to_path) = (source.path.join(from), target.path.join(to));
+    let moving = rustix::fs::statat(&source.fd, from, AtFlags::SYMLINK_NOFOLLOW)
+      .map_err(|error| host(&from_path, error))?;
+    let replaced = match rustix::fs::statat(&target.fd, to, AtFlags::SYMLINK_NOFOLLOW) {
+      Ok(stat) => Some(stat),
+      Err(HostErrno::NOENT) => None,
+      Err(error) => return Err(host(&to_path, error)),
+    };
+    let key = Key::of(&moving);
+    // Two names for one file: the host leaves both, or, for one name the
+    // host matches under another spelling, respells it.
+    let same = replaced.as_ref().is_some_and(|stat| Key::of(stat) == key);
+    let renamed = match mode {
+      RenameMode::Replace => {
+        if !same {
+          Self::moves_links_inside(
+            source.fd.as_fd(),
+            from,
+            (source.depth, target.depth),
+            &from_path,
+          )?;
+        }
+        rustix::fs::renameat(&source.fd, from, &target.fd, to)
+      }
       RenameMode::NoReplace => {
-        if self.root.symlink_metadata(Self::relative(&target)).is_ok() {
-          return Err(SysError::exists(target.display()));
+        if replaced.is_some() {
+          return Err(SysError::exists(to_path.display()));
+        }
+        Self::moves_links_inside(
+          source.fd.as_fd(),
+          from,
+          (source.depth, target.depth),
+          &from_path,
+        )?;
+        match rustix::fs::renameat_with(
+          &source.fd,
+          from,
+          &target.fd,
+          to,
+          RenameFlags::NOREPLACE,
+        ) {
+          // A host filesystem without an atomic no-replace rename: nothing
+          // was there a moment ago, and this mount's renames are serialized.
+          Err(HostErrno::INVAL | HostErrno::NOSYS | HostErrno::NOTSUP) => {
+            rustix::fs::renameat(&source.fd, from, &target.fd, to)
+          }
+          done => done,
         }
       }
       RenameMode::Exchange => {
@@ -924,114 +1290,43 @@ impl HostDir {
           "exchanging names in a host directory",
         ));
       }
-    }
-    self.moves_links_inside(&source, &target)?;
-    self
-      .root
-      .rename(Self::relative(&source), &self.root, Self::relative(&target))
-      .map_err(|error| io(&target, &error))?;
-    self.table().rename(&source, &target);
-    Ok(())
-  }
-
-  /// How many directories below the root `dir` really is, following the
-  /// symlinks on the way as the host does. A node's recorded path can run
-  /// through a symlink, or be stale after the host changed under it, so its
-  /// own length says nothing about where the host puts it.
-  fn depth(&self, dir: &Path) -> SysResult<usize> {
-    let real = self
-      .root
-      .canonicalize(Self::relative(dir))
-      .map_err(|error| io(dir, &error))?;
-    Ok(
-      real
-        .components()
-        .filter(|component| matches!(component, Component::Normal(_)))
-        .count(),
-    )
-  }
-
-  /// Fails with `EACCES` if putting `source` at `target` would leave a
-  /// symlink, `source` itself or one anywhere under it, pointing out of the
-  /// mount. A link's leading `..` components are judged from the directory it
-  /// sits in, so a move to a shallower directory is checked link by link; a
-  /// link that already pointed outside, as a host tool may have made it, is
-  /// left alone.
-  fn moves_links_inside(&self, source: &Path, target: &Path) -> SysResult<()> {
-    if !cfg!(unix) {
-      return Ok(());
-    }
-    let from = self.depth(parent(source))?;
-    let to = self.depth(parent(target))?;
-    if to >= from {
-      return Ok(());
-    }
-    let mut pending = vec![(source.to_path_buf(), from)];
-    while let Some((path, depth)) = pending.pop() {
-      let relative = Self::relative(&path);
-      let metadata = self
-        .root
-        .symlink_metadata(relative)
-        .map_err(|error| io(&path, &error))?;
-      if metadata.is_symlink() {
-        let link = self
-          .root
-          .read_link_contents(relative)
-          .map_err(|error| io(&path, &error))?;
-        if stays_inside(&link, depth) && !stays_inside(&link, depth + to - from) {
-          return Err(leaves(&path, &link));
-        }
-      } else if metadata.is_dir() {
-        for entry in self
-          .root
-          .read_dir(relative)
-          .map_err(|error| io(&path, &error))?
-        {
-          let entry = entry.map_err(|error| io(&path, &error))?;
-          pending.push((path.join(entry.file_name()), depth + 1));
-        }
-      }
-    }
-    Ok(())
-  }
-
-  /// Whether renaming `source` to `target` only respells it, as a rename
-  /// from `notes` to `Notes` does on a host that folds case.
-  fn renames_in_place(&self, source: &Path, target: &Path) -> bool {
-    #[cfg(unix)]
+    };
+    renamed.map_err(|error| host(&to_path, error))?;
+    let mut table = self.table();
+    if let Some(replaced) = replaced
+      && !same
     {
-      use cap_std::fs::MetadataExt;
-      match (
-        self.root.symlink_metadata(Self::relative(source)),
-        self.root.symlink_metadata(Self::relative(target)),
-      ) {
-        (Ok(from), Ok(to)) => from.dev() == to.dev() && from.ino() == to.ino(),
-        _ => false,
-      }
+      table.forget(
+        Key::of(&replaced),
+        file_type(&replaced) == FileType::Directory,
+      );
     }
-    #[cfg(not(unix))]
-    {
-      let _ = (source, target);
-      false
-    }
+    table.found(to_dir, to, key);
+    Ok(())
   }
 
   fn unlink_node(&self, dir: NodeId, name: &str, kind: RemoveKind) -> SysResult<()> {
-    let path = self.child(dir, name)?;
-    self.exact(&path)?;
-    let relative = Self::relative(&path);
-    let directory = self.is_directory(&path);
-    let removed = match (kind, directory) {
+    self.writes()?;
+    let name = entry(name)?;
+    let at = self.directory(dir)?;
+    let path = at.path.join(name);
+    let fault = |error| host(&path, error);
+    let stat =
+      rustix::fs::statat(&at.fd, name, AtFlags::SYMLINK_NOFOLLOW).map_err(fault)?;
+    let directory = file_type(&stat) == FileType::Directory;
+    match (kind, directory) {
       (RemoveKind::File, true) => return Err(SysError::is_directory(path.display())),
       (RemoveKind::EmptyDir, false) => {
         return Err(SysError::not_directory(path.display()));
       }
-      (RemoveKind::Recursive, true) => self.root.remove_dir_all(relative),
-      (RemoveKind::EmptyDir, true) => self.root.remove_dir(relative),
-      (_, false) => self.root.remove_file(relative),
-    };
-    removed.map_err(|error| io(&path, &error))?;
-    self.table().forget(&path);
+      (RemoveKind::Recursive, true) => remove_tree(at.fd.as_fd(), OsStr::new(name)),
+      (RemoveKind::EmptyDir, true) => {
+        rustix::fs::unlinkat(&at.fd, name, AtFlags::REMOVEDIR)
+      }
+      (_, false) => rustix::fs::unlinkat(&at.fd, name, AtFlags::empty()),
+    }
+    .map_err(fault)?;
+    self.table().forget(Key::of(&stat), directory);
     Ok(())
   }
 }
@@ -1052,7 +1347,7 @@ impl FileSystem for HostDir {
   fn features(&self) -> MountFeatures {
     MountFeatures {
       case_sensitive: self.case_sensitive,
-      hardlinks: self.writable && cfg!(unix),
+      hardlinks: self.writable,
       exclusive_create: if self.writable {
         LockScope::Global
       } else {
@@ -1060,10 +1355,6 @@ impl FileSystem for HostDir {
       },
       ..MountFeatures::default()
     }
-  }
-
-  fn folds_names(&self) -> bool {
-    self.folds
   }
 
   fn root(&self) -> NodeId {
@@ -1181,7 +1472,6 @@ mod tests {
     nodes
   }
 
-  #[cfg(unix)]
   fn host_mode(path: &Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path)
@@ -1191,7 +1481,6 @@ mod tests {
       & 0o7777
   }
 
-  #[cfg(unix)]
   #[test]
   fn setuid_setgid_and_sticky_bits_stay_off_the_host() {
     let (dir, fs) = mount();
@@ -1238,7 +1527,6 @@ mod tests {
     assert!(!stays_inside(Path::new("a/../x"), 5));
   }
 
-  #[cfg(unix)]
   #[test]
   fn a_symlink_climbing_above_the_root_is_refused() {
     let (dir, fs) = mount();
@@ -1557,7 +1845,7 @@ mod tests {
   }
 
   #[test]
-  fn times_come_from_the_host_and_a_missing_atime_is_none() {
+  fn times_come_from_the_host_and_one_before_1970_is_the_epoch() {
     let (_dir, fs) = mount();
     let root = fs.root();
     let node = file(&fs, root, "f");
@@ -1565,11 +1853,9 @@ mod tests {
     assert_ne!(attr.modified, Timestamp::default());
     assert!(attr.accessed.is_some_and(|at| at != Timestamp::default()));
 
-    let before = std::time::UNIX_EPOCH - Duration::from_secs(5);
-    assert_eq!(
-      timestamp(cap_std::time::SystemTime::from_std(before)),
-      Timestamp::default()
-    );
+    assert_eq!(stamp(-5, 0), Timestamp::default());
+    assert_eq!(stamp(-1, 999_999_999), Timestamp::default());
+    assert_eq!(stamp(2, 5), Timestamp::from_nanos(2_000_000_005));
   }
 
   #[test]
@@ -1585,7 +1871,7 @@ mod tests {
     assert_eq!(std::fs::metadata(dir.path().join("f")).unwrap().len(), 0);
 
     // A file the host made as large as allowed takes no more, held or not.
-    std::fs::File::options()
+    File::options()
       .write(true)
       .open(dir.path().join("f"))
       .unwrap()
@@ -1628,11 +1914,9 @@ mod tests {
     assert_eq!(error.errno, Errno::Efbig);
     assert!(error.message.contains('f'), "{error}");
     assert_eq!(modified(), before, "the time wasn't set");
-    #[cfg(unix)]
     assert_eq!(host_mode(&dir.path().join("f")), 0o644, "nor the mode");
   }
 
-  #[cfg(unix)]
   #[test]
   fn a_file_that_can_be_written_but_not_read_still_opens_for_writing() {
     use std::os::unix::fs::PermissionsExt;
@@ -1665,6 +1949,65 @@ mod tests {
     assert_eq!(
       std::fs::read(dir.path().join("no-access")).unwrap(),
       b"data"
+    );
+  }
+
+  /// A writable mount over `root/` in a fresh directory that also holds
+  /// `outside`, the file an escaping symlink would reach.
+  fn beside_outside() -> (tempfile::TempDir, PathBuf, HostDir) {
+    let outer = tempfile::tempdir().unwrap();
+    let root = outer.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(outer.path().join("outside"), "outside").unwrap();
+    let fs = HostDir::writable(&root).unwrap();
+    (outer, root, fs)
+  }
+
+  #[test]
+  fn a_rename_waits_while_a_symlink_is_judged_so_it_cannot_carry_the_link_out() {
+    let (_outer, root, fs) = beside_outside();
+    let fs = Arc::new(fs);
+    let top = fs.root();
+    let a = fs
+      .create(top, "A", Kind::Directory, 0o755, true)
+      .wait()
+      .unwrap();
+    let b = fs
+      .create(a, "B", Kind::Directory, 0o755, true)
+      .wait()
+      .unwrap();
+
+    // Between judging `A/B/up -> ../../outside` (inside, two levels down)
+    // and making it, another call moves `A/B` to the root, where the same
+    // link would climb out. The move must wait for the link, and then see
+    // it.
+    let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let renamer = Arc::new(Mutex::new(None));
+    *lock(&fs.judged) = Some(Box::new({
+      let (fs, finished, renamer) =
+        (Arc::clone(&fs), Arc::clone(&finished), Arc::clone(&renamer));
+      move || {
+        let thread = std::thread::spawn(move || {
+          let outcome = fs.rename((a, "B"), (top, "B"), RenameMode::Replace).wait();
+          finished.store(true, std::sync::atomic::Ordering::SeqCst);
+          outcome
+        });
+        *lock(&renamer) = Some(thread);
+        std::thread::sleep(Duration::from_millis(200));
+      }
+    }));
+    fs.symlink(b, "up", "../../outside").wait().unwrap();
+    assert!(
+      !finished.load(std::sync::atomic::Ordering::SeqCst),
+      "the rename ran while the symlink was being made"
+    );
+    let thread = lock(&renamer).take().unwrap();
+    let outcome = thread.join().unwrap();
+    assert_eq!(outcome.unwrap_err().errno, Errno::Eacces);
+    assert!(!root.join("B").exists());
+    assert_eq!(
+      std::fs::read_link(root.join("A/B/up")).unwrap(),
+      Path::new("../../outside")
     );
   }
 }

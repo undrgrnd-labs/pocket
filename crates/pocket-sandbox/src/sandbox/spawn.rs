@@ -103,12 +103,8 @@ impl Inner {
     let futures = {
       let mut pending = lock(&self.pending);
       pending.closed = true;
-      pending.held.clear();
-      pending.holding.clear();
-      let futures = pending.drain();
-      pending.calls.clear();
-      pending.ids.clear();
-      futures
+      pending.timer = None;
+      pending.calls.clear()
     };
     drop(futures);
     self.world.vfs.fs(cwd).forget(cwd.node);

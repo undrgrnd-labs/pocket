@@ -602,7 +602,7 @@ impl Inner {
       });
     }
 
-    let budget = lock(&self.pending).budget.clone();
+    let budget = lock(&self.pending).calls.budget.clone();
     let FetchResponse {
       status,
       headers,
@@ -612,7 +612,7 @@ impl Inner {
     // The network's charge has held the response since it arrived, and
     // goes on holding it as the reply's until the engine takes it.
     if let Some(call) = call {
-      lock(&self.pending).adopt(call, charge);
+      lock(&self.pending).calls.adopt(call, charge);
     }
     Ok(Reply::Response {
       status,

@@ -17,7 +17,7 @@ use std::collections::VecDeque;
 use pocket_abi::{Fd, Kind, Reply, Request, SysError, SysResult, Timestamp};
 use serde::{Deserialize, Serialize};
 
-use crate::Append;
+use crate::{Append, Cursor, Paging};
 
 /// Where a command is in an unwind or a rewind.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -217,7 +217,13 @@ pub(crate) struct WasiState {
   pub(crate) environ: Option<Vec<String>>,
   /// The descriptors in append mode, and how they got there.
   pub(crate) append: Vec<(Fd, Append)>,
-  /// The directory listings an `fd_readdir` is partway through.
+  /// The page of each directory an `fd_readdir` is partway through.
+  #[serde(default)]
+  pub(crate) pages: Vec<(Fd, Paging)>,
+  /// Whole directory listings, `.` and `..` first, as images from before
+  /// `fd_readdir` paged kept them. A restore reads them as pages that
+  /// start past `..` and have nothing after them; nothing writes them now.
+  #[serde(default, skip_serializing)]
   pub(crate) listings: Vec<(Fd, Vec<(String, Kind)>)>,
   /// The replies the unwound import had had.
   pub(crate) journal: Vec<Entry>,
@@ -229,18 +235,19 @@ impl crate::Wasi {
   pub(crate) fn state(&self) -> WasiState {
     let mut append: Vec<_> = self.append.iter().map(|(fd, how)| (*fd, *how)).collect();
     append.sort_unstable_by_key(|(fd, _)| *fd);
-    let mut listings: Vec<_> = self
+    let mut pages: Vec<_> = self
       .listings
       .iter()
-      .map(|(fd, listing)| (*fd, listing.clone()))
+      .map(|(fd, paging)| (*fd, paging.clone()))
       .collect();
-    listings.sort_unstable_by_key(|(fd, _)| *fd);
+    pages.sort_unstable_by_key(|(fd, _)| *fd);
     WasiState {
       preopen: self.preopen,
       args: self.args.clone(),
       environ: self.environ.clone(),
       append,
-      listings,
+      pages,
+      listings: Vec::new(),
       journal: self.checkpoint.journal.clone(),
       wake_at: self.checkpoint.wake_at,
     }
@@ -252,11 +259,53 @@ impl crate::Wasi {
     self.args = state.args;
     self.environ = state.environ;
     self.append = state.append.into_iter().collect();
-    self.listings = state.listings.into_iter().collect();
+    self.listings.clear();
+    let old = state.listings.into_iter().map(|(fd, listing)| {
+      let paging = Paging {
+        entries: listing.into_iter().skip(2).collect(),
+        cursor: Cursor::End,
+        ..Paging::default()
+      };
+      (fd, paging)
+    });
+    for (fd, paging) in old.chain(state.pages) {
+      self.keep_paging(fd, paging);
+    }
     self.checkpoint.journal = state.journal;
     self.checkpoint.replay.clear();
     self.checkpoint.pending = None;
     self.checkpoint.wake_at = state.wake_at;
     self.checkpoint.phase = Phase::Unwound;
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use pocket_abi::Kind;
+
+  use super::WasiState;
+  use crate::{Cursor, Wasi};
+
+  #[test]
+  fn an_image_from_before_paging_restores_its_listings_as_pages() {
+    let old = r#"{
+      "preopen": 3, "args": null, "environ": null, "append": [],
+      "listings": [[5, [[".", "directory"], ["..", "directory"], ["a", "file"]]]],
+      "journal": [], "wakeAt": null
+    }"#;
+    let state: WasiState = serde_json::from_str(old).expect("an old state");
+    let mut wasi = Wasi::detached();
+    wasi.restore(state);
+    let paging = &wasi.listings[&5];
+    assert_eq!(paging.at, 2);
+    assert_eq!(paging.entries, [("a".to_owned(), Kind::File)]);
+    assert_eq!(paging.cursor, Cursor::End);
+
+    // And it saves them as pages, which read back the same.
+    let saved = serde_json::to_string(&wasi.state()).expect("encodes");
+    assert!(!saved.contains("listings"), "{saved}");
+    let mut again = Wasi::detached();
+    again.restore(serde_json::from_str(&saved).expect("a new state"));
+    assert_eq!(again.listings, wasi.listings);
   }
 }

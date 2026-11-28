@@ -363,7 +363,10 @@ pub fn decode_request<T: serde::de::DeserializeOwned>(
   )
 }
 
-/// Decodes a request from guest memory read through `read`.
+/// Decodes a request from guest memory read through `read`. A header longer
+/// than [`MAX_HEADER`](crate::buffers::MAX_HEADER) is refused with `EINVAL`
+/// before it's read, as is one that nests too deep (see
+/// [`decode_guest`](crate::buffers::decode_guest)).
 pub fn decode_request_with<T: serde::de::DeserializeOwned>(
   size: usize,
   mut read: impl FnMut(u32, u32) -> Option<Vec<u8>>,
@@ -371,6 +374,11 @@ pub fn decode_request_with<T: serde::de::DeserializeOwned>(
   (table, count): (u32, u32),
 ) -> Result<T, crate::SysError> {
   let outside = || crate::SysError::invalid("a request points outside guest memory");
+  if len as usize > crate::buffers::MAX_HEADER {
+    return Err(crate::SysError::invalid(crate::buffers::too_long(
+      len as usize,
+    )));
+  }
   let header = read(ptr, len).ok_or_else(outside)?;
   if count as usize > MAX_ATTACHMENTS {
     return Err(crate::SysError::invalid(
@@ -473,6 +481,31 @@ mod tests {
       .expect_err("refused");
     assert_eq!(error.errno, Errno::Einval);
     assert!(error.message.contains("levels deep"), "{error:?}");
+  }
+
+  #[test]
+  fn a_header_over_the_limit_is_refused_before_it_is_read() {
+    let max = crate::buffers::MAX_HEADER;
+    let path = "a".repeat(max);
+    let header = format!(r#"{{"op":"stat","path":"/{path}"}}"#);
+    let len = u32::try_from(header.len()).expect("fits");
+    let mut asked = Vec::new();
+    let error = decode_request_with::<Request>(
+      header.len(),
+      |ptr, len| {
+        asked.push(len);
+        region(header.as_bytes(), ptr, len).map(<[u8]>::to_vec)
+      },
+      (0, len),
+      (0, 0),
+    )
+    .expect_err("refused");
+    assert_eq!(error.errno, Errno::Einval);
+    assert!(error.message.contains("over the limit"), "{error:?}");
+    assert!(
+      asked.iter().all(|&len| len as usize <= max),
+      "the header wasn't copied out of guest memory: {asked:?}"
+    );
   }
 
   #[test]

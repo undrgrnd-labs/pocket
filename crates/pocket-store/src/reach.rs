@@ -113,6 +113,45 @@ impl Reachable {
     Ok(())
   }
 
+  /// Marks every object that `data`, a JSON record this version can't read
+  /// in full, names anywhere in it by its id, a string
+  /// [`check_id`] takes, along with what each reaches as a tree record or a
+  /// page table. It reads nothing else of the record, so it keeps whatever
+  /// a newer format refers to by id, wherever it puts it. An id that names
+  /// no object here is skipped, and an object that doesn't read as either
+  /// kind is kept by itself. `describe` says where `data` came from, for an
+  /// error.
+  pub fn named(
+    &mut self,
+    store: &dyn Stored,
+    data: &[u8],
+    describe: impl Fn() -> String,
+  ) -> SysResult<()> {
+    let value: serde_json::Value = serde_json::from_slice(data)
+      .map_err(|error| SysError::io(format!("{}: {error}", describe())))?;
+    let mut ids = BTreeSet::new();
+    ids_in(&value, &mut ids);
+    for id in ids {
+      let Some(prefix) = store.prefix(&id, pocket_vfs::pages::MAGIC.len())? else {
+        continue;
+      };
+      if PageTable::is_page_table(&prefix) {
+        self.image(store, &id, &describe)?;
+        continue;
+      }
+      // A tree record is JSON; anything else stands alone.
+      if prefix.first() == Some(&b'{')
+        && let Some(record) = store.object(&id)?
+        && let Ok(Some(_)) = MemoryStore::metadata_references(&record)
+      {
+        self.tree(store, &id, &describe)?;
+      } else {
+        self.objects.insert(id);
+      }
+    }
+    Ok(())
+  }
+
   /// Marks the mount version `id`, if it's a tree record in `store`, and the
   /// file objects it refers to. `describe` says where it came from, for an
   /// error.
@@ -144,5 +183,26 @@ impl Reachable {
       pending.extend(pages.into_iter().map(|page| (page, false)));
     }
     Ok(())
+  }
+}
+
+/// Adds to `ids` every string in `value`, at any depth, that is an object
+/// id.
+fn ids_in(value: &serde_json::Value, ids: &mut BTreeSet<String>) {
+  match value {
+    serde_json::Value::String(text) if check_id(text).is_ok() => {
+      ids.insert(text.clone());
+    }
+    serde_json::Value::Array(values) => {
+      for value in values {
+        ids_in(value, ids);
+      }
+    }
+    serde_json::Value::Object(map) => {
+      for value in map.values() {
+        ids_in(value, ids);
+      }
+    }
+    _ => {}
   }
 }

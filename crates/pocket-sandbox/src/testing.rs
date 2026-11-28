@@ -108,6 +108,7 @@ impl Network for GatedNetwork {
         status: 200,
         headers: Vec::new(),
         body: (gate.reply)(&request, number).into_bytes(),
+        ..FetchResponse::default()
       })
     })
   }

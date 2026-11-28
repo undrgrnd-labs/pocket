@@ -323,3 +323,57 @@ fn a_module_with_a_start_function_is_refused() {
   let error = Program::new(&module.emit_wasm()).expect_err("refused");
   assert!(error.message.contains("start function"), "{error:?}");
 }
+
+#[test]
+fn a_module_without_the_exports_is_refused_before_it_compiles() {
+  // One function whose body doesn't validate: an `i32.add` with nothing to
+  // add. Compiling would fail on it, so a refusal that names the missing
+  // export came before any compiling.
+  let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+  wasm.extend_from_slice(&[1, 4, 1, 0x60, 0, 0]);
+  wasm.extend_from_slice(&[3, 2, 1, 0]);
+  wasm.extend_from_slice(&[10, 5, 1, 3, 0, 0x6a, 0x0b]);
+  let error = Program::new(&wasm).expect_err("refused");
+  assert!(
+    error
+      .message
+      .contains("does not export asyncify_start_unwind"),
+    "{error:?}"
+  );
+
+  // The probe without each of the other exports Program checks for.
+  for (export, why) in [
+    ("__stack_pointer", "does not export __stack_pointer"),
+    ("__pocket_v1", "does not export __pocket_v1"),
+  ] {
+    let mut module = walrus::Module::from_buffer(common::probe()).expect("parse probe");
+    let id = module
+      .exports
+      .iter()
+      .find(|candidate| candidate.name == export)
+      .map(walrus::Export::id)
+      .expect("the probe exports it");
+    module.exports.delete(id);
+    let error = Program::new(&module.emit_wasm()).expect_err("refused");
+    assert!(error.message.contains(why), "{error:?}");
+  }
+
+  // A __stack_pointer that isn't a mutable i32.
+  let mut module = walrus::Module::from_buffer(common::probe()).expect("parse probe");
+  let id = module
+    .exports
+    .iter()
+    .find(|candidate| candidate.name == "__stack_pointer")
+    .map(walrus::Export::id)
+    .expect("the probe exports it");
+  module.exports.delete(id);
+  let constant = module.globals.add_local(
+    walrus::ValType::I32,
+    false,
+    false,
+    walrus::ConstExpr::Value(walrus::ir::Value::I32(0)),
+  );
+  module.exports.add("__stack_pointer", constant);
+  let error = Program::new(&module.emit_wasm()).expect_err("refused");
+  assert!(error.message.contains("not a mutable i32"), "{error:?}");
+}

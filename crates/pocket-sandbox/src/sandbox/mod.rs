@@ -27,7 +27,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::future::poll_fn;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 
@@ -154,12 +154,22 @@ struct State {
 
 struct Common {
   entropy: Entropy,
+  /// The `Immediate` effects admitted that no generation has taken in yet,
+  /// oldest first. Effects don't roll back, so an abort leaves them alone
+  /// and the next generation takes them in.
   effects: Vec<EffectRecord>,
-  effect_bytes: u64,
-  /// How many of `effects` some generation has already taken in. Effects
-  /// don't roll back, so an abort leaves it alone and the next generation
-  /// takes in what came before.
-  recorded: usize,
+  /// What each of `effects` holds against the sandbox's budget, by index.
+  effect_charges: Vec<Charge>,
+  /// How many records have left `effects` for a generation: the place of
+  /// `effects[0]` among every record this sandbox has kept.
+  taken: usize,
+  /// Records before this place were handed to a generation or a draft as
+  /// they are, so a repeat of the last one gets a record of its own instead
+  /// of being [absorbed](EffectRecord::absorb) into it.
+  sealed: usize,
+  /// Whether the sandbox has admitted an effect that
+  /// [interrupts](pocket_abi::Effect::interrupts).
+  interrupted: bool,
   outbox: Vec<OutboxEntry>,
   /// What each entry of `outbox` holds against the sandbox's budget, by
   /// index.
@@ -213,6 +223,11 @@ impl Common {
     self.outbox = entries;
   }
 
+  /// The bytes the effects no generation has taken in hold.
+  fn effect_bytes(&self) -> usize {
+    self.effect_charges.iter().map(Charge::size).sum()
+  }
+
   /// The bytes the outbox holds.
   fn outbox_bytes(&self) -> usize {
     self.staged.iter().map(Charge::size).sum()
@@ -263,7 +278,8 @@ struct Pending {
   tickets: u64,
   /// What each running or answered call keeps on the host for its reply,
   /// by call, until the reply is taken: what a read set aside before it
-  /// read, and then what the reply holds.
+  /// read, or what a fetch's response held as it arrived, and then what
+  /// the reply holds.
   replies: HashMap<Slot, Charge>,
   /// What each held call's request holds, by call, until it's released,
   /// rejected or canceled.
@@ -381,6 +397,17 @@ impl Pending {
       .entry(call)
       .or_insert_with(|| budget.charge())
       .resize(size)
+  }
+
+  /// Takes `charge`, which a network read `call`'s response against, as the
+  /// charge for the reply, in place of what was counted before, so the bytes
+  /// stay counted from when they arrived until the reply is taken. A charge
+  /// against some other budget is dropped, and the reply is counted as any
+  /// other when it's ready.
+  fn adopt(&mut self, call: Slot, charge: Charge) {
+    if self.calls.contains_key(&call) && self.budget.holds(&charge) {
+      self.replies.insert(call, charge);
+    }
   }
 
   /// Counts `size` bytes for `call`'s reply from now until it's taken, in
@@ -608,6 +635,11 @@ struct World {
   table: Mutex<Table>,
   /// Every process that hasn't finished, so the host can reach its held calls.
   processes: Mutex<BTreeMap<Pid, Weak<Inner>>>,
+  /// Whether the agent was swapped out of this sandbox, its calls kept or
+  /// [abandoned](Sandbox::abandon). A [`Caller`](crate::Caller) refuses
+  /// requests from then on: the agent comes back in another sandbox, and
+  /// whatever a request did here would be lost.
+  swapped_out: AtomicBool,
 }
 
 struct Inner {
@@ -852,18 +884,12 @@ impl Sandbox {
     self.root.vfs()
   }
 
-  /// Approximate resident bytes in mounts, retained effect history and
-  /// the outbox.
+  /// Approximate resident bytes in mounts, the `Immediate` effects no
+  /// generation has taken in yet and the outbox.
   pub fn resident(&self) -> u64 {
     let effects = {
       let common = self.root.inner.common();
-      common
-        .effect_bytes
-        .saturating_add(
-          (common.effects.capacity() as u64)
-            .saturating_mul(size_of::<EffectRecord>() as u64),
-        )
-        .saturating_add(common.outbox_bytes() as u64)
+      (common.effect_bytes() as u64).saturating_add(common.outbox_bytes() as u64)
     };
     self
       .distinct_mounts()
@@ -1015,9 +1041,12 @@ impl Sandbox {
 
   /// The `Immediate` effects admitted since the last generation took them in,
   /// oldest first: what the next commit will record. An abort doesn't clear
-  /// them, because it can't take them back.
+  /// them, because it can't take them back. These are the only effects the
+  /// sandbox keeps: once a generation takes them in, they're in its
+  /// [`Manifest::effects`](crate::Manifest::effects) and the sandbox lets
+  /// them go.
   pub fn unrecorded(&self) -> Vec<EffectRecord> {
-    self.root.inner.unrecorded().1
+    self.root.inner.common().effects.clone()
   }
 
   /// The id of the draft this sandbox last took ([`draft`](Self::draft)) or
@@ -1140,21 +1169,12 @@ impl Sandbox {
     self.root.deliver()
   }
 
-  /// Every effect the sandbox has admitted, whatever its class, oldest
-  /// first, from the host and every process: fetches, tool calls and writes
-  /// to mounts. A request a policy denied isn't one. Aborting and restoring
-  /// don't remove any, since effects can't be taken back. See
-  /// [`unrecorded`](Self::unrecorded) for the `Immediate` ones not yet in a
-  /// generation.
-  pub fn effects(&self) -> Vec<EffectRecord> {
-    self.root.effects()
-  }
-
   /// Whether the sandbox has admitted an effect that
   /// [interrupts](pocket_abi::Effect::interrupts): a non-idempotent
   /// `Immediate` one, which can't be undone and can't be repeated safely.
   /// After such an effect, abandoning the sandbox and running it again from
-  /// an earlier generation could repeat it.
+  /// an earlier generation could repeat it. Neither a commit nor an abort
+  /// clears it.
   pub fn interrupted(&self) -> bool {
     self.root.interrupted()
   }
@@ -1460,17 +1480,8 @@ impl Process {
     block_on(self.inner.deliver())
   }
 
-  pub(crate) fn effects(&self) -> Vec<EffectRecord> {
-    self.inner.common().effects.clone()
-  }
-
   pub(crate) fn interrupted(&self) -> bool {
-    self
-      .inner
-      .common()
-      .effects
-      .iter()
-      .any(|record| record.effect.interrupts())
+    self.inner.common().interrupted
   }
 
   pub(crate) fn outbox(&self) -> Vec<OutboxEntry> {
@@ -2212,6 +2223,19 @@ impl Inner {
 }
 
 impl Process {
+  /// Fails with `ESTALE` once the agent was swapped out of this process's
+  /// sandbox, for a [`Caller`](crate::Caller) whose call outlived it.
+  pub(crate) fn still_here(&self) -> SysResult<()> {
+    if self.inner.world.swapped_out.load(Ordering::Acquire) {
+      return Err(SysError::new(
+        Errno::Estale,
+        "the agent was swapped out of the sandbox this call came from, so \
+         nothing done there would last; the call can't act on its files",
+      ));
+    }
+    Ok(())
+  }
+
   /// A new pid 0 context in this process's sandbox, for a host call.
   pub(crate) fn host_context(&self) -> SysResult<Process> {
     let world = &self.inner.world;

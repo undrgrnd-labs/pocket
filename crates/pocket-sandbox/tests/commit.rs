@@ -778,7 +778,6 @@ fn a_manifest_carries_the_immediate_effects_admitted_before_it() {
   assert_eq!(manifest.effects, immediate);
   assert_eq!(sandbox.unrecorded(), []);
   assert_eq!(sandbox.commit().expect("commit").effects, []);
-  assert_eq!(sandbox.effects().len(), 3, "the full list stays");
 
   let mut stored = serde_json::to_value(&manifest).expect("serialize");
   let read: pocket_sandbox::Manifest =
@@ -898,6 +897,7 @@ fn staged_fetches_are_sent_after_commit_with_an_idempotency_key() {
         status: 201,
         headers: Vec::new(),
         body: Vec::new(),
+        ..FetchResponse::default()
       })
     }
   }
@@ -1044,7 +1044,8 @@ fn pruning_a_log_in_memory_keeps_what_is_pinned() {
         name: format!("e{generation}").into(),
         effect: Effect::Immediate { idempotent: false },
         tool: None,
-        input: None,
+        arguments: None,
+        count: 1,
       }],
       ..pocket_sandbox::Manifest::default()
     };
@@ -1103,12 +1104,7 @@ fn transient_scratch_outlives_commits_but_no_checkpoint_contains_it() {
   write(&sandbox, "/kept.txt", "workspace");
   write(&sandbox, "/scratch/notes.txt", "thinking");
 
-  assert!(
-    sandbox
-      .effects()
-      .iter()
-      .all(|record| record.effect == Effect::Staged)
-  );
+  assert_eq!(sandbox.unrecorded(), []);
   assert!(!sandbox.interrupted());
   let manifest = sandbox.commit().expect("commit");
   assert_eq!(manifest.version("/scratch"), None);
@@ -1367,6 +1363,7 @@ impl Network for Answers {
       status: *self.answer.lock().expect("lock"),
       headers: Vec::new(),
       body: Vec::new(),
+      ..FetchResponse::default()
     })
   }
 }

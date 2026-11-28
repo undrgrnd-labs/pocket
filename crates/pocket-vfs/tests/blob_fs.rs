@@ -732,7 +732,11 @@ fn cached_objects_stay_within_the_budget_and_the_least_recently_used_goes_first(
     store.seed(name, &[7; 1000]);
   }
   let budget = MemoryBudget::new(2500);
-  let fs = BlobFs::new(store.clone()).with_memory_budget(budget.clone());
+  // A lookup that loads an object it doesn't know the size of reserves room
+  // for the largest object the mount writes, so that's kept to one object.
+  let fs = BlobFs::new(store.clone())
+    .with_memory_budget(budget.clone())
+    .with_max_object_size(1000);
   let root = fs.root();
   let a = wait(fs.lookup(root, "a")).unwrap();
   let b = wait(fs.lookup(root, "b")).unwrap();
@@ -770,9 +774,16 @@ fn a_change_that_needs_more_than_the_budget_fails_with_edquot() {
   assert_eq!(read_all(&fs, node), b"small");
   assert!(budget.used() <= 1000);
 
-  // An object too large for the budget can still be read; it just isn't
-  // cached.
+  // An object too large for the budget can't be loaded whole, so a store
+  // that can't read ranges can't serve it.
   store.seed("big", &[3; 5000]);
+  assert_eq!(errno(wait(fs.lookup(fs.root(), "big"))), Errno::Edquot);
+  assert!(budget.used() <= 1000);
+
+  // One that can reads it a range at a time.
+  let ranged = Store::ranged();
+  ranged.seed("big", &[3; 5000]);
+  let fs = BlobFs::new(ranged).with_memory_budget(budget.clone());
   let big = wait(fs.lookup(fs.root(), "big")).unwrap();
   assert_eq!(wait(fs.read(big, 4990, 100)).unwrap(), [3; 10]);
   assert!(budget.used() <= 1000);
@@ -848,4 +859,231 @@ fn readdir_with_a_limit_of_zero_returns_one_entry() {
   let (entries, next) = wait(fs.readdir(fs.root(), None, 0)).unwrap();
   assert_eq!(names(&entries), ["a"]);
   assert_eq!(next.as_deref(), Some("a"));
+}
+
+/// A store whose gets read the object when they're asked but answer only
+/// when they're awaited, like a store whose reply is still on its way.
+#[derive(Clone)]
+struct Deferred(Store);
+
+impl Blobs for Deferred {
+  fn get(&self, key: &str) -> Op<Option<Vec<u8>>> {
+    let found = wait(self.0.get(key));
+    Op::later(async move { found })
+  }
+
+  fn put(&self, key: &str, data: Vec<u8>) -> Op<()> {
+    self.0.put(key, data)
+  }
+
+  fn deletes(&self) -> bool {
+    self.0.deletes()
+  }
+
+  fn delete(&self, key: &str) -> Op<()> {
+    self.0.delete(key)
+  }
+
+  fn list(&self, prefix: &str) -> Op<Vec<String>> {
+    self.0.list(prefix)
+  }
+}
+
+#[test]
+fn a_load_reserves_its_object_before_the_store_is_asked() {
+  let store = Store::full();
+  for index in 0..8 {
+    store.seed(&format!("o{index}"), &[index; 1000]);
+  }
+  let budget = MemoryBudget::new(4000);
+  let fs = BlobFs::new(Deferred(store.clone()))
+    .with_memory_budget(budget.clone())
+    .with_max_object_size(1000);
+  let root = fs.root();
+  let nodes: Vec<NodeId> = (0..8)
+    .map(|index| wait(fs.lookup(root, &format!("o{index}"))).unwrap())
+    .collect();
+  // The last four are cached. A read of each of the first four makes room
+  // by dropping one of them, so none of the eight is cached by the time the
+  // last four are asked for.
+  let gets = store.gets();
+  let reads: Vec<_> = nodes.iter().map(|node| fs.read(*node, 0, 1)).collect();
+  let loading = (store.gets() - gets) as u64 * 1000;
+  assert!(
+    loading <= budget.limit(),
+    "{loading} bytes are loading against a budget of {}",
+    budget.limit()
+  );
+  assert!(budget.used() <= budget.limit());
+
+  let results: Vec<_> = reads.into_iter().map(wait).collect();
+  for (index, result) in results.into_iter().enumerate() {
+    if index < 4 {
+      assert_eq!(result.unwrap(), [u8::try_from(index).unwrap()]);
+    } else {
+      assert_eq!(errno(result), Errno::Edquot, "read {index}");
+    }
+  }
+  assert!(budget.used() <= budget.limit());
+  // One at a time, every object can be read.
+  for (index, node) in nodes.iter().enumerate() {
+    assert_eq!(
+      wait(fs.read(*node, 0, 1)).unwrap(),
+      [u8::try_from(index).unwrap()]
+    );
+  }
+}
+
+#[test]
+fn directories_are_paid_for_from_the_budget() {
+  let budget = MemoryBudget::new(10_000);
+  let fs = BlobFs::new(Store::full()).with_memory_budget(budget.clone());
+  let root = fs.root();
+  let mut made = Vec::new();
+  let refused = loop {
+    let name = format!("d{}", made.len());
+    match wait(fs.create(root, &name, Kind::Directory, 0o755, true)) {
+      Ok(_) => made.push(name),
+      Err(error) => break error,
+    }
+    assert!(made.len() < 1000, "directories never ran out of budget");
+  };
+  assert_eq!(refused.errno, Errno::Edquot);
+  assert_ne!(made, Vec::<String>::new());
+  assert!(budget.used() <= budget.limit());
+  let (entries, _) = wait(fs.readdir(root, None, u32::MAX)).unwrap();
+  assert_eq!(entries.len(), made.len(), "the refused one wasn't noted");
+
+  // Removing a directory makes room for another.
+  wait(fs.unlink(root, &made[0], RemoveKind::EmptyDir)).unwrap();
+  wait(fs.create(root, "again", Kind::Directory, 0o755, true)).unwrap();
+  wait(fs.unlink(root, "again", RemoveKind::Recursive)).unwrap();
+  for name in &made[1..] {
+    wait(fs.unlink(root, name, RemoveKind::Recursive)).unwrap();
+  }
+  assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn readdir_passes_over_what_is_below_each_entry() {
+  let store = Store::full();
+  let fs = BlobFs::new(store.clone());
+  let root = fs.root();
+  for path in ["a/b/c", "a-b/c", "b"] {
+    let mut dir = root;
+    for name in path.split('/') {
+      dir = wait(fs.create(dir, name, Kind::Directory, 0o755, false)).unwrap();
+    }
+  }
+  let a = wait(fs.lookup(root, "a")).unwrap();
+  create_file(&fs, a, "inside", b"");
+  create_file(&fs, root, "a.txt", b"");
+  create_file(&fs, root, "a0", b"");
+
+  let mut seen = Vec::new();
+  let mut cursor = None;
+  loop {
+    let (entries, next) = wait(fs.readdir(root, cursor, 1)).unwrap();
+    seen.extend(entries.into_iter().map(|entry| (entry.name, entry.kind)));
+    match next {
+      Some(next) => cursor = Some(next),
+      None => break,
+    }
+  }
+  let expected = [
+    ("a", Kind::Directory),
+    ("a-b", Kind::Directory),
+    ("a.txt", Kind::File),
+    ("a0", Kind::File),
+    ("b", Kind::Directory),
+  ];
+  assert_eq!(
+    seen,
+    expected.map(|(name, kind)| (name.to_owned(), kind)),
+    "{seen:?}"
+  );
+  let (entries, _) = wait(fs.readdir(a, None, 10)).unwrap();
+  assert_eq!(names(&entries), ["b", "inside"]);
+}
+
+/// A mount on a store that answers when awaited, with `f`, 100 bytes of
+/// zeros, known but not cached: its budget holds three objects, and three
+/// others were looked up after it.
+fn uncached() -> (Store, BlobFs, NodeId) {
+  let store = Store::full();
+  for name in ["f", "g", "h", "i"] {
+    store.seed(name, &[0; 100]);
+  }
+  let fs = BlobFs::new(Deferred(store.clone()))
+    .with_memory_budget(MemoryBudget::new(300))
+    .with_max_object_size(100);
+  let root = fs.root();
+  let f = wait(fs.lookup(root, "f")).unwrap();
+  for name in ["g", "h", "i"] {
+    wait(fs.lookup(root, name)).unwrap();
+  }
+  (store, fs, f)
+}
+
+#[test]
+fn a_read_in_flight_during_a_write_does_not_cache_what_the_write_replaced() {
+  let (store, fs, f) = uncached();
+  // The read gets the old object from the store, then the write finishes
+  // before the read does.
+  let read = fs.read(f, 0, 100);
+  wait(fs.write(f, 0, vec![1; 10])).unwrap();
+  assert_eq!(wait(read).unwrap(), [0; 100], "the read came first");
+
+  let mut written = [0; 100];
+  written[..10].fill(1);
+  assert_eq!(read_all(&fs, f), written);
+  // The next write builds on the last, not on what the read cached.
+  wait(fs.write(f, 50, vec![2])).unwrap();
+  written[50] = 2;
+  assert_eq!(
+    store.object("f").unwrap(),
+    written,
+    "the first write was kept"
+  );
+}
+
+#[test]
+fn a_write_whose_load_was_overtaken_by_another_write_builds_on_it() {
+  let (store, fs, f) = uncached();
+  let first = fs.write(f, 0, vec![1]);
+  wait(fs.write(f, 1, vec![2])).unwrap();
+  wait(first).unwrap();
+  let mut expected = [0; 100];
+  expected[..2].copy_from_slice(&[1, 2]);
+  assert_eq!(store.object("f").unwrap(), expected);
+  assert_eq!(read_all(&fs, f), expected);
+}
+
+/// Makes 100,000 directories and lists them a page at a time. Run with
+/// `cargo test -p pocket-vfs --release --test blob_fs -- --ignored --nocapture`.
+#[test]
+#[ignore = "timing measurement"]
+fn timing_of_listing_many_directories() {
+  let fs = BlobFs::new(Store::full());
+  let root = fs.root();
+  let count = 100_000;
+  let start = std::time::Instant::now();
+  for index in 0..count {
+    let name = format!("d{index:06}");
+    wait(fs.create(root, &name, Kind::Directory, 0o755, true)).unwrap();
+  }
+  println!("made {count} directories: {:?}", start.elapsed());
+
+  let start = std::time::Instant::now();
+  let (mut listed, mut cursor) = (0, None);
+  loop {
+    let (entries, next) = wait(fs.readdir(root, cursor, 128)).unwrap();
+    listed += entries.len();
+    match next {
+      Some(next) => cursor = Some(next),
+      None => break,
+    }
+  }
+  assert_eq!(listed, count);
+  println!("listed them 128 at a time: {:?}", start.elapsed());
 }

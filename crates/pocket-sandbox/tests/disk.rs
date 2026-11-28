@@ -520,6 +520,7 @@ fn collection_removes_old_unreachable_objects_and_keeps_young_ones() {
       temporaries: 1,
       freed: (b"a parked image nobody resumed".len() + "half".len()) as u64,
       leases: 0,
+      newer: Vec::new(),
     }
   );
   assert!(!object_exists(dir.path(), &old));
@@ -643,16 +644,18 @@ fn edit_generation(
 }
 
 #[test]
-fn an_unknown_manifest_format_is_a_clear_error_and_the_collector_deletes_nothing() {
+fn an_unknown_manifest_format_is_a_clear_error_and_the_collector_keeps_what_it_names() {
   let dir = tempfile::tempdir().expect("tempdir");
   let store = DirStore::open(dir.path()).expect("store");
   let manifests = store.manifests("agent").expect("manifests");
   swap(&manifests, None, manifest(1)).expect("commit");
   let orphan = store.put(b"orphan".to_vec()).wait().expect("orphan");
+  let named = store.put(b"named".to_vec()).wait().expect("named");
   age(dir.path());
 
   edit_generation(dir.path(), "agent", 1, |record| {
     record.insert("format".to_owned(), json!(Manifest::FORMAT + 1));
+    record.insert("newerRoots".to_owned(), json!([named]));
   });
   let message = |error: pocket_abi::SysError| {
     assert_eq!(error.errno, Errno::Eio);
@@ -665,10 +668,13 @@ fn an_unknown_manifest_format_is_a_clear_error_and_the_collector_deletes_nothing
     );
   };
   message(manifests.head().wait().expect_err("head"));
-  // The collector can't enumerate that generation's roots, so it stops with
-  // the same error before it deletes anything.
-  message(store.collect_with_grace(HOUR).expect_err("collect"));
-  assert!(object_exists(dir.path(), &orphan));
+  // The collector can't read that generation, so it keeps every object the
+  // generation names by id, reports the context, and goes on.
+  let collected = store.collect_with_grace(HOUR).expect("collect");
+  assert_eq!(collected.newer, ["agent"]);
+  assert_eq!(collected.removed, 1);
+  assert!(object_exists(dir.path(), &named));
+  assert!(!object_exists(dir.path(), &orphan));
 
   // No format at all is corrupt too, and says so.
   edit_generation(dir.path(), "agent", 1, |record| {
@@ -931,7 +937,8 @@ fn effect(name: &str) -> pocket_sandbox::EffectRecord {
     name: name.to_owned().into(),
     effect: pocket_abi::Effect::Immediate { idempotent: false },
     tool: None,
-    input: None,
+    arguments: None,
+    count: 1,
   }
 }
 
@@ -995,9 +1002,12 @@ fn a_draft_or_reply_that_would_not_read_back_is_refused_and_the_slot_keeps_what_
     .expect("draft");
 
   let mut deep = draft.clone();
-  deep.effects.push(pocket_sandbox::EffectRecord {
-    input: Some(nested(126)),
-    ..effect("notes.post")
+  deep.outbox.push(OutboxEntry {
+    sequence: 1,
+    tool: "notes.post".to_owned(),
+    arguments: nested(126),
+    receipt: json!(null),
+    key: None,
   });
   let error = log.save_draft(deep).wait().expect_err("unreadable");
   assert_eq!(error.errno, Errno::Einval, "{error}");

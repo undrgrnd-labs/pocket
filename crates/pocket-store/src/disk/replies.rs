@@ -216,7 +216,7 @@ impl DirManifests {
     let path = self.draft_path();
     let mut keep = None;
     let data = if draft.replies.is_empty() {
-      let data = serde_json::to_vec_pretty(draft).expect("plain data encodes as JSON");
+      let data = serde_json::to_vec(draft).expect("plain data encodes as JSON");
       readable(&path, &data, parse_slot)?;
       data
     } else {
@@ -245,7 +245,17 @@ impl DirManifests {
     };
     let staged = temporary(&self.store.root.join("tmp"), &data)?;
     fs::rename(staged.path(), &path).map_err(|error| SysError::from_io(&path, &error))?;
-    sync_dir(&self.dir)?;
+    // The draft is in the slot from here on, for every reader, even if it
+    // may not survive a crash: see `Manifests::save_draft`.
+    sync_dir(&self.dir).map_err(|error| {
+      SysError::new(
+        error.errno,
+        format!(
+          "draft {} is in the slot, but may not survive a crash: {}",
+          draft.id, error.message
+        ),
+      )
+    })?;
     let _ = self.clean_replies(keep.as_deref());
     Ok(())
   }

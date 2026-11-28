@@ -63,9 +63,10 @@ fn a_get_and_put_backend_serves_whole_files() {
     "flat"
   );
 
+  let effects = sandbox.unrecorded();
+  assert_ne!(effects.len(), 0);
   assert!(
-    sandbox
-      .effects()
+    effects
       .iter()
       .all(|record| record.effect == Effect::Immediate { idempotent: true })
   );

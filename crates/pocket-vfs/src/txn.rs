@@ -110,7 +110,8 @@ pub trait Txn: FileSystem {
   /// [`Conflicts`](pocket_abi::Conflicts) policy. A mount that can't
   /// combine them fails with `ESTALE`, and the commit fails with it.
   /// [`Memory`](crate::Memory) applies each node written since the
-  /// base onto the head, merging directories entry by entry, and under
+  /// base onto the head, merging directories entry by entry, and putting
+  /// back a directory written in that the head removed, and under
   /// `ValidateReads` or `Merge` first fails if anything that was read or
   /// written has changed since. The default can't rebase and fails with
   /// `ENOSYS`.

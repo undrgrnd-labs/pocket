@@ -215,8 +215,7 @@ pub struct Orphan {
 pub mod base64 {
   use serde::{Deserialize, Deserializer, Serializer, de};
 
-  const ALPHABET: &[u8; 64] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  pub use pocket_abi::base64::{decode, encode};
 
   pub(super) fn serialize<S: Serializer>(
     bytes: &[u8],
@@ -230,65 +229,5 @@ pub mod base64 {
   ) -> Result<Vec<u8>, D::Error> {
     let text = String::deserialize(deserializer)?;
     decode(&text).ok_or_else(|| de::Error::custom("invalid base64"))
-  }
-
-  /// `bytes` as standard base64, padded.
-  pub fn encode(bytes: &[u8]) -> String {
-    let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-      let word = chunk.iter().enumerate().fold(0_u32, |word, (index, byte)| {
-        word | u32::from(*byte) << (16 - 8 * index)
-      });
-      for index in 0..4 {
-        if index <= chunk.len() {
-          text.push(char::from(
-            ALPHABET[(word >> (18 - 6 * index)) as usize & 63],
-          ));
-        } else {
-          text.push('=');
-        }
-      }
-    }
-    text
-  }
-
-  /// The bytes standard base64 `text` holds, or `None` if it isn't base64.
-  pub fn decode(text: &str) -> Option<Vec<u8>> {
-    let text = text.trim_end_matches('=').as_bytes();
-    let mut bytes = Vec::with_capacity(text.len() * 3 / 4);
-    for chunk in text.chunks(4) {
-      if chunk.len() == 1 {
-        return None;
-      }
-      let mut word = 0_u32;
-      for (index, symbol) in chunk.iter().enumerate() {
-        let value = ALPHABET.iter().position(|letter| letter == symbol)?;
-        word |= u32::try_from(value).ok()? << (18 - 6 * index);
-      }
-      for index in 0..chunk.len() - 1 {
-        bytes.push(word.to_be_bytes()[1 + index]);
-      }
-    }
-    Some(bytes)
-  }
-}
-
-#[cfg(test)]
-mod tests {
-  use super::base64::{decode, encode};
-
-  #[test]
-  fn base64_round_trips_every_length() {
-    let data: Vec<u8> = (0..=255).collect();
-    for length in 0..40 {
-      let bytes = &data[200 - length..200];
-      let text = encode(bytes);
-      assert_eq!(text.len() % 4, 0);
-      assert_eq!(decode(&text).as_deref(), Some(bytes), "{text}");
-    }
-    assert_eq!(encode(b"Man"), "TWFu");
-    assert_eq!(encode(b"Ma"), "TWE=");
-    assert_eq!(decode("TQ=="), Some(b"M".to_vec()));
-    assert_eq!(decode("T"), None);
   }
 }

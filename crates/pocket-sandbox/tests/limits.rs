@@ -265,11 +265,12 @@ impl Network for Sized {
   fn fetch(&self, _: FetchRequest, budget: Budget) -> Op<FetchResponse> {
     let size = self.0;
     Op::later(async move {
-      let _charge = budget.take(size)?;
+      let charge = budget.take(size)?;
       Ok(FetchResponse {
         status: 200,
         headers: Vec::new(),
         body: vec![0; size],
+        charge,
       })
     })
   }
@@ -319,6 +320,92 @@ fn a_fetch_reads_its_response_against_the_process_budget() {
     matches!(reply, Some(Ok(Reply::Response { .. }))),
     "{reply:?}"
   );
+}
+
+/// A network that reads each `size`-byte response on a thread of its own, as
+/// pocket-http does, whether or not anything polls the fetch, and keeps the
+/// process's budget so a test can see what it holds.
+#[derive(Clone)]
+struct Threaded {
+  size: usize,
+  budget: Arc<Mutex<Option<Budget>>>,
+  finished: mpsc::SyncSender<()>,
+}
+
+impl Network for Threaded {
+  fn fetch(&self, _: FetchRequest, budget: Budget) -> Op<FetchResponse> {
+    *self.budget.lock().expect("budget") = Some(budget.clone());
+    let (sender, receiver) = futures_channel::oneshot::channel();
+    let (size, finished) = (self.size, self.finished.clone());
+    std::thread::spawn(move || {
+      let response = budget.take(size).map(|charge| FetchResponse {
+        status: 200,
+        headers: Vec::new(),
+        body: vec![0; size],
+        charge,
+      });
+      let _ = sender.send(response);
+      let _ = finished.send(());
+    });
+    Op::later(async move {
+      receiver
+        .await
+        .unwrap_or_else(|_| Err(SysError::io("the reader went away")))
+    })
+  }
+}
+
+#[test]
+fn a_fetch_response_stays_charged_until_its_reply_is_taken() {
+  let (finished, done) = mpsc::sync_channel(8);
+  let network = Threaded {
+    size: 2 * MIB,
+    budget: Arc::default(),
+    finished,
+  };
+  let sandbox = Sandbox::builder()
+    .network(network.clone())
+    .limits(Limits {
+      call_bytes: 3 * MIB,
+      ..Limits::default()
+    })
+    .build()
+    .expect("sandbox");
+  let mut root = sandbox.root();
+  for call in 10..14 {
+    assert!(root.submit(call, get()).is_none(), "read on another thread");
+    // Each response arrives before the next fetch starts, and nothing polls
+    // for it.
+    done.recv().expect("read");
+  }
+  let budget = network
+    .budget
+    .lock()
+    .expect("budget")
+    .clone()
+    .expect("fetched");
+  // Besides the requests' own few bytes, which are counted while they're
+  // in flight.
+  assert!(
+    (2 * MIB..3 * MIB).contains(&budget.used()),
+    "the response that arrived is still counted, and left no room for more: {budget:?}"
+  );
+
+  let mut replies = Vec::new();
+  while replies.len() < 4 {
+    replies.extend(root.wait(None));
+  }
+  replies.sort_by_key(|completion| completion.id);
+  assert!(
+    matches!(replies[0].result, Ok(Reply::Response { .. })),
+    "{:?}",
+    replies[0].result
+  );
+  for refused in &replies[1..] {
+    let error = refused.result.as_ref().expect_err("no room");
+    assert_eq!(error.errno, Errno::Eagain, "{error}");
+  }
+  assert_eq!(budget.used(), 0, "taking the reply let its bytes go");
 }
 
 type Guest = Box<dyn FnOnce() -> i32 + Send>;

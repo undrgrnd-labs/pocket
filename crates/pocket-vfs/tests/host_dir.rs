@@ -754,6 +754,104 @@ fn nothing_reaches_outside_the_directory() {
   assert!(dir.path().join("a.txt").exists());
 }
 
+/// A mount over `root/` in a fresh directory that also holds `outside`, the
+/// file an escaping symlink would reach.
+#[cfg(unix)]
+fn beside_outside() -> (tempfile::TempDir, std::path::PathBuf, HostDir) {
+  let outer = tempfile::tempdir().unwrap();
+  let root = outer.path().join("root");
+  std::fs::create_dir(&root).unwrap();
+  std::fs::write(outer.path().join("outside"), "outside").unwrap();
+  let fs = HostDir::writable(&root).unwrap();
+  (outer, root, fs)
+}
+
+#[cfg(unix)]
+fn directory(fs: &HostDir, dir: NodeId, name: &str) -> NodeId {
+  wait(fs.create(dir, name, Kind::Directory, 0o755, true)).unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_is_judged_from_where_its_directory_really_is() {
+  let (_outer, root, fs) = beside_outside();
+  let top = fs.root();
+  let a = directory(&fs, top, "A");
+  let b = directory(&fs, a, "B");
+
+  // Another mount of the same directory, or a host tool, moves `A` away and
+  // puts a link to the root in its place: the path recorded for `b`, `A/B`,
+  // now reaches `root/B`, one level shallower than it reads.
+  let other = HostDir::writable(&root).unwrap();
+  let other_top = other.root();
+  wait(other.rename((other_top, "A"), (other_top, "old"), RenameMode::Replace)).unwrap();
+  directory(&other, other_top, "B");
+  wait(other.symlink(other_top, "A", ".")).unwrap();
+  assert_eq!(
+    errno(wait(fs.symlink(b, "x", "../../outside"))),
+    Errno::Eacces
+  );
+
+  // The same through a node looked up by way of a symlink.
+  let through = lookup(&fs, top, "A");
+  let b = lookup(&fs, through, "B");
+  assert_eq!(
+    errno(wait(fs.symlink(b, "y", "../../outside"))),
+    Errno::Eacces
+  );
+  // A target that names a link and then climbs climbs from where the link
+  // leads, so it's refused wherever it sits.
+  wait(fs.symlink(b, "here", ".")).unwrap();
+  assert_eq!(
+    errno(wait(fs.symlink(b, "z", "here/../../outside"))),
+    Errno::Eacces
+  );
+  for name in ["B/x", "B/y", "B/z"] {
+    assert!(
+      std::fs::symlink_metadata(root.join(name)).is_err(),
+      "{name}"
+    );
+  }
+  wait(fs.symlink(b, "fine", "../old/B")).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn moving_a_symlink_shallower_cannot_point_it_out_of_the_directory() {
+  let (_outer, root, fs) = beside_outside();
+  let top = fs.root();
+  let a = directory(&fs, top, "A");
+  let b = directory(&fs, a, "B");
+  wait(fs.symlink(a, "up", "../file")).unwrap();
+  wait(fs.symlink(b, "up", "../../outside")).unwrap();
+  wait(fs.symlink(b, "down", "c/d")).unwrap();
+
+  // The link itself, a directory holding one, or a hard link to it.
+  for (from, to) in [((a, "up"), (top, "up")), ((a, "B"), (top, "B"))] {
+    assert_eq!(
+      errno(wait(fs.rename(from, to, RenameMode::Replace))),
+      Errno::Eacces
+    );
+  }
+  let up = lookup(&fs, a, "up");
+  assert_eq!(errno(wait(fs.link(up, top, "up"))), Errno::Eacces);
+  assert!(std::fs::symlink_metadata(root.join("up")).is_err());
+  assert!(!root.join("B").exists());
+
+  // Deeper is fine, and so is shallower once nothing would climb out.
+  let deeper = directory(&fs, b, "deeper");
+  wait(fs.rename((a, "up"), (deeper, "up"), RenameMode::Replace)).unwrap();
+  wait(fs.unlink(b, "up", RemoveKind::File)).unwrap();
+  wait(fs.rename((b, "down"), (top, "down"), RenameMode::Replace)).unwrap();
+  wait(fs.rename((a, "B"), (top, "B"), RenameMode::Replace)).unwrap();
+  assert_eq!(
+    std::fs::read_link(root.join("B/deeper/up"))
+      .unwrap()
+      .to_str(),
+    Some("../file")
+  );
+}
+
 /// Whether the host matches `a.txt` when asked for `A.TXT`.
 fn host_folds_case(dir: &tempfile::TempDir) -> bool {
   dir.path().join("A.TXT").exists()

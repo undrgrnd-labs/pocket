@@ -24,6 +24,12 @@ pub trait Host: Send + Sync {
   /// may serve several sandboxes, such as a machine and its forks, so a tool
   /// that touches files should reach them through `caller`.
   ///
+  /// A call can outlive its sandbox's agent: when the agent is swapped out,
+  /// a keeper runs the call to the end and saves its reply for the agent to
+  /// find on swap-in, in another sandbox. From then on `caller` refuses
+  /// requests with `ESTALE`, since the sandbox it reaches is left behind and
+  /// nothing done there would last.
+  ///
   /// Under `Effect::Staged` this isn't the action itself but a request for
   /// its receipt: the sandbox puts the call, with the receipt this returns,
   /// in the outbox, and [`publish`](Self::publish) performs the action once
@@ -61,7 +67,8 @@ pub trait Calling: Send + Sync {
   /// The calling sandbox's context in its manifests.
   fn context(&self) -> String;
 
-  /// Runs `request` in the calling sandbox as its host.
+  /// Runs `request` in the calling sandbox as its host, or fails with
+  /// `ESTALE` once that sandbox's agent was swapped out.
   fn request(&self, request: Request) -> SysResult<Reply>;
 }
 
@@ -89,6 +96,11 @@ impl Caller {
   /// does: as pid 0, skipping policy, against that sandbox's own files.
   /// Descriptors it opens close when the last clone of this caller is
   /// dropped.
+  ///
+  /// Fails with `ESTALE`, and does nothing, once the calling sandbox's agent
+  /// was swapped out and the call kept running without it: the agent comes
+  /// back in another sandbox, so a write here would be lost and a read could
+  /// see files the agent has since changed.
   pub fn request(&self, request: Request) -> SysResult<Reply> {
     self.0.request(request)
   }

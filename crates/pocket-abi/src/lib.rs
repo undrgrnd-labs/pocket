@@ -14,7 +14,8 @@
 //!   the completions that have arrived and answers with a [`Transition`].
 //! - [`Request`] and [`Reply`] are the calls and their results. Every request
 //!   has an opcode. Requests and replies serialize as JSON, with byte buffers
-//!   carried beside the JSON by [`buffers`].
+//!   carried beside the JSON by [`buffers`], or as [`base64`] text inside it
+//!   where nothing carries them.
 //! - [`Errno`], [`SysError`] and [`SysResult`] are how a call fails, with
 //!   POSIX error codes. [`Error`] is how an engine itself fails.
 //! - [`Effect`] classes a call by what it does to the world outside the
@@ -33,6 +34,7 @@
 //! The crate has no dependency on any other pocket crate, and the `web`
 //! feature selects clocks for `wasm32-unknown-unknown`.
 
+pub mod base64;
 pub mod buffers;
 pub mod engine;
 mod errno;

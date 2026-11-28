@@ -501,12 +501,14 @@ pub enum Fork {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Conflicts {
-  /// Only one sandbox writes the mount, so there is nothing to combine.
+  /// Only one sandbox writes the mount, so there is nothing to combine. If
+  /// two do all the same, they combine as under `LastWriterWins`.
   Private,
   /// Concurrent commits overwrite each other, with no check. A commit
-  /// applies its changes to the head as it is, but still fails with
-  /// `ESTALE` where combining them wouldn't leave a tree, such as two
-  /// directories each moved into the other.
+  /// applies its changes to the head as it is: a directory it wrote in that
+  /// the head removed comes back, holding what the commit put there. It
+  /// still fails with `ESTALE` where combining them wouldn't leave a tree,
+  /// such as two directories each moved into the other.
   LastWriterWins,
   /// A commit fails with `ESTALE` if anything it read or wrote changed since
   /// its base. Changes that touch none of that combine.
@@ -515,7 +517,7 @@ pub enum Conflicts {
   /// base.
   FirstCommitWins,
   /// Writers keep from colliding by taking leases outside the commit, so the
-  /// commit checks nothing.
+  /// commit checks nothing, and combines as under `LastWriterWins`.
   Leases,
   /// Both sides' changes are combined by a three-way merge of file contents,
   /// as git merges: edits to different lines of one file both land, and only

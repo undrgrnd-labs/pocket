@@ -54,7 +54,7 @@ pub trait Log: Manifests + Any {
 }
 
 /// What a collection did.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Collected {
   /// Objects left in the store: the reachable ones and the unreachable ones
   /// still inside the grace period.
@@ -67,6 +67,12 @@ pub struct Collected {
   pub freed: u64,
   /// Leases whose processes had died, deleted.
   pub leases: u64,
+  /// The contexts, by name and in order, holding a record that a newer
+  /// version wrote and this one can't read in full: a format it doesn't
+  /// know, or fields it doesn't. The collection kept every object such a
+  /// record names by its id, and what those reach, rather than fail for
+  /// every context. Collect with the newer version to read them properly.
+  pub newer: Vec<String>,
 }
 
 pub trait DurableStore: Send + Sync {

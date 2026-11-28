@@ -33,7 +33,7 @@ mod store;
 ))]
 pub mod testing;
 
-pub use calls::{CallRecord, EffectRecord, Timer};
+pub use calls::{Arguments, CallRecord, EffectRecord, Timer};
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 pub use disk::{DirManifests, DirStore};
 pub use kernel::{

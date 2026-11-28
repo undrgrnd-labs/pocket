@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Bound;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use pocket_abi::{
@@ -63,6 +64,14 @@ fn slice(data: &[u8], offset: u64, len: u32) -> &[u8] {
   &data[start..end]
 }
 
+/// What a directory costs a mount besides its path, which it keeps three
+/// times: in its set of directories and both ways in its node table.
+const DIRECTORY_BYTES: u64 = 128;
+
+fn directory_bytes(path: &str) -> u64 {
+  DIRECTORY_BYTES + 3 * path.len() as u64
+}
+
 fn too_big() -> SysError {
   SysError::new(
     Errno::Efbig,
@@ -90,16 +99,28 @@ struct Cached {
   held: MemoryReservation,
 }
 
+/// The loads of one key from the store that are in flight.
+#[derive(Debug)]
+struct Loads {
+  count: usize,
+  // When this mount last changed the key while any of them was in flight.
+  changed: u64,
+}
+
 #[derive(Debug)]
 struct State {
   paths: HashMap<NodeId, String>,
   ids: HashMap<String, NodeId>,
   next: NodeId,
   directories: BTreeSet<String>,
-  files: HashMap<String, File>,
+  // Pays for `directories`.
+  names: MemoryReservation,
+  files: BTreeMap<String, File>,
   // Cached keys from least to most recently used.
   recent: BTreeMap<u64, String>,
+  // Orders uses of cached contents, and the starts of loads and changes.
   clock: u64,
+  loads: HashMap<String, Loads>,
   budget: MemoryBudget,
   max_object: u64,
 }
@@ -120,10 +141,40 @@ impl State {
     self.paths.get(&node).cloned().ok_or_else(|| stale(node))
   }
 
-  fn add_directory(&mut self, path: &str) {
+  /// Notes that `path` and the directories above it exist, paying for the
+  /// new ones from the budget. It fails with `EDQUOT`, noting none of them,
+  /// if dropping every cached object doesn't make room.
+  fn add_directory(&mut self, path: &str) -> SysResult<()> {
+    let mut missing = Vec::new();
     let mut current = path;
-    while !current.is_empty() && self.directories.insert(current.to_owned()) {
+    while !current.is_empty() && !self.directories.contains(current) {
+      missing.push(current);
       current = parent_of(current).0;
+    }
+    let bytes = missing
+      .iter()
+      .map(|path| directory_bytes(path))
+      .sum::<u64>();
+    let total = self.names.bytes().saturating_add(bytes);
+    loop {
+      match self.names.resize(total) {
+        Ok(()) => break,
+        Err(error) if !self.evict() => return Err(error),
+        Err(_) => {}
+      }
+    }
+    for path in missing {
+      self.directories.insert(path.to_owned());
+    }
+    Ok(())
+  }
+
+  /// Forgets that `path` is a directory, and gives back what it cost.
+  fn remove_directory(&mut self, path: &str) {
+    if self.directories.remove(path) {
+      let total = self.names.bytes().saturating_sub(directory_bytes(path));
+      // Shrinking can't fail.
+      let _ = self.names.resize(total);
     }
   }
 
@@ -138,19 +189,50 @@ impl State {
       cached: None,
     });
     file.size = size;
-    self.add_directory(parent_of(key).0);
+    // The directories above an object exist whether or not the budget has
+    // room to note them; one that isn't noted is found again by lookup.
+    let _ = self.add_directory(parent_of(key).0);
     self.id(key)
   }
 
-  /// Notes `key`'s contents, and caches them if the budget has room.
-  fn fetched(&mut self, key: &str, data: Vec<u8>) -> (NodeId, Arc<Vec<u8>>) {
-    let size = data.len() as u64;
-    let id = self.store(key, size);
-    let data = Arc::new(data);
-    if let Ok(held) = self.reserve(size) {
-      self.cache(key, Arc::clone(&data), held);
+  /// [`store`](Self::store), for a change this mount made to `key`.
+  fn wrote(&mut self, key: &str, size: u64) -> NodeId {
+    self.changed(key);
+    self.store(key, size)
+  }
+
+  /// Notes the start of a load of `key`, and returns when it started.
+  fn begin(&mut self, key: &str) -> u64 {
+    self.clock += 1;
+    let loads = self.loads.entry(key.to_owned()).or_insert(Loads {
+      count: 0,
+      changed: 0,
+    });
+    loads.count += 1;
+    self.clock
+  }
+
+  /// Notes that this mount changed or removed `key`, so that loads of it in
+  /// flight are stale.
+  fn changed(&mut self, key: &str) {
+    if let Some(loads) = self.loads.get_mut(key) {
+      self.clock += 1;
+      loads.changed = self.clock;
     }
-    (id, data)
+  }
+
+  /// Notes the end of a load of `key` that started at `started`, and returns
+  /// whether `key` is unchanged since then.
+  fn end(&mut self, key: &str, started: u64) -> bool {
+    let Some(loads) = self.loads.get_mut(key) else {
+      return true;
+    };
+    let fresh = loads.changed < started;
+    loads.count -= 1;
+    if loads.count == 0 {
+      self.loads.remove(key);
+    }
+    fresh
   }
 
   /// Caches `data` as `key`'s contents, paid for by `held`.
@@ -198,7 +280,7 @@ impl State {
     }
   }
 
-  /// Grows `held` to `bytes` the same way.
+  /// Grows (or shrinks) `held` to `bytes` the same way.
   fn grow(&mut self, held: &mut MemoryReservation, bytes: u64) -> SysResult<()> {
     loop {
       match held.resize(bytes) {
@@ -221,6 +303,7 @@ impl State {
   }
 
   fn forget(&mut self, key: &str) {
+    self.changed(key);
     self.uncache(key);
     self.files.remove(key);
     if let Some(id) = self.ids.remove(key) {
@@ -232,26 +315,84 @@ impl State {
     path.is_empty() || self.directories.contains(path)
   }
 
-  fn local_children(&self, path: &str) -> BTreeMap<String, Kind> {
+  /// The first `limit` entries directly in `path` whose names come after
+  /// `after`, in name order.
+  fn local_children(
+    &self,
+    path: &str,
+    after: Option<&str>,
+    limit: usize,
+  ) -> BTreeMap<String, Kind> {
     let prefix = prefix_of(path);
+    let directories = names_under(&prefix, after, limit, |from| {
+      self
+        .directories
+        .range::<str, _>((from, Bound::Unbounded))
+        .next()
+    });
+    let files = names_under(&prefix, after, limit, |from| {
+      self
+        .files
+        .range::<str, _>((from, Bound::Unbounded))
+        .next()
+        .map(|(key, _)| key)
+    });
     let mut children = BTreeMap::new();
-    for directory in &self.directories {
-      if let Some(name) = directory.strip_prefix(&prefix)
-        && !name.is_empty()
-        && !name.contains('/')
-      {
-        children.insert(name.to_owned(), Kind::Directory);
-      }
+    for name in directories {
+      children.insert(name, Kind::Directory);
     }
-    for key in self.files.keys() {
-      if let Some(name) = key.strip_prefix(&prefix)
-        && !name.contains('/')
-      {
-        children.insert(name.to_owned(), Kind::File);
-      }
+    for name in files {
+      children.insert(name, Kind::File);
+    }
+    while children.len() > limit {
+      children.pop_last();
     }
     children
   }
+}
+
+/// The first `limit` names directly under `prefix` that come after `after`,
+/// from sorted keys that `next` finds from a bound onward. Keys further down
+/// are passed over a subtree at a time, so this takes time in the names it
+/// returns and not in the size of the tree below `prefix`.
+fn names_under<'a>(
+  prefix: &str,
+  after: Option<&str>,
+  limit: usize,
+  next: impl Fn(Bound<&str>) -> Option<&'a String>,
+) -> Vec<String> {
+  let mut names = Vec::new();
+  let mut from = format!("{prefix}{}", after.unwrap_or_default());
+  let mut included = after.is_none();
+  while names.len() < limit {
+    let bound = if included {
+      Bound::Included(from.as_str())
+    } else {
+      Bound::Excluded(from.as_str())
+    };
+    let Some(key) = next(bound) else {
+      break;
+    };
+    let Some(rest) = key.strip_prefix(prefix) else {
+      break;
+    };
+    match rest.split_once('/') {
+      None => {
+        if !rest.is_empty() {
+          names.push(rest.to_owned());
+        }
+        from.clone_from(key);
+        included = false;
+      }
+      // Everything under `name` sorts before `name` followed by '0', the
+      // character after '/'.
+      Some((name, _)) => {
+        from = format!("{prefix}{name}0");
+        included = true;
+      }
+    }
+  }
+  names
 }
 
 fn parent_of(path: &str) -> (&str, &str) {
@@ -331,6 +472,23 @@ type Shared = Arc<Mutex<State>>;
 /// sets, and fails with `EFBIG` instead. A store that can read
 /// [ranges](Blobs::ranges) serves reads of uncached objects without loading
 /// them whole.
+///
+/// An object is paid for before it's loaded: for the size this mount knows,
+/// or else for the largest object it may write (or the whole budget, if
+/// that's smaller), and the reservation is fitted to the object once it
+/// arrives. So loads in flight at once never hold more than the budget,
+/// except for an object larger than its reservation, which is dropped as
+/// soon as it arrives if the budget can't grow to hold it. Over a store that
+/// can't read ranges, an object larger than the budget can't be read. The
+/// directories this mount knows of are paid for from the same budget, so
+/// making one fails with `EDQUOT` when it has no room.
+///
+/// The mount is shared by every sandbox that mounts it. What a load brings
+/// back is cached only if this mount didn't change or remove the object
+/// while it was in flight, and a write whose load was overtaken by another
+/// write loads the object again, so a write that has finished is never
+/// undone by contents older than it. Two writes to one object at once are
+/// still only as atomic as the store's put.
 pub struct BlobFs {
   inner: Inner,
 }
@@ -364,15 +522,18 @@ impl BlobFs {
   pub const CACHE_BYTES: u64 = 64 << 20;
 
   pub fn new(blobs: impl Blobs + 'static) -> Self {
+    let budget = MemoryBudget::new(Self::CACHE_BYTES);
     let mut state = State {
       paths: HashMap::new(),
       ids: HashMap::new(),
       next: ROOT,
       directories: BTreeSet::new(),
-      files: HashMap::new(),
+      names: budget.reserve(0).expect("an empty reservation"),
+      files: BTreeMap::new(),
       recent: BTreeMap::new(),
       clock: 0,
-      budget: MemoryBudget::new(Self::CACHE_BYTES),
+      loads: HashMap::new(),
+      budget,
       max_object: Self::MAX_OBJECT,
     };
     state.paths.insert(ROOT, String::new());
@@ -385,27 +546,38 @@ impl BlobFs {
     }
   }
 
+  /// Declares that `path` is a directory, though no key in the store is
+  /// under it yet. It's left out if the budget has no room for it.
   #[must_use]
   pub fn directory(self, path: &str) -> Self {
-    self.lock().add_directory(path.trim_matches('/'));
+    let _ = self.lock().add_directory(path.trim_matches('/'));
     self
   }
 
-  /// Pays for the objects this mount holds in memory from `budget`, which
-  /// other mounts and stores may share, instead of from a budget of its own.
+  /// Pays for the objects and directories this mount holds in memory from
+  /// `budget`, which other mounts and stores may share, instead of from a
+  /// budget of its own. Directories declared before this are paid for from
+  /// `budget` if it has room for them.
   #[must_use]
   pub fn with_memory_budget(self, budget: MemoryBudget) -> Self {
     {
       let mut state = self.lock();
       while state.evict() {}
+      let names = budget
+        .reserve(state.names.bytes())
+        .or_else(|_| budget.reserve(0));
+      if let Ok(names) = names {
+        state.names = names;
+      }
       state.budget = budget;
     }
     self
   }
 
   /// Limits the objects a write or truncate may make to `bytes`, and at
-  /// most [`MAX_FILE_SIZE`]. Larger objects already in the store can still
-  /// be read.
+  /// most [`MAX_FILE_SIZE`]. It's also what a load reserves for an object
+  /// whose size this mount doesn't know yet. Larger objects already in the
+  /// store can still be read while the budget has room for them.
   #[must_use]
   pub fn with_max_object_size(self, bytes: u64) -> Self {
     self.lock().max_object = bytes.min(MAX_FILE_SIZE);
@@ -460,9 +632,15 @@ impl BlobFs {
           for path in doomed {
             state.forget(&path);
           }
-          state
+          let removed: Vec<String> = state
             .directories
-            .retain(|directory| *directory != key && !directory.starts_with(&prefix));
+            .iter()
+            .filter(|directory| **directory == key || directory.starts_with(&prefix))
+            .cloned()
+            .collect();
+          for directory in removed {
+            state.remove_directory(&directory);
+          }
           Ok(())
         })
       })
@@ -491,20 +669,79 @@ impl Inner {
     Ok(())
   }
 
+  /// Notes the start of a load of `key`.
+  fn begin(&self, state: &mut State, key: &str) -> Load {
+    Load {
+      state: Arc::clone(&self.state),
+      key: key.to_owned(),
+      started: state.begin(key),
+      open: true,
+    }
+  }
+
+  /// Loads the whole of `key` from the store, with a reservation that pays
+  /// for it. The reservation is made before the store is asked, for the size
+  /// this mount knows, or else for the largest object it may write (or its
+  /// whole budget, if that's smaller), and then fitted to the object. So a
+  /// load fails with `EDQUOT` without touching the store when the budget has
+  /// no room, and one that turns out larger than its reservation fails with
+  /// `EDQUOT` as soon as it arrives if the budget can't grow to hold it.
+  fn fetch(&self, key: &str) -> Op<Loaded> {
+    let (held, load) = {
+      let mut state = self.lock();
+      let guess = match state.files.get(key) {
+        Some(file) => file.size,
+        None => state.max_object.min(state.budget.limit()),
+      };
+      let held = match state.reserve(guess) {
+        Ok(held) => held,
+        Err(error) => return Op::err(error),
+      };
+      (held, self.begin(&mut state, key))
+    };
+    let state = Arc::clone(&self.state);
+    self.blobs.get(key).map(move |found| {
+      let mut state = lock(&state);
+      let fresh = load.finish(&mut state);
+      let found = match found {
+        Some(data) => {
+          let mut held = held;
+          state.grow(&mut held, data.len() as u64)?;
+          Some((data, held))
+        }
+        None => None,
+      };
+      Ok(Loaded { found, fresh })
+    })
+  }
+
   /// Asks the store whether `key` is an object, and notes its size if so.
-  /// This loads the object only if the store can't read ranges.
+  /// This loads the object only if the store can't read ranges. If this mount
+  /// changed `key` while the store was being asked, what it knows now is the
+  /// answer instead.
   fn probe(&self, key: String) -> Op<Option<NodeId>> {
     let state = Arc::clone(&self.state);
     if self.blobs.ranges() {
+      let load = self.begin(&mut self.lock(), &key);
       return self.blobs.get_range(&key, 0, 0).map(move |found| {
         let mut state = lock(&state);
+        if !load.finish(&mut state) {
+          return Ok(state.files.contains_key(&key).then(|| state.id(&key)));
+        }
         // Contents cached from before may be stale, so this drops them.
         Ok(found.map(|(_, size)| state.store(&key, size)))
       });
     }
-    self.blobs.get(&key).map(move |found| {
+    self.fetch(&key).map(move |Loaded { found, fresh }| {
       let mut state = lock(&state);
-      Ok(found.map(|data| state.fetched(&key, data).0))
+      if !fresh {
+        return Ok(state.files.contains_key(&key).then(|| state.id(&key)));
+      }
+      Ok(found.map(|(data, held)| {
+        let id = state.store(&key, data.len() as u64);
+        state.cache(&key, Arc::new(data), held);
+        id
+      }))
     })
   }
 
@@ -524,45 +761,59 @@ impl Inner {
   }
 
   /// At most `len` bytes of `key` from `offset`: from the cache, else from a
-  /// range read, else from the whole object.
+  /// range read, else from the whole object. What the store returns is kept
+  /// only if this mount didn't change `key` while it was being read.
   fn read(&self, key: String, offset: u64, len: u32) -> Op<Vec<u8>> {
     if let Some(data) = self.lock().cached(&key) {
       return Op::ok(slice(&data, offset, len).to_vec());
     }
     let state = Arc::clone(&self.state);
     if self.blobs.ranges() {
+      let load = self.begin(&mut self.lock(), &key);
       return self.blobs.get_range(&key, offset, len).map(move |found| {
-        let (mut data, size) = found.ok_or_else(|| SysError::not_found(&key))?;
         let mut state = lock(&state);
-        if state.files.get(&key).is_none_or(|file| file.size != size) {
+        let fresh = load.finish(&mut state);
+        let (mut data, size) = found.ok_or_else(|| SysError::not_found(&key))?;
+        if fresh && state.files.get(&key).is_none_or(|file| file.size != size) {
           state.store(&key, size);
         }
         data.truncate(len as usize);
         Ok(data)
       });
     }
-    self.blobs.get(&key).map(move |found| {
-      let data = found.ok_or_else(|| SysError::not_found(&key))?;
-      let (_, data) = lock(&state).fetched(&key, data);
-      Ok(slice(&data, offset, len).to_vec())
+    self.fetch(&key).map(move |Loaded { found, fresh }| {
+      let (data, held) = found.ok_or_else(|| SysError::not_found(&key))?;
+      let read = slice(&data, offset, len).to_vec();
+      if fresh {
+        let mut state = lock(&state);
+        state.store(&key, data.len() as u64);
+        state.cache(&key, Arc::new(data), held);
+      }
+      Ok(read)
     })
   }
 
   /// The whole of `key`, for a call that changes it, with the reservation
   /// that pays for it. It's taken out of the cache, so that it can be
-  /// changed in place rather than copied.
+  /// changed in place rather than copied. If this mount changes `key` while
+  /// it's being loaded, it's loaded again, so that a change is never made to
+  /// contents older than one that has finished.
   fn take(&self, key: String) -> Op<(Vec<u8>, MemoryReservation)> {
     if let Some(Cached { data, held, .. }) = self.lock().uncache(&key) {
       let data = Arc::try_unwrap(data).unwrap_or_else(|shared| shared.to_vec());
       return Op::ok((data, held));
     }
-    let state = Arc::clone(&self.state);
-    self.blobs.get(&key).map(move |found| {
-      let data = found.ok_or_else(|| SysError::not_found(&key))?;
-      let mut state = lock(&state);
-      state.store(&key, data.len() as u64);
-      let held = state.reserve(data.len() as u64)?;
-      Ok((data, held))
+    let inner = self.clone();
+    self.fetch(&key).and_then(move |Loaded { found, fresh }| {
+      if !fresh {
+        drop(found);
+        return inner.take(key);
+      }
+      let Some((data, held)) = found else {
+        return Op::err(SysError::not_found(&key));
+      };
+      inner.lock().store(&key, data.len() as u64);
+      Op::ok((data, held))
     })
   }
 
@@ -591,7 +842,7 @@ impl Inner {
     self.blobs.put(&key, data).map(move |()| {
       drop(held);
       let mut state = lock(&state);
-      let id = state.store(&key, size);
+      let id = state.wrote(&key, size);
       if let Some((data, copy)) = copy {
         state.cache(&key, data, copy);
       }
@@ -622,16 +873,47 @@ impl Inner {
             change(&mut data);
             inner.put(key, data, held).map(move |_| Ok(before))
           }
-          Err(error) => {
-            // The object is unchanged, so it can go back in the cache.
-            let mut state = inner.lock();
-            if held.resize(before).is_ok() {
-              state.cache(&key, Arc::new(data), held);
-            }
-            Op::err(error)
-          }
+          // The object is unchanged, but another call may have changed it
+          // since it was taken, so it isn't cached again.
+          Err(error) => Op::err(error),
         }
       })
+  }
+}
+
+/// An object loaded whole from the store, if there was one, and whether
+/// this mount left its key alone while it was loaded.
+struct Loaded {
+  found: Option<(Vec<u8>, MemoryReservation)>,
+  fresh: bool,
+}
+
+/// A load from the store in flight. A change this mount makes to the key
+/// meanwhile makes it stale, so that what it brings back isn't cached over
+/// the change.
+#[derive(Debug)]
+struct Load {
+  state: Shared,
+  key: String,
+  started: u64,
+  open: bool,
+}
+
+impl Load {
+  /// Ends the load, and returns whether it's fresh.
+  fn finish(mut self, state: &mut State) -> bool {
+    self.open = false;
+    state.end(&self.key, self.started)
+  }
+}
+
+impl Drop for Load {
+  // A load abandoned before the store answered ends here. One that's
+  // finished was ended under the lock already.
+  fn drop(&mut self) {
+    if self.open {
+      lock(&self.state).end(&self.key, self.started);
+    }
   }
 }
 
@@ -684,7 +966,7 @@ impl FileSystem for BlobFs {
       blobs.list(&prefix).then(move |listed| match listed {
         Ok(keys) if keys.iter().any(|listed| listed.starts_with(&prefix)) => {
           let mut state = lock(&state);
-          state.add_directory(&key);
+          state.add_directory(&key)?;
           Ok(state.id(&key))
         }
         Ok(_) => Err(SysError::not_found(&key)),
@@ -760,8 +1042,10 @@ impl FileSystem for BlobFs {
       (_, Some(_)) => Op::err(SysError::exists(&key)),
       (Kind::Directory, None) => {
         let mut state = self.lock();
-        state.add_directory(&key);
-        Op::ok(state.id(&key))
+        match state.add_directory(&key) {
+          Ok(()) => Op::ok(state.id(&key)),
+          Err(error) => Op::err(error),
+        }
       }
       (Kind::File, None) => {
         let state = Arc::clone(&self.inner.state);
@@ -774,7 +1058,7 @@ impl FileSystem for BlobFs {
             Some(id) => Op::ok(id),
             None => blobs.put(&key, Vec::new()).map(move |()| {
               let mut state = lock(&state);
-              let id = state.store(&key, 0);
+              let id = state.wrote(&key, 0);
               if let Some(file) = state.files.get_mut(&key) {
                 file.mode = mode & mode::PERMS;
               }
@@ -888,17 +1172,20 @@ impl FileSystem for BlobFs {
     let state = Arc::clone(&self.inner.state);
     self.remote_children(&path).map(move |remote| {
       let mut state = lock(&state);
-      let mut entries = state.local_children(&path);
+      let limit = limit.max(1) as usize;
+      let mut entries = state.local_children(&path, cursor.as_deref(), limit + 1);
       for (name, kind) in remote {
         if kind == Kind::Directory {
-          state.add_directory(&join(&path, &name));
+          // Noting it saves a later lookup from asking the store, so it's
+          // skipped if the budget has no room.
+          let _ = state.add_directory(&join(&path, &name));
         }
-        entries.insert(name, kind);
+        if cursor.as_ref().is_none_or(|cursor| name > *cursor) {
+          entries.insert(name, kind);
+        }
       }
-      let limit = limit.max(1) as usize;
       let mut page: Vec<DirEntry> = entries
         .into_iter()
-        .filter(|(name, _)| cursor.as_ref().is_none_or(|cursor| name > cursor))
         .map(|(name, kind)| DirEntry { name, kind })
         .take(limit + 1)
         .collect();
@@ -965,6 +1252,7 @@ impl FileSystem for BlobFs {
           blobs.delete(&source).map(move |()| {
             let mut state = lock(&state);
             state.forget(&target);
+            state.changed(&source);
             let id = state.id(&source);
             state.ids.remove(&source);
             state.paths.insert(id, target.clone());
@@ -981,7 +1269,7 @@ impl FileSystem for BlobFs {
             if let Some((data, copy)) = copy {
               state.cache(&target, data, copy);
             }
-            state.add_directory(parent_of(&target).0);
+            let _ = state.add_directory(parent_of(&target).0);
             Ok(())
           })
         })
@@ -1010,7 +1298,7 @@ impl FileSystem for BlobFs {
     if kind == RemoveKind::Recursive {
       return self.remove_tree(key);
     }
-    if !self.lock().local_children(&key).is_empty() {
+    if !self.lock().local_children(&key, None, 1).is_empty() {
       return Op::err(SysError::not_empty(&key));
     }
     self.remote_children(&key).then(move |listed| {
@@ -1021,7 +1309,7 @@ impl FileSystem for BlobFs {
         Err(error) => return Err(error),
       }
       let mut state = lock(&state);
-      state.directories.remove(&key);
+      state.remove_directory(&key);
       if let Some(id) = state.ids.remove(&key) {
         state.paths.remove(&id);
       }

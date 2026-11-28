@@ -1,6 +1,6 @@
 use pocket_abi::{Effect, Errno, SysError, SysResult};
 
-use crate::{Budget, Op};
+use crate::{Budget, Charge, Op};
 
 /// An HTTP request a process made, as the sandbox hands it to a [`Network`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,11 +13,16 @@ pub struct FetchRequest {
 }
 
 /// What a [`Network`] got back, with the whole body read.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub struct FetchResponse {
   pub status: u16,
   pub headers: Vec<(String, String)>,
   pub body: Vec<u8>,
+  /// What the headers and body hold against the [`Budget`] the fetch was
+  /// given, kept with them until the sandbox counts them as the call's
+  /// reply, so a response nobody has taken yet still counts. A network that
+  /// charges nothing leaves it empty.
+  pub charge: Charge,
 }
 
 /// The effect class a fetch has by its method alone: `GET`, `HEAD` and
@@ -83,9 +88,11 @@ pub trait Network: Send + Sync {
   /// The response's headers and body are read against `budget`, the bytes
   /// the process that made the fetch may still have the host keep: the
   /// network charges them to it as they arrive, and fails with what
-  /// [`Charge::grow`](crate::Charge::grow) returns, `EAGAIN`, once they don't fit, rather than
-  /// read further. It drops the charge with the response, which the sandbox
-  /// then counts as the call's reply. A fetch the host makes for itself,
-  /// such as delivering the outbox, gets [`Budget::unlimited`].
+  /// [`Charge::grow`] returns, `EAGAIN`, once they don't fit, rather than
+  /// read further. It hands the charge back in the response's
+  /// [`charge`](FetchResponse::charge), which holds the bytes until the
+  /// sandbox counts the response as the call's reply, however long that
+  /// waits. A fetch the host makes for itself, such as delivering the
+  /// outbox, gets [`Budget::unlimited`].
   fn fetch(&self, request: FetchRequest, budget: Budget) -> Op<FetchResponse>;
 }

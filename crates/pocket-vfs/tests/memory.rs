@@ -1946,3 +1946,145 @@ fn a_moved_directory_merged_with_the_other_side_knows_its_parent() {
     );
   }
 }
+
+/// The rules under which a commit's writes win over the other side's: see
+/// [`Conflicts::LastWriterWins`].
+const WRITES_WIN: [Conflicts; 3] = [
+  Conflicts::LastWriterWins,
+  Conflicts::Leases,
+  Conflicts::Private,
+];
+
+/// A store with conflict rule `conflicts`, a working tree on it, and a
+/// version holding `/a/b/old` and `/a/b/kept`, a file each. Returns the
+/// store, the working tree checked out at that version, the version, and
+/// the ids of `/a` and `/a/b`.
+fn nested(conflicts: Conflicts) -> (MemoryStore, Memory, pocket_vfs::Version, u64, u64) {
+  let store = MemoryStore::new(MountCaps {
+    conflicts,
+    ..MountCaps::VERSIONED
+  });
+  let fs = store.open();
+  let a = fs
+    .create(fs.root(), "a", Kind::Directory, 0o755, true)
+    .wait()
+    .unwrap();
+  let b = fs
+    .create(a, "b", Kind::Directory, 0o755, true)
+    .wait()
+    .unwrap();
+  for name in ["old", "kept"] {
+    let file = fs.create(b, name, Kind::File, 0o644, true).wait().unwrap();
+    fs.write(file, 0, name.as_bytes().to_vec()).wait().unwrap();
+  }
+  let base = fs.stage().wait().unwrap().unwrap().next;
+  fs.checkout(Some(&base)).wait().unwrap();
+  (store, fs, base, a, b)
+}
+
+/// The names in directory `dir`.
+fn names(fs: &Memory, dir: u64) -> Vec<String> {
+  let (entries, _) = fs.readdir(dir, None, 100).wait().unwrap();
+  let mut names: Vec<_> = entries.into_iter().map(|entry| entry.name).collect();
+  names.sort();
+  names
+}
+
+#[test]
+fn a_write_into_a_directory_the_other_side_removed_puts_it_back() {
+  for conflicts in WRITES_WIN {
+    let (store, ours, base, a, b) = nested(conflicts);
+    let theirs = store.checkout(Some(&base)).unwrap();
+    // We add a file to /a/b and rewrite /a/b/kept; they remove /a whole and
+    // commit first. Our new file lands, back where we made it; what only
+    // they removed stays removed, and the rewritten file goes with it, as it
+    // would had they unlinked only that.
+    let new = ours
+      .create(b, "new", Kind::File, 0o644, true)
+      .wait()
+      .unwrap();
+    ours.write(new, 0, b"ours".to_vec()).wait().unwrap();
+    let kept = ours.lookup(b, "kept").wait().unwrap();
+    ours.write(kept, 0, b"KEPT".to_vec()).wait().unwrap();
+    theirs
+      .unlink(theirs.root(), "a", pocket_abi::RemoveKind::Recursive)
+      .wait()
+      .unwrap();
+    let head = theirs.stage().wait().unwrap().unwrap().next;
+    let staged = ours.stage().wait().unwrap().unwrap();
+    let version = ours
+      .rebase(&staged, &head)
+      .wait()
+      .unwrap_or_else(|error| panic!("{conflicts:?}: {error}"));
+
+    let merged = store.checkout(Some(&version)).unwrap();
+    let root = merged.root();
+    assert_eq!(merged.lookup(root, "a").wait().unwrap(), a, "{conflicts:?}");
+    assert_eq!(merged.lookup(a, "b").wait().unwrap(), b, "{conflicts:?}");
+    assert_eq!(names(&merged, b), ["new"], "{conflicts:?}");
+    let new = merged.lookup(b, "new").wait().unwrap();
+    assert_eq!(
+      merged.read(new, 0, 100).wait().unwrap(),
+      b"ours",
+      "{conflicts:?}"
+    );
+    assert_eq!(
+      merged.getattr(root).wait().unwrap().nlink,
+      3,
+      "{conflicts:?}"
+    );
+    assert_eq!(merged.getattr(a).wait().unwrap().nlink, 3, "{conflicts:?}");
+
+    // The working tree moves onto it, and the next commit goes through.
+    ours.adopt(&staged, &version).wait().unwrap();
+    put_file(&ours, "later", "later");
+    let next = ours.stage().wait().unwrap().unwrap();
+    assert_eq!(next.base, Some(version), "{conflicts:?}");
+  }
+}
+
+#[test]
+fn a_write_into_a_removed_directory_still_conflicts_where_reads_are_checked() {
+  for conflicts in [Conflicts::ValidateReads, Conflicts::Merge] {
+    let (store, ours, base, _, b) = nested(conflicts);
+    let theirs = store.checkout(Some(&base)).unwrap();
+    ours
+      .create(b, "new", Kind::File, 0o644, true)
+      .wait()
+      .unwrap();
+    theirs
+      .unlink(theirs.root(), "a", pocket_abi::RemoveKind::Recursive)
+      .wait()
+      .unwrap();
+    let head = theirs.stage().wait().unwrap().unwrap().next;
+    let staged = ours.stage().wait().unwrap().unwrap();
+    let error = ours.rebase(&staged, &head).wait().unwrap_err();
+    assert_eq!(error.errno, Errno::Estale, "{conflicts:?}: {error}");
+  }
+}
+
+#[test]
+fn a_directory_put_back_yields_to_a_new_one_under_its_name() {
+  for conflicts in WRITES_WIN {
+    let (store, ours, base, _, b) = nested(conflicts);
+    let theirs = store.checkout(Some(&base)).unwrap();
+    ours
+      .create(b, "new", Kind::File, 0o644, true)
+      .wait()
+      .unwrap();
+    // They remove /a and make a new /a in its place.
+    let root = theirs.root();
+    theirs
+      .unlink(root, "a", pocket_abi::RemoveKind::Recursive)
+      .wait()
+      .unwrap();
+    theirs
+      .create(root, "a", Kind::Directory, 0o755, true)
+      .wait()
+      .unwrap();
+    let head = theirs.stage().wait().unwrap().unwrap().next;
+    let staged = ours.stage().wait().unwrap().unwrap();
+    let error = ours.rebase(&staged, &head).wait().unwrap_err();
+    assert_eq!(error.errno, Errno::Estale, "{conflicts:?}: {error}");
+  }
+}

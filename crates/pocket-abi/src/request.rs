@@ -25,7 +25,11 @@ pub const READ_CHUNK: u32 = 1 << 16;
 /// Each variant has a numeric [`opcode`](Self::opcode) and a
 /// [`name`](Self::name), and serializes as JSON with the name in `op`:
 /// `{"op": "stat", "path": "/a"}`. A path is a [`PathRef`] and relative to
-/// its `at` descriptor if it has one. Fields with a default may be left out.
+/// its `at` descriptor if it has one. Fields with a default may be left out,
+/// and a field the variant doesn't have is ignored, so a record a newer
+/// version wrote still reads. A guest's request
+/// header is at most [`MAX_HEADER`](crate::buffers::MAX_HEADER) bytes: byte
+/// buffers travel beside it (see [`buffers`](crate::buffers)).
 ///
 /// What a call does to the outside world is its [`Effect`] class. File
 /// system calls take theirs from the mount they reach, and a [`Fetch`] or

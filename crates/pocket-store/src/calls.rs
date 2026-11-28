@@ -121,9 +121,16 @@ pub struct Timer {
   pub deadline: Timestamp,
 }
 
-/// One effect the sandbox admitted: the request that caused it and its class.
-/// A generation's [`Manifest`](crate::Manifest) keeps the `Immediate` ones,
-/// so they're known after the process that admitted them is gone.
+/// An `Immediate` effect the sandbox admitted: the request that caused it
+/// and its class. The sandbox keeps these until a generation takes them in,
+/// and a generation's [`Manifest`](crate::Manifest) keeps them after that, so
+/// they're known after the process that admitted them is gone. Effects of
+/// the other classes aren't recorded: an abort or a restore undoes them, or
+/// a commit delivers them from the outbox.
+///
+/// A record doesn't hold the call's arguments, only their
+/// [`Arguments`] digest, so a log of many large calls stays small. Records
+/// written before that held them whole, as `input`, which is now ignored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EffectRecord {
@@ -134,8 +141,100 @@ pub struct EffectRecord {
   pub effect: Effect,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub tool: Option<String>,
+  /// The size and digest of a tool call's arguments.
   #[serde(default, skip_serializing_if = "Option::is_none")]
-  pub input: Option<Value>,
+  pub arguments: Option<Arguments>,
+  /// How many times in a row this effect was admitted. Repeats that nothing
+  /// tells apart, such as a run of writes to an `Immediate` mount, share one
+  /// record (see [`EffectRecord::absorb`]).
+  #[serde(default = "one", skip_serializing_if = "is_one")]
+  pub count: u64,
+}
+
+fn one() -> u64 {
+  1
+}
+
+#[allow(
+  clippy::trivially_copy_pass_by_ref,
+  reason = "serde's skip_serializing_if passes a reference"
+)]
+fn is_one(count: &u64) -> bool {
+  *count == 1
+}
+
+impl EffectRecord {
+  /// A record of one effect of class `effect`, admitted for `request`.
+  pub fn new(request: &Request, effect: Effect) -> Self {
+    let (tool, arguments) = match request {
+      Request::Call {
+        name, arguments, ..
+      } => (Some(name.clone()), Some(Arguments::of(arguments))),
+      _ => (None, None),
+    };
+    Self {
+      opcode: request.opcode(),
+      name: request.name().into(),
+      effect,
+      tool,
+      arguments,
+      count: 1,
+    }
+  }
+
+  /// Adds `next` to this record's count if it records the same effect, for
+  /// a log that keeps one record for a run of them. Returns whether it did.
+  pub fn absorb(&mut self, next: &Self) -> bool {
+    let same = self.opcode == next.opcode
+      && self.name == next.name
+      && self.effect == next.effect
+      && self.tool == next.tool
+      && self.arguments == next.arguments;
+    if same {
+      self.count = self.count.saturating_add(next.count);
+    }
+    same
+  }
+
+  /// Appends `record` to `log`, oldest first, [absorbed](Self::absorb) into
+  /// the last record if that records the same effect.
+  pub fn append(log: &mut Vec<Self>, record: Self) {
+    if !log.last_mut().is_some_and(|last| last.absorb(&record)) {
+      log.push(record);
+    }
+  }
+}
+
+/// What an [`EffectRecord`] keeps of a tool call's arguments: how long they
+/// are as JSON text and that text's SHA-256, so a host that logs the calls
+/// it serves can tell which one the record means.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Arguments {
+  /// The length of the arguments as compact JSON text, in bytes.
+  pub bytes: u64,
+  /// The SHA-256 of that text, in lowercase hex.
+  pub sha256: String,
+}
+
+impl Arguments {
+  /// The digest of `arguments`.
+  pub fn of(arguments: &Value) -> Self {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    let text = serde_json::to_vec(arguments).expect("a JSON value encodes");
+    let sha256 =
+      Sha256::digest(&text)
+        .iter()
+        .fold(String::with_capacity(64), |mut hex, byte| {
+          let _ = write!(hex, "{byte:02x}");
+          hex
+        });
+    Self {
+      bytes: text.len() as u64,
+      sha256,
+    }
+  }
 }
 
 #[cfg(test)]
@@ -159,6 +258,48 @@ mod tests {
       effect: Some(effect),
       ..CallRecord::new(1, 7, request, false)
     }
+  }
+
+  #[test]
+  fn a_record_keeps_a_digest_of_the_arguments_and_absorbs_repeats() {
+    let call = |text: &str| Request::Call {
+      name: "notes.post".to_owned(),
+      arguments: serde_json::json!({ "text": text }),
+      effect: None,
+    };
+    let effect = Effect::Immediate { idempotent: false };
+    let record = EffectRecord::new(&call("hi"), effect);
+    let arguments = record.arguments.clone().expect("a digest");
+    assert_eq!(arguments.bytes, br#"{"text":"hi"}"#.len() as u64);
+    assert_eq!(
+      arguments.sha256,
+      "e7b995efa755c5ff3b84d2188b58cb4ae916a59470eb3761df8a814f11763500"
+    );
+    let text = serde_json::to_string(&record).expect("json");
+    assert!(!text.contains("count"), "{text}");
+
+    let mut log = Vec::new();
+    EffectRecord::append(&mut log, record.clone());
+    EffectRecord::append(&mut log, record.clone());
+    EffectRecord::append(&mut log, EffectRecord::new(&call("bye"), effect));
+    EffectRecord::append(&mut log, record.clone());
+    let counts: Vec<u64> = log.iter().map(|record| record.count).collect();
+    assert_eq!(counts, [2, 1, 1]);
+  }
+
+  #[test]
+  fn records_written_with_whole_inputs_still_read() {
+    let old = serde_json::json!({
+      "opcode": 0x0500,
+      "name": "call",
+      "effect": { "class": "immediate", "idempotent": false },
+      "tool": "notes.post",
+      "input": { "text": "x".repeat(64) },
+    });
+    let record: EffectRecord = serde_json::from_value(old).expect("read");
+    assert_eq!(record.tool.as_deref(), Some("notes.post"));
+    assert_eq!(record.arguments, None);
+    assert_eq!(record.count, 1);
   }
 
   #[test]

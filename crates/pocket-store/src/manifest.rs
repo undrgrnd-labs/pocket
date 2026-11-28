@@ -561,6 +561,13 @@ pub trait Manifests: Send + Sync {
   ///
   /// A new generation supersedes the draft, so a log clears the slot
   /// whenever it appends one.
+  ///
+  /// A failure doesn't always leave the slot as it was: a durable log can
+  /// put the draft in the slot, where every reader sees it, and then fail
+  /// to make that survive a crash. A caller that keeps running after a
+  /// failure finds out which with [`draft`](Self::draft): if the slot holds
+  /// this draft's id, a generation that supersedes it must not take in its
+  /// effects again.
   fn save_draft(&self, _draft: Draft) -> Op<()> {
     Op::err(SysError::unsupported("this manifest log has no draft slot"))
   }
@@ -635,7 +642,8 @@ pub trait Manifests: Send + Sync {
 ///
 /// The rest are dropped. Each dropped generation's `effects` move to the
 /// next generation kept, so a restore to any kept generation still reports
-/// every `Immediate` effect admitted since.
+/// every `Immediate` effect admitted since. Consecutive records of the same
+/// effect are counted in one there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Retention {
   /// How many of the newest generations to keep, counting the head.
@@ -707,7 +715,8 @@ fn is_name(name: &str, letter: impl Fn(u8) -> bool) -> bool {
 }
 
 /// Folds the effects of each manifest in `dropped` into the next one kept,
-/// for a prune. `generations` is every generation, oldest first, and `load`
+/// for a prune, a run of records of the same effect becoming one (see
+/// [`EffectRecord::absorb`]). `generations` is every generation, oldest first, and `load`
 /// reads one. Returns the kept manifests whose effects changed, which the
 /// caller must save before it deletes anything.
 pub(crate) fn fold(
@@ -721,7 +730,9 @@ pub(crate) fn fold(
   for &generation in generations {
     if dropped.contains(&generation) {
       if let Some(manifest) = load(generation)? {
-        carried.extend(manifest.effects);
+        for record in manifest.effects {
+          EffectRecord::append(&mut carried, record);
+        }
       }
       continue;
     }
@@ -734,7 +745,9 @@ pub(crate) fn fold(
         format!("generation {generation} vanished during the prune"),
       ));
     };
-    carried.append(&mut manifest.effects);
+    for record in std::mem::take(&mut manifest.effects) {
+      EffectRecord::append(&mut carried, record);
+    }
     manifest.effects = std::mem::take(&mut carried);
     changed.push(manifest);
   }

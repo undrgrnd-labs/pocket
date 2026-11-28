@@ -28,6 +28,7 @@ impl Calling for Called {
   }
 
   fn request(&self, request: Request) -> SysResult<Reply> {
+    self.process.still_here()?;
     if self.host.get().is_none() {
       let host = self.process.host_context()?;
       if let Err(spare) = self.host.set(host) {

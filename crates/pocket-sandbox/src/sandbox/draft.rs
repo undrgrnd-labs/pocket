@@ -11,7 +11,8 @@
 //! running and saves each reply into the slot with the draft
 //! ([`Manifests::save_reply`]) before it lets go of it. The sandbox it left
 //! is done with: from the draft on, a tool call's [`Caller`](crate::Caller)
-//! refuses requests, since what they did there would be lost. A swap-in
+//! refuses requests, since what they did there would be lost, and the host
+//! can't approve a held call there, since the draft holds it too. A swap-in
 //! reads the draft back over a sandbox built on the same manifests, puts the
 //! files, held calls, outbox and effects back, and once the engine is
 //! restored, [resumes](Sandbox::resume) its calls: it takes the draft out of
@@ -24,7 +25,7 @@
 //! [`Manifests::save_reply`]: crate::Manifests::save_reply
 //! [`Manifests::take_draft`]: crate::Manifests::take_draft
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -34,17 +35,18 @@ use std::task::{Context, Poll, Waker};
 
 use futures_channel::oneshot;
 use futures_util::FutureExt;
-use futures_util::future::{AbortHandle, BoxFuture};
-use futures_util::stream::{FuturesUnordered, StreamExt};
+use futures_util::future::BoxFuture;
+use futures_util::stream::StreamExt;
 use futures_util::task::noop_waker;
 use pocket_abi::{
-  CallId, Completion, Errno, Pid, Publish, Reply, SysError, SysResult, Writes, block_on,
-  lock,
+  CallId, Errno, Pid, Publish, Reply, SysError, SysResult, Writes, block_on, lock,
 };
 use pocket_vfs::{BlockingPool, Txn, Version};
 
+use super::calls::{Calls, Finished};
+use super::capture::{Actor, Presence};
 use super::effects::moved_under_draft;
-use super::{CallFuture, Finished, Inner, Process, Sandbox, Slot};
+use super::{Inner, Process, Sandbox, Slot};
 use pocket_store::CallRecord;
 use pocket_store::{
   Draft, Manifests, MountReads, MountVersion, ProcessImage, SavedReply,
@@ -116,11 +118,16 @@ impl Sandbox {
   /// draft is visible, but may not survive a crash, and the sandbox still
   /// counts it as its own.
   ///
-  /// From the draft until the host [keeps](Self::keep) the calls, a request
-  /// through a tool call's [`Caller`](crate::Caller) fails with `ESTALE`:
-  /// if the agent is swapped out, what the request did here would be lost.
-  /// Once the engine carries on here instead, by submitting a request or
-  /// taking a reply, those requests work again.
+  /// From the draft on, a request through a tool call's
+  /// [`Caller`](crate::Caller), and the host's [`release`](Self::release)
+  /// or [`reject`](Self::reject) of a held call, fail with `ESTALE`: if the
+  /// agent is swapped out, what the request did here would be lost, and a
+  /// held call approved here would run again wherever the draft is swapped
+  /// in, since the draft holds it. They work again once the engine carries
+  /// on here, by submitting a request or taking a reply, once a commit
+  /// supersedes the draft, or once the host [carries on](Self::carry_on).
+  /// They fail for good once the host [keeps](Self::keep) the calls or
+  /// [abandons](Self::abandon) the sandbox.
   pub fn draft(&self, images: Vec<ProcessImage>) -> SysResult<Draft> {
     self.capture()?.draft(images)
   }
@@ -238,14 +245,45 @@ impl Sandbox {
   /// [`Caller`](crate::Caller) fails with `ESTALE`, now for good.
   pub fn keep(&self, draft: &Draft) -> Keeper {
     // Before the keeper first polls the calls, which may reach a caller.
-    self.swapped_out();
+    self.root.inner.world.capture.leave();
     let keeper = self.root.keep(draft);
     self.abandon();
     keeper
   }
 
-  fn swapped_out(&self) {
-    self.root.inner.world.presence.leave();
+  /// Keeps the agent in this sandbox after a [`draft`](Self::draft), as
+  /// when the host took it and then decided not to swap the agent out. It
+  /// cancels the draft in the slot ([`Manifests::cancel_draft`]), so it
+  /// can't be swapped in to repeat what happens here, and lets
+  /// [`release`](Self::release), [`reject`](Self::reject) and tool calls'
+  /// [`Caller`](crate::Caller)s act here again. It does nothing if no draft
+  /// stands in the way: none was taken, the engine has carried on here
+  /// already, or a commit superseded it.
+  ///
+  /// Fails with `ESTALE` if the slot no longer holds this sandbox's draft,
+  /// as when a swap-in took it, and once the agent was swapped out of this
+  /// sandbox ([`keep`](Self::keep), [`abandon`](Self::abandon)).
+  ///
+  /// [`Manifests::cancel_draft`]: crate::Manifests::cancel_draft
+  pub fn carry_on(&self) -> SysResult<()> {
+    let world = &self.root.inner.world;
+    let _admission = world.capture.admit_as(Actor::Host)?;
+    if world.capture.presence() != Presence::Drafted {
+      return Ok(());
+    }
+    let canceled = match self.own_draft() {
+      Some(id) => world.manifests.cancel_draft(&id).wait()?,
+      None => true,
+    };
+    if !canceled {
+      return Err(SysError::new(
+        Errno::Estale,
+        "the draft slot no longer holds this sandbox's draft: a swap-in may \
+         have taken it, so the agent may be running elsewhere",
+      ));
+    }
+    world.capture.carry_on();
+    Ok(())
   }
 }
 
@@ -270,16 +308,14 @@ pub struct Keeper {
 struct Kept {
   pid: Pid,
   manifests: Arc<dyn Manifests>,
-  futures: FuturesUnordered<CallFuture>,
-  aborts: HashMap<Slot, AbortHandle>,
-  /// The calls still running here, or answered and not yet saved, and the
-  /// slot each runs in.
-  calls: BTreeMap<CallId, Slot>,
-  /// Replies not yet saved, oldest first: ready before the keeper was
-  /// polled, or refused by the slot.
-  unsaved: Vec<Completion>,
+  /// The calls still running here, or answered and not yet saved, charged
+  /// to the swapped-out process's budget until they're saved or taken
+  /// over.
+  calls: Calls,
   saving: Option<Saving>,
-  attempted: BTreeSet<CallId>,
+  /// The answered calls whose replies failed to save since the last reply
+  /// came, so they aren't tried again until then.
+  attempted: BTreeSet<Slot>,
   has_reply: bool,
   /// Whether the slot refused a reply, so it won't take any more.
   refused: bool,
@@ -290,7 +326,7 @@ struct Kept {
 }
 
 struct Saving {
-  call: CallId,
+  slot: Slot,
   result: BoxFuture<'static, SysResult<bool>>,
 }
 
@@ -304,14 +340,6 @@ impl fmt::Debug for Keeper {
   }
 }
 
-/// What a swap-in takes over from a [`Keeper`].
-struct Handover {
-  futures: FuturesUnordered<CallFuture>,
-  aborts: HashMap<Slot, AbortHandle>,
-  running: BTreeMap<CallId, Slot>,
-  unsaved: Vec<Completion>,
-}
-
 impl Keeper {
   /// The [id](Draft::id) of the draft whose calls this keeps.
   pub fn draft(&self) -> &str {
@@ -320,7 +348,7 @@ impl Keeper {
 
   /// The calls this still keeps, running or answered and not yet saved.
   pub fn calls(&self) -> Vec<CallId> {
-    lock(&self.shared).calls.keys().copied().collect()
+    lock(&self.shared).calls.ids()
   }
 
   /// Whether this keeps no calls: every reply is saved or taken over.
@@ -335,14 +363,14 @@ impl Keeper {
 
   /// Cancels kept calls without undoing their external effects.
   pub fn cancel(&self) {
-    let handover = self.stop();
-    for abort in handover.aborts.values() {
-      abort.abort();
-    }
+    let mut calls = self.stop();
+    let futures = calls.drain();
+    drop(calls);
+    drop(futures);
   }
 
-  /// Stops this keeper and hands over what it kept.
-  fn stop(&self) -> Handover {
+  /// Stops this keeper and hands over the calls it kept.
+  fn stop(&self) -> Calls {
     let mut kept = lock(&self.shared);
     kept.stopped = true;
     if let Some(waker) = kept.waker.take() {
@@ -350,21 +378,11 @@ impl Keeper {
     }
     let saving = kept.saving.take();
     kept.attempted.clear();
-    let unsaved = std::mem::take(&mut kept.unsaved);
-    let running = std::mem::take(&mut kept.calls);
-    let running = running
-      .into_iter()
-      .filter(|(call, _)| !unsaved.iter().any(|reply| reply.id == *call))
-      .collect();
-    let handover = Handover {
-      futures: std::mem::take(&mut kept.futures),
-      aborts: std::mem::take(&mut kept.aborts),
-      running,
-      unsaved,
-    };
+    let empty = kept.calls.empty();
+    let calls = std::mem::replace(&mut kept.calls, empty);
     drop(kept);
     drop(saving);
-    handover
+    calls
   }
 }
 
@@ -375,17 +393,16 @@ impl Kept {
         return Poll::Ready(());
       }
       if self.saving.is_none() {
-        let Some(reply) = self
-          .unsaved
-          .iter()
-          .find(|reply| !self.attempted.contains(&reply.id))
+        let attempted = &self.attempted;
+        let Some((slot, record, result)) =
+          self.calls.oldest_answered(|slot| attempted.contains(&slot))
         else {
           return Poll::Ready(());
         };
         let saved = SavedReply {
           pid: self.pid,
-          call: reply.id,
-          result: reply.result.clone(),
+          call: record.call,
+          result: result.clone(),
         };
         let manifests = Arc::clone(&self.manifests);
         let draft = draft.to_owned();
@@ -405,10 +422,7 @@ impl Kept {
             .await
         }
         .boxed();
-        self.saving = Some(Saving {
-          call: reply.id,
-          result,
-        });
+        self.saving = Some(Saving { slot, result });
       }
       let saving = self.saving.as_mut().expect("save started");
       let result =
@@ -416,15 +430,16 @@ impl Kept {
       if matches!(result, Ok(Poll::Pending)) {
         return Poll::Pending;
       }
-      let call = self.saving.take().expect("save completed").call;
+      let slot = self.saving.take().expect("save completed").slot;
       match result {
         Ok(Poll::Ready(Ok(true))) => {
-          self.calls.remove(&call);
-          self.unsaved.retain(|reply| reply.id != call);
+          // The slot holds the reply now, so a swap-in takes it from there.
+          let saved = self.calls.take(slot);
+          drop(saved);
         }
         Ok(Poll::Ready(Ok(false))) => self.refused = true,
         Ok(Poll::Ready(Err(_))) | Err(_) => {
-          self.attempted.insert(call);
+          self.attempted.insert(slot);
         }
         Ok(Poll::Pending) => unreachable!("pending save returned"),
       }
@@ -433,23 +448,19 @@ impl Kept {
 
   fn poll(&mut self, context: &mut Context<'_>) -> Poll<()> {
     loop {
-      match catch_unwind(AssertUnwindSafe(|| self.futures.poll_next_unpin(context))) {
-        Ok(Poll::Ready(Some(Finished { slot, completion }))) => {
-          self.aborts.remove(&slot);
-          if self.calls.get(&completion.id) == Some(&slot) {
+      match catch_unwind(AssertUnwindSafe(|| {
+        self.calls.futures.poll_next_unpin(context)
+      })) {
+        Ok(Poll::Ready(Some(Finished { slot, result }))) => {
+          if self.calls.answer(slot, result) {
             self.has_reply = true;
             self.attempted.clear();
-            self.unsaved.push(completion);
           }
         }
         Ok(Poll::Ready(None)) => return Poll::Ready(()),
         Ok(Poll::Pending) => return Poll::Pending,
         Err(payload) => {
-          for abort in self.aborts.values() {
-            abort.abort();
-          }
-          self.aborts.clear();
-          self.futures.clear();
+          self.calls.futures.clear();
           let message = payload
             .downcast_ref::<&str>()
             .copied()
@@ -459,16 +470,9 @@ impl Kept {
             OUTCOME_UNKNOWN,
             format!("a kept call panicked: {message}; its outcome is unknown"),
           );
-          for &id in self.calls.keys() {
-            if !self.unsaved.iter().any(|reply| reply.id == id) {
-              self.unsaved.push(Completion {
-                id,
-                result: Err(error.clone()),
-              });
-            }
-          }
+          self.calls.fail_running(&error);
           self.attempted.clear();
-          self.has_reply |= !self.unsaved.is_empty();
+          self.has_reply |= !self.calls.is_empty();
           return Poll::Ready(());
         }
       }
@@ -501,17 +505,25 @@ impl Sandbox {
   /// call's future holds its process, so without this a sandbox kept with
   /// calls in flight would stay in memory until they finished, and a call
   /// nobody polls never finishes; dropping the last handle on a process
-  /// does the same for its calls. Held calls stay held.
+  /// does the same for its calls. Held calls stay held, as a record.
   ///
   /// Only do this once the engine is gone too: it would wait forever for
-  /// the replies. A tool call that goes on past this, as one the host runs
-  /// on a thread of its own can, gets `ESTALE` for any request through its
-  /// [`Caller`](crate::Caller), rather than acting on a sandbox nobody will
+  /// the replies. From here on, nothing acts on the sandbox but the calls
+  /// a [`Keeper`] keeps: the engine's requests, the host's
+  /// [`request`](Self::request), [`release`](Self::release),
+  /// [`reject`](Self::reject), [`commit`](Self::commit) and
+  /// [`capture`](Self::capture), and requests through a tool call's
+  /// [`Caller`](crate::Caller), as one the host runs on a thread of its own
+  /// can make, fail with `ESTALE`, rather than act on a sandbox nobody will
   /// read again.
   pub fn abandon(&self) {
-    self.swapped_out();
+    self.root.inner.world.capture.leave();
     for process in self.root.inner.world.live() {
-      let futures = lock(&process.inner.pending).drain();
+      let futures = {
+        let mut pending = lock(&process.inner.pending);
+        pending.closed = true;
+        pending.drain()
+      };
       drop(futures);
     }
   }
@@ -654,43 +666,22 @@ impl Process {
   /// Hands this process's calls to the outside world to a new [`Keeper`].
   /// The other calls in flight are canceled, and their replies dropped.
   fn keep(&self, draft: &Draft) -> Keeper {
-    let (futures, mut aborts, calls) = {
-      let mut pending = lock(&self.inner.pending);
-      let calls: BTreeMap<CallId, Slot> = pending
-        .calls
-        .iter()
-        .filter(|(_, record)| record.keepable())
-        .map(|(&slot, record)| (record.call, slot))
-        .collect();
-      (
-        std::mem::take(&mut pending.futures),
-        std::mem::take(&mut pending.aborts),
-        calls,
-      )
-    };
-    let kept: BTreeSet<Slot> = calls.values().copied().collect();
-    for (slot, abort) in &aborts {
-      if !kept.contains(slot) {
-        abort.abort();
-      }
-    }
-    aborts.retain(|slot, _| kept.contains(slot));
-    // Drain what's ready already, the canceled calls among it, so only the
-    // kept calls are left running.
+    let calls = lock(&self.inner.pending)
+      .calls
+      .split_off(CallRecord::keepable);
     let mut kept = Kept {
       pid: self.inner.pid,
       manifests: Arc::clone(&self.inner.world.manifests),
-      futures,
-      aborts,
       calls,
       has_reply: false,
-      unsaved: Vec::new(),
       saving: None,
       attempted: BTreeSet::new(),
       refused: false,
       stopped: false,
       waker: None,
     };
+    // Drain what's ready already, the canceled calls among it, so only the
+    // kept calls are left running.
     let waker = noop_waker();
     let mut context = Context::from_waker(&waker);
     let _ = kept.poll(&mut context);
@@ -714,20 +705,9 @@ impl Process {
       ));
     };
     let replies = taken.replies;
-    let handover = keeper
+    let mut handed = keeper
       .filter(|keeper| keeper.draft() == draft.id)
       .map(Keeper::stop);
-    let (running, mut unsaved) = match handover {
-      Some(handover) => {
-        let mut pending = lock(&self.inner.pending);
-        for future in handover.futures {
-          pending.futures.push(future);
-        }
-        pending.aborts.extend(handover.aborts);
-        (handover.running, handover.unsaved)
-      }
-      None => (BTreeMap::new(), Vec::new()),
-    };
 
     let mut unknown = Vec::new();
     for record in draft
@@ -743,15 +723,13 @@ impl Process {
         self.answer(record, saved.result.clone());
         continue;
       }
-      if let Some(index) = unsaved.iter().position(|reply| reply.id == call) {
-        let reply = unsaved.swap_remove(index);
-        self.answer(record, reply.result);
-        continue;
-      }
-      if let Some(&slot) = running.get(&call) {
-        // Its reply comes from the future the keeper handed over, in the
-        // slot it ran in.
-        lock(&self.inner.pending).track(slot, record.clone());
+      // A call the keeper answered or still runs moves here as it is, in
+      // the slot it ran in, so the future the keeper hands over answers it.
+      if let Some(kept) = &mut handed
+        && lock(&self.inner.pending)
+          .calls
+          .move_from(kept, call, record.clone())
+      {
         continue;
       }
       match &record.request {
@@ -759,9 +737,11 @@ impl Process {
           // The call was let in before the swap, so it's counted whatever
           // the limit now.
           let slot = Slot::new();
-          let charge = lock(&self.inner.pending).kept(request.payload_bytes());
+          let charge = lock(&self.inner.pending)
+            .calls
+            .kept(request.payload_bytes());
           if let Some(reply) = self.dispatch(slot, call, request.clone(), charge) {
-            self.complete(slot, call, reply);
+            self.complete(slot, reply);
           }
         }
         _ => {
@@ -780,6 +760,12 @@ impl Process {
         }
       }
     }
+    if let Some(mut kept) = handed {
+      // What the keeper had that the draft doesn't list is canceled.
+      let futures = kept.drain();
+      lock(&self.inner.pending).calls.futures.extend(futures);
+    }
+    self.nudge();
     self.inner.common().unknown.extend(unknown.iter().cloned());
     Ok(unknown)
   }
@@ -788,10 +774,10 @@ impl Process {
   /// and the reply until the engine takes it, so a draft taken before then
   /// still lists the call and carries its reply.
   fn answer(&self, record: &CallRecord, result: SysResult<Reply>) {
-    let slot = Slot::new();
-    lock(&self.inner.pending).track(slot, record.clone());
-    self.inner.charge_reply(Some(slot), &result);
-    self.complete(slot, record.call, result);
+    lock(&self.inner.pending)
+      .calls
+      .answered(Slot::new(), record.clone(), result);
+    self.nudge();
   }
 }
 
@@ -879,12 +865,12 @@ impl Inner {
         && saved.id == draft.id
       {
         self.common().drafted = Some(draft.id.clone());
-        self.world.presence.drafted();
+        self.world.capture.drafted();
       }
       return Err(error);
     }
     self.common().drafted = Some(draft.id.clone());
-    self.world.presence.drafted();
+    self.world.capture.drafted();
     Ok(draft)
   }
 }

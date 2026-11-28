@@ -18,10 +18,87 @@ struct State {
   active: usize,
   frozen: bool,
   closed: bool,
+  presence: Presence,
   owner: Option<ThreadId>,
   blocked: usize,
   waiters: Vec<Waker>,
   deferred: Vec<Box<dyn FnOnce() + Send>>,
+}
+
+/// Whether the agent is in the sandbox: here, perhaps leaving because a
+/// draft was taken, or gone for good once the host kept or abandoned the
+/// sandbox. It lives with the gate's count of what's let in, so each entry
+/// point checks it as it's let in: a request is either let in before a
+/// draft, which the capture waits for and which then holds what it did, or
+/// sees the draft.
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Presence {
+  #[default]
+  Here,
+  Drafted,
+  Gone,
+}
+
+/// Who is asking to be let in, which decides what the agent's
+/// [`Presence`] allows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Actor {
+  /// The engine. A draft doesn't stop it: carrying on here after one puts
+  /// the agent back here. Once the agent is gone, nothing it does would
+  /// last, so it's refused.
+  Engine,
+  /// The host acting on the sandbox itself: its own requests, commits and
+  /// captures. It knows about the draft it took, so only a gone agent
+  /// refuses it.
+  Host,
+  /// The host approving or refusing a held call. A draft carries the held
+  /// calls, so once one is taken, a call approved here would run here and
+  /// again wherever the draft is swapped in: refused until the agent is
+  /// back here.
+  Approval,
+  /// A tool call's [`Caller`](crate::Caller). A kept call's reply tells the
+  /// agent it's done, so what a request did here after a draft would be
+  /// lost if the agent is swapped out: refused until the agent is back
+  /// here.
+  Caller,
+}
+
+fn drafted() -> SysError {
+  SysError::new(
+    Errno::Estale,
+    "a draft was taken of this sandbox, and the agent may be swapped out of \
+     it, so nothing done here may last",
+  )
+}
+
+fn gone() -> SysError {
+  SysError::new(
+    Errno::Estale,
+    "the agent was swapped out of this sandbox, so nothing done here would \
+     last",
+  )
+}
+
+impl Presence {
+  /// What the presence becomes once `actor` is let in, or why it's
+  /// refused: the engine carrying on after a draft puts the agent back
+  /// here.
+  fn admit(self, actor: Actor) -> SysResult<Self> {
+    match (self, actor) {
+      (Self::Here, _) | (Self::Drafted, Actor::Host) => Ok(self),
+      (Self::Drafted, Actor::Engine) => Ok(Self::Here),
+      (Self::Drafted, _) => Err(drafted()),
+      (Self::Gone, _) => Err(gone()),
+    }
+  }
+}
+
+impl State {
+  /// Lets `actor` in as the agent's presence allows.
+  fn present(&mut self, actor: Actor) -> SysResult<()> {
+    self.presence = self.presence.admit(actor)?;
+    Ok(())
+  }
 }
 
 pub(super) struct Admission(Arc<Gate>);
@@ -75,10 +152,67 @@ impl Gate {
     Ok(Admission(Arc::clone(self)))
   }
 
+  /// Lets the engine in, as [`enter`](Self::enter) does, if the agent's
+  /// presence allows it.
+  pub(super) fn enter_as(self: &Arc<Self>, actor: Actor) -> SysResult<Admission> {
+    let mut state = lock(&self.0);
+    if state.closed {
+      return Err(closed());
+    }
+    if state.frozen {
+      return Err(capturing());
+    }
+    state.present(actor)?;
+    state.active += 1;
+    Ok(Admission(Arc::clone(self)))
+  }
+
   pub(super) fn admit(self: &Arc<Self>) -> SysResult<Admission> {
     let mut state = self.thawed()?;
     state.active += 1;
     Ok(Admission(Arc::clone(self)))
+  }
+
+  /// Lets `actor` in once any capture is over, as [`admit`](Self::admit)
+  /// does, if the agent's presence allows it.
+  pub(super) fn admit_as(self: &Arc<Self>, actor: Actor) -> SysResult<Admission> {
+    let mut state = self.thawed()?;
+    state.present(actor)?;
+    state.active += 1;
+    Ok(Admission(Arc::clone(self)))
+  }
+
+  /// Fails as letting `actor` in would, without letting it in or changing
+  /// anything.
+  pub(super) fn check(&self, actor: Actor) -> SysResult<()> {
+    lock(&self.0).presence.admit(actor).map(drop)
+  }
+
+  pub(super) fn presence(&self) -> Presence {
+    lock(&self.0).presence
+  }
+
+  /// Notes that a draft was taken, unless the agent has left already.
+  pub(super) fn drafted(&self) {
+    let mut state = lock(&self.0);
+    if state.presence == Presence::Here {
+      state.presence = Presence::Drafted;
+    }
+  }
+
+  /// Puts the agent back here after a draft, as the engine carrying on or
+  /// the host superseding the draft does.
+  pub(super) fn carry_on(&self) {
+    let mut state = lock(&self.0);
+    if state.presence == Presence::Drafted {
+      state.presence = Presence::Here;
+    }
+  }
+
+  /// Notes that the agent was swapped out, for good. Whatever is let in
+  /// after this as anyone but the sandbox's own calls is refused.
+  pub(super) fn leave(&self) {
+    lock(&self.0).presence = Presence::Gone;
   }
 
   pub(super) fn freeze_after_thaw(self: &Arc<Self>) -> SysResult<Frozen> {
@@ -103,13 +237,14 @@ impl Gate {
   }
 
   pub(super) fn freeze(self: &Arc<Self>) -> SysResult<Frozen> {
-    let state = lock(&self.0);
+    let mut state = lock(&self.0);
     if state.closed {
       return Err(closed());
     }
     if state.frozen {
       return Err(capturing());
     }
+    state.present(Actor::Host)?;
     self.close(state)
   }
 
@@ -265,7 +400,9 @@ impl Capture {
 }
 
 impl Sandbox {
-  /// Closes admission until dropped; refuses unless the root runs alone.
+  /// Closes admission until dropped; refuses unless the root runs alone,
+  /// and with `ESTALE` once the agent was swapped out of the sandbox
+  /// ([`keep`](Self::keep), [`abandon`](Self::abandon)).
   pub fn capture(&self) -> SysResult<Capture> {
     let frozen = self.root.freeze("capture")?;
     Ok(Capture {

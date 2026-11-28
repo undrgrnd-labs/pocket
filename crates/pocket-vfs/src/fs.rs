@@ -14,6 +14,12 @@ pub type WallClock = std::sync::Arc<dyn Fn() -> pocket_abi::Timestamp + Send + S
 /// filesystem chooses. An id is meaningful only to the filesystem that gave
 /// it out, and only until the node is removed. The root directory's id is
 /// [`FileSystem::root`].
+///
+/// An id names what a node is, not how it was reached: every name that
+/// [`lookup`](FileSystem::lookup) resolves to the same file, whether through
+/// a hard link or under another spelling the filesystem matches, such as
+/// `KEY` for `key`, gives the same id. The kernel relies on this to know a
+/// directory a mount hides however the guest reaches it.
 pub type NodeId = u64;
 
 /// How much of a file to ask [`FileSystem::read`] for at a time when reading
@@ -86,17 +92,6 @@ pub trait FileSystem: Send + Sync {
   /// sensitivity and so on. The default is a full POSIX filesystem.
   fn features(&self) -> MountFeatures {
     MountFeatures::default()
-  }
-
-  /// Whether [`lookup`](Self::lookup) may find a name spelled differently
-  /// from the one asked for: `KEY` for `key`, or a decomposed `café` for a
-  /// composed one. The kernel matches mount points by their exact bytes, so
-  /// on such a filesystem it also refuses every other spelling of a mount
-  /// point. The default says so when [`features`](Self::features) report
-  /// names matched without case or normalised.
-  fn folds_names(&self) -> bool {
-    let features = self.features();
-    !features.case_sensitive || features.normalization.is_some()
   }
 
   /// Whether a node's id names the same node after the tree is checked out

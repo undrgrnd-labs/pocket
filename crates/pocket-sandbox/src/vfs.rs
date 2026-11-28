@@ -1,10 +1,12 @@
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::Arc;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 
 use pocket_abi::{
   DirEntry, Errno, Isolation, Kind, Metadata, MountCaps, MountInfo, RemoveKind,
-  RenameMode, SysError, SysResult, Writes,
+  RenameMode, SysError, SysResult, Writes, lock,
 };
 
 use pocket_vfs::Txn;
@@ -27,24 +29,37 @@ pub struct Loc {
 
 struct Mounted {
   parts: Vec<String>,
-  /// `parts`, each [folded](fold).
-  folded: Vec<String>,
   identity: Option<String>,
   fs: Arc<dyn Txn>,
-  /// Whether a lookup in `fs` may find a name under another spelling: see
-  /// [`FileSystem::folds_names`](pocket_vfs::FileSystem::folds_names).
-  folds: bool,
+  covered: Mutex<Covered>,
+}
+
+/// What a mount hides in the tree below it, known by node rather than by
+/// name: a [`NodeId`] names what a node is, so every route to the hidden
+/// node, by another spelling, a hard link, a symlink or a renamed parent,
+/// leads to the mount instead.
+#[derive(Debug, Default, Clone, Copy)]
+struct Covered {
+  /// The directory holding the mount point, once a walk of the mount's path
+  /// as the mount table spells it has found it. It stays the same directory
+  /// wherever it's moved.
+  under: Option<Loc>,
+  /// What `under` holds under the mount point's name, as last looked up.
+  hidden: Option<Loc>,
 }
 
 impl Mounted {
   fn new(parts: Vec<String>, fs: Arc<dyn Txn>) -> Self {
     Self {
-      folded: parts.iter().map(|part| fold(part)).collect(),
-      folds: fs.folds_names(),
       parts,
       identity: None,
       fs,
+      covered: Mutex::new(Covered::default()),
     }
+  }
+
+  fn covered(&self) -> Covered {
+    *lock(&self.covered)
   }
 }
 
@@ -72,16 +87,6 @@ impl fmt::Debug for Vfs {
   }
 }
 
-/// What a path names among the mount points.
-enum MountPoint {
-  /// No mount point.
-  None,
-  /// The mount point of the mount at this position.
-  At(usize),
-  /// [Another spelling](Vfs::respells_mount) of a mount point.
-  Respelled,
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct Walk {
   pub(crate) dir: Loc,
@@ -90,23 +95,6 @@ pub(crate) struct Walk {
 }
 
 impl Walk {
-  /// The walk to `component`, another spelling of a mount point, in `dir`.
-  /// As the last component it names nothing to read and, like the mount
-  /// point itself, can't be made, removed or renamed; anywhere before that
-  /// it fails with `ENOENT`.
-  fn respelled(dir: Loc, path: &str, component: &str, last: bool) -> SysResult<Self> {
-    if !last {
-      return Err(SysError::not_found(format!(
-        "{path}: {component} is another spelling of a mount point"
-      )));
-    }
-    Ok(Self {
-      dir,
-      name: None,
-      target: None,
-    })
-  }
-
   pub(crate) fn existing(&self, path: &str) -> SysResult<Loc> {
     self.target.ok_or_else(|| SysError::not_found(path))
   }
@@ -127,19 +115,6 @@ fn split(path: &str) -> Vec<String> {
     .filter(|part| !part.is_empty() && *part != ".")
     .map(str::to_owned)
     .collect()
-}
-
-/// `name` with case and Unicode normalisation taken out: two names a host
-/// may treat as one, such as `Secrets` and `secrets`, or a composed and a
-/// decomposed `café`, fold to the same string. Mapping to upper case and then
-/// to lower case brings together the characters case folding does, `ς` and
-/// `σ` among them, and composing afterwards undoes any decomposition either
-/// mapping left.
-fn fold(name: &str) -> String {
-  let mapped = name.to_uppercase().to_lowercase();
-  icu_normalizer::ComposingNormalizerBorrowed::new_nfc()
-    .normalize(&mapped)
-    .into_owned()
 }
 
 fn check_path_length(bytes: usize) -> SysResult<()> {
@@ -365,38 +340,114 @@ impl Vfs {
     self.mounts.iter().position(|mount| mount.parts == parts)
   }
 
-  /// Whether `parts`, a path whose last component is looked up in `dir`'s
-  /// mount, is another spelling of a mount point: one that folds to the
-  /// same as a mount's path without being it, where `dir`'s filesystem
-  /// [folds names](pocket_vfs::FileSystem::folds_names). There the lookup
-  /// could find the directory the mount hides, under whatever spelling the
-  /// host holds it, so the kernel refuses the name instead.
-  fn respells_mount(&self, dir: Loc, parts: &[String]) -> bool {
-    if !self.mounts[dir.mount].folds {
-      return false;
-    }
-    let mut folded: Option<Vec<String>> = None;
-    for mount in &self.mounts {
-      if mount.parts.len() != parts.len() || mount.parts == parts {
-        continue;
+  /// Finds, for each mount that hasn't found it yet, the directory its
+  /// mount point is in and what that holds under the mount point's name. A
+  /// mount over a path that isn't there yet tries again on the next walk.
+  fn find_covered(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+    Box::pin(async move {
+      for mount in &self.mounts {
+        let Some((name, parent)) = mount.parts.split_last() else {
+          continue;
+        };
+        if mount.covered().under.is_some() {
+          continue;
+        }
+        let path = format!("/{}", parent.join("/"));
+        let Ok(Some(under)) = self
+          .walk_in(self.root(), &path, true, false)
+          .await
+          .map(|walk| walk.target)
+        else {
+          continue;
+        };
+        if !matches!(self.kind(under).await, Ok(Kind::Directory)) {
+          continue;
+        }
+        let hidden = self.hidden_in(under, name).await;
+        *lock(&mount.covered) = Covered {
+          under: Some(under),
+          hidden,
+        };
       }
-      let folded =
-        folded.get_or_insert_with(|| parts.iter().map(|part| fold(part)).collect());
-      if mount.folded == *folded {
-        return true;
-      }
-    }
-    false
+    })
   }
 
-  /// What `parts`, a path whose last component is looked up in `dir`'s
-  /// mount, names among the mount points.
-  fn mount_point(&self, dir: Loc, parts: &[String]) -> MountPoint {
-    match self.mount_at(parts) {
-      Some(mount) => MountPoint::At(mount),
-      None if self.respells_mount(dir, parts) => MountPoint::Respelled,
-      None => MountPoint::None,
+  /// What `dir` holds under `name`, if anything.
+  async fn hidden_in(&self, dir: Loc, name: &str) -> Option<Loc> {
+    let node = self.fs(dir).lookup(dir.node, name).await.ok()?;
+    Some(Loc {
+      mount: dir.mount,
+      node,
+    })
+  }
+
+  /// The mount that hides `child`, just looked up in `dir`, if one does.
+  /// A mount whose mount point is in `dir` looks again at what `dir` holds
+  /// there first, so a directory made or replaced since is hidden too.
+  async fn covering(&self, dir: Loc, child: Loc) -> Option<usize> {
+    for mount in &self.mounts {
+      let Some(name) = mount.parts.last() else {
+        continue;
+      };
+      if mount.covered().under == Some(dir) {
+        let hidden = self.hidden_in(dir, name).await;
+        lock(&mount.covered).hidden = hidden;
+      }
     }
+    self
+      .mounts
+      .iter()
+      .position(|mount| mount.covered().hidden == Some(child))
+  }
+
+  /// The node `name` names in `dir`, where `parts` is the path to it: the
+  /// root of the mount there, or of the mount that hides what's there, if
+  /// `guest` asks, or else what `dir`'s filesystem has.
+  async fn child(
+    &self,
+    dir: Loc,
+    parts: &[String],
+    name: &str,
+    guest: bool,
+  ) -> SysResult<Loc> {
+    if let Some(mount) = self.mount_at(parts) {
+      return Ok(self.mount_root(mount));
+    }
+    let child = Loc {
+      mount: dir.mount,
+      node: self.fs(dir).lookup(dir.node, name).await?,
+    };
+    if guest && let Some(mount) = self.covering(dir, child).await {
+      return Ok(self.mount_root(mount));
+    }
+    Ok(child)
+  }
+
+  /// Whether the directory `dir` holds, at any depth, something a mount
+  /// hides, which removing `dir` would remove too.
+  async fn holds_hidden(&self, dir: Loc) -> SysResult<bool> {
+    for mount in &self.mounts {
+      let (Some(name), Some(under)) = (mount.parts.last(), mount.covered().under) else {
+        continue;
+      };
+      if under.mount != dir.mount {
+        continue;
+      }
+      let mut at = under.node;
+      loop {
+        if at == dir.node {
+          if self.hidden_in(under, name).await.is_some() {
+            return Ok(true);
+          }
+          break;
+        }
+        match self.fs(dir).parent(at).await {
+          Ok(Some((parent, _))) => at = parent,
+          _ => break,
+        }
+      }
+    }
+    Ok(false)
   }
 
   fn mount_root(&self, mount: usize) -> Loc {
@@ -443,27 +494,43 @@ impl Vfs {
     let mut loc = self.root();
     parents.push(loc);
     for depth in 0..parts.len() {
-      loc = match self.mount_at(&parts[..=depth]) {
-        Some(mount) => self.mount_root(mount),
-        None => Loc {
-          mount: loc.mount,
-          node: self.fs(loc).lookup(loc.node, &parts[depth]).await?,
-        },
-      };
+      loc = self
+        .child(loc, &parts[..=depth], &parts[depth], true)
+        .await?;
       parents.push(loc);
     }
     Ok(parents)
   }
 
+  /// Walks `path` from `base`, or from the root if it's absolute, to the
+  /// directory its last component is in and the node that names, if there
+  /// is one. A symlink as the last component is followed only if
+  /// `follow_last` is set.
   pub(crate) async fn walk(
     &self,
     base: Loc,
     path: &str,
     follow_last: bool,
   ) -> SysResult<Walk> {
+    self.walk_in(base, path, follow_last, true).await
+  }
+
+  /// [`walk`](Self::walk), where a `guest` walk also takes each node a
+  /// mount hides to that mount. Only finding what mounts hide walks
+  /// without, by the mount table's own spelling.
+  async fn walk_in(
+    &self,
+    base: Loc,
+    path: &str,
+    follow_last: bool,
+    guest: bool,
+  ) -> SysResult<Walk> {
     check_path_length(path.len())?;
     if path.is_empty() {
       return Err(SysError::not_found("empty path"));
+    }
+    if guest {
+      self.find_covered().await;
     }
 
     let (mut dir, mut dir_path) = if path.starts_with('/') {
@@ -493,28 +560,21 @@ impl Vfs {
       }
       check_component_length(&component, dir_bytes)?;
 
-      // `mount_at` wants the child's path: push the component on and take it
+      // `child` wants the child's path: push the component on and take it
       // off again, rather than clone the whole path for each component.
       dir_path.push(component.clone());
-      let mount = self.mount_point(dir, &dir_path);
+      let found = self.child(dir, &dir_path, &component, guest).await;
       dir_path.pop();
-      let child = match mount {
-        MountPoint::At(mount) => self.mount_root(mount),
-        MountPoint::Respelled => return Walk::respelled(dir, path, &component, last),
-        MountPoint::None => match self.fs(dir).lookup(dir.node, &component).await {
-          Ok(node) => Loc {
-            mount: dir.mount,
-            node,
-          },
-          Err(error) if error.errno == Errno::Enoent && last => {
-            return Ok(Walk {
-              dir,
-              name: Some(component),
-              target: None,
-            });
-          }
-          Err(error) => return Err(error),
-        },
+      let child = match found {
+        Ok(child) => child,
+        Err(error) if error.errno == Errno::Enoent && last => {
+          return Ok(Walk {
+            dir,
+            name: Some(component),
+            target: None,
+          });
+        }
+        Err(error) => return Err(error),
       };
 
       let kind = self.kind(child).await?;
@@ -601,32 +661,18 @@ impl Vfs {
       .fs(dir)
       .readdir(dir.node, cursor.clone(), limit)
       .await?;
-    // Where names fold, an entry that is another spelling of a mount point
-    // is left out, as a lookup of it is refused.
-    let folds = self.mounts[dir.mount].folds && self.mounts.len() > 1;
-    if cursor.is_some() && !folds {
+    if cursor.is_some() {
       return Ok((entries, next));
     }
     let parts = self.path_of(dir).await?;
-    if folds {
-      let mut child = parts.clone();
-      entries.retain(|entry| {
-        child.push(entry.name.clone());
-        let respelled = self.respells_mount(dir, &child);
-        child.pop();
-        !respelled
-      });
-    }
-    if cursor.is_none() {
-      for mount in &self.mounts {
-        if mount.parts.len() == parts.len() + 1 && mount.parts.starts_with(&parts) {
-          let name = &mount.parts[parts.len()];
-          if !entries.iter().any(|entry| &entry.name == name) {
-            entries.push(DirEntry {
-              name: name.clone(),
-              kind: Kind::Directory,
-            });
-          }
+    for mount in &self.mounts {
+      if mount.parts.len() == parts.len() + 1 && mount.parts.starts_with(&parts) {
+        let name = &mount.parts[parts.len()];
+        if !entries.iter().any(|entry| &entry.name == name) {
+          entries.push(DirEntry {
+            name: name.clone(),
+            kind: Kind::Directory,
+          });
         }
       }
     }
@@ -705,6 +751,15 @@ impl Vfs {
       return Err(SysError::new(
         Errno::Ebusy,
         format!("{path}: is a mount point"),
+      ));
+    }
+    if kind != RemoveKind::File
+      && self.kind(target).await? == Kind::Directory
+      && self.holds_hidden(target).await?
+    {
+      return Err(SysError::new(
+        Errno::Ebusy,
+        format!("{path}: holds what a mount hides"),
       ));
     }
     self.writable(walk.dir, path)?;

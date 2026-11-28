@@ -27,8 +27,25 @@ pub struct Loc {
 
 struct Mounted {
   parts: Vec<String>,
+  /// `parts`, each [folded](fold).
+  folded: Vec<String>,
   identity: Option<String>,
   fs: Arc<dyn Txn>,
+  /// Whether a lookup in `fs` may find a name under another spelling: see
+  /// [`FileSystem::folds_names`](pocket_vfs::FileSystem::folds_names).
+  folds: bool,
+}
+
+impl Mounted {
+  fn new(parts: Vec<String>, fs: Arc<dyn Txn>) -> Self {
+    Self {
+      folded: parts.iter().map(|part| fold(part)).collect(),
+      folds: fs.folds_names(),
+      parts,
+      identity: None,
+      fs,
+    }
+  }
 }
 
 /// A sandbox's mounts seen as one tree: the root filesystem with the others
@@ -55,6 +72,16 @@ impl fmt::Debug for Vfs {
   }
 }
 
+/// What a path names among the mount points.
+enum MountPoint {
+  /// No mount point.
+  None,
+  /// The mount point of the mount at this position.
+  At(usize),
+  /// [Another spelling](Vfs::respells_mount) of a mount point.
+  Respelled,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Walk {
   pub(crate) dir: Loc,
@@ -63,6 +90,23 @@ pub(crate) struct Walk {
 }
 
 impl Walk {
+  /// The walk to `component`, another spelling of a mount point, in `dir`.
+  /// As the last component it names nothing to read and, like the mount
+  /// point itself, can't be made, removed or renamed; anywhere before that
+  /// it fails with `ENOENT`.
+  fn respelled(dir: Loc, path: &str, component: &str, last: bool) -> SysResult<Self> {
+    if !last {
+      return Err(SysError::not_found(format!(
+        "{path}: {component} is another spelling of a mount point"
+      )));
+    }
+    Ok(Self {
+      dir,
+      name: None,
+      target: None,
+    })
+  }
+
   pub(crate) fn existing(&self, path: &str) -> SysResult<Loc> {
     self.target.ok_or_else(|| SysError::not_found(path))
   }
@@ -83,6 +127,19 @@ fn split(path: &str) -> Vec<String> {
     .filter(|part| !part.is_empty() && *part != ".")
     .map(str::to_owned)
     .collect()
+}
+
+/// `name` with case and Unicode normalisation taken out: two names a host
+/// may treat as one, such as `Secrets` and `secrets`, or a composed and a
+/// decomposed `café`, fold to the same string. Mapping to upper case and then
+/// to lower case brings together the characters case folding does, `ς` and
+/// `σ` among them, and composing afterwards undoes any decomposition either
+/// mapping left.
+fn fold(name: &str) -> String {
+  let mapped = name.to_uppercase().to_lowercase();
+  icu_normalizer::ComposingNormalizerBorrowed::new_nfc()
+    .normalize(&mapped)
+    .into_owned()
 }
 
 fn check_path_length(bytes: usize) -> SysResult<()> {
@@ -109,11 +166,7 @@ impl Vfs {
   /// A tree with `root` as its only mount, at `/`.
   pub fn new(root: Arc<dyn Txn>) -> Self {
     Self {
-      mounts: vec![Mounted {
-        parts: Vec::new(),
-        identity: None,
-        fs: root,
-      }],
+      mounts: vec![Mounted::new(Vec::new(), root)],
       root: 0,
       contained: false,
     }
@@ -135,11 +188,7 @@ impl Vfs {
         "{path}: something is already mounted there"
       )));
     }
-    self.mounts.push(Mounted {
-      parts,
-      identity: None,
-      fs,
-    });
+    self.mounts.push(Mounted::new(parts, fs));
     Ok(())
   }
 
@@ -316,6 +365,40 @@ impl Vfs {
     self.mounts.iter().position(|mount| mount.parts == parts)
   }
 
+  /// Whether `parts`, a path whose last component is looked up in `dir`'s
+  /// mount, is another spelling of a mount point: one that folds to the
+  /// same as a mount's path without being it, where `dir`'s filesystem
+  /// [folds names](pocket_vfs::FileSystem::folds_names). There the lookup
+  /// could find the directory the mount hides, under whatever spelling the
+  /// host holds it, so the kernel refuses the name instead.
+  fn respells_mount(&self, dir: Loc, parts: &[String]) -> bool {
+    if !self.mounts[dir.mount].folds {
+      return false;
+    }
+    let mut folded: Option<Vec<String>> = None;
+    for mount in &self.mounts {
+      if mount.parts.len() != parts.len() || mount.parts == parts {
+        continue;
+      }
+      let folded =
+        folded.get_or_insert_with(|| parts.iter().map(|part| fold(part)).collect());
+      if mount.folded == *folded {
+        return true;
+      }
+    }
+    false
+  }
+
+  /// What `parts`, a path whose last component is looked up in `dir`'s
+  /// mount, names among the mount points.
+  fn mount_point(&self, dir: Loc, parts: &[String]) -> MountPoint {
+    match self.mount_at(parts) {
+      Some(mount) => MountPoint::At(mount),
+      None if self.respells_mount(dir, parts) => MountPoint::Respelled,
+      None => MountPoint::None,
+    }
+  }
+
   fn mount_root(&self, mount: usize) -> Loc {
     Loc {
       mount,
@@ -413,11 +496,12 @@ impl Vfs {
       // `mount_at` wants the child's path: push the component on and take it
       // off again, rather than clone the whole path for each component.
       dir_path.push(component.clone());
-      let mount = self.mount_at(&dir_path);
+      let mount = self.mount_point(dir, &dir_path);
       dir_path.pop();
       let child = match mount {
-        Some(mount) => self.mount_root(mount),
-        None => match self.fs(dir).lookup(dir.node, &component).await {
+        MountPoint::At(mount) => self.mount_root(mount),
+        MountPoint::Respelled => return Walk::respelled(dir, path, &component, last),
+        MountPoint::None => match self.fs(dir).lookup(dir.node, &component).await {
           Ok(node) => Loc {
             mount: dir.mount,
             node,
@@ -517,8 +601,23 @@ impl Vfs {
       .fs(dir)
       .readdir(dir.node, cursor.clone(), limit)
       .await?;
+    // Where names fold, an entry that is another spelling of a mount point
+    // is left out, as a lookup of it is refused.
+    let folds = self.mounts[dir.mount].folds && self.mounts.len() > 1;
+    if cursor.is_some() && !folds {
+      return Ok((entries, next));
+    }
+    let parts = self.path_of(dir).await?;
+    if folds {
+      let mut child = parts.clone();
+      entries.retain(|entry| {
+        child.push(entry.name.clone());
+        let respelled = self.respells_mount(dir, &child);
+        child.pop();
+        !respelled
+      });
+    }
     if cursor.is_none() {
-      let parts = self.path_of(dir).await?;
       for mount in &self.mounts {
         if mount.parts.len() == parts.len() + 1 && mount.parts.starts_with(&parts) {
           let name = &mount.parts[parts.len()];

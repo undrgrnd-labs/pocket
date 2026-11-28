@@ -1654,6 +1654,7 @@ dependencies = [
  "futures-channel",
  "futures-util",
  "getrandom 0.4.3",
+ "icu_normalizer",
  "pocket-abi",
  "pocket-contracts",
  "pocket-sandbox",

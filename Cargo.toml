@@ -34,6 +34,7 @@ fs-set-times = "0.20.3"
 futures-channel = "0.3.34"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 getrandom = "0.4.3"
+icu_normalizer = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
 # Pinned upstream llrt, with llrt_modules patched for WASI; see [patch] below.
 llrt_logging = { git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076" }
 llrt_modules = { git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076", default-features = false, features = [

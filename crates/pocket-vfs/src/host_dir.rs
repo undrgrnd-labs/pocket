@@ -1062,6 +1062,10 @@ impl FileSystem for HostDir {
     }
   }
 
+  fn folds_names(&self) -> bool {
+    self.folds
+  }
+
   fn root(&self) -> NodeId {
     ROOT
   }

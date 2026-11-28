@@ -10,15 +10,15 @@
 //! While the agent is out, a [`Keeper`] keeps its calls to the outside world
 //! running and saves each reply into the slot with the draft
 //! ([`Manifests::save_reply`]) before it lets go of it. The sandbox it left
-//! is done with: a kept tool call's [`Caller`](crate::Caller) refuses
-//! requests, since what they did there would be lost. A swap-in reads the
-//! draft back over a sandbox built on the same manifests, puts the files,
-//! held calls, outbox and effects back, and once the engine is restored,
-//! [resumes](Sandbox::resume) its calls: it takes the draft out of the slot
-//! with its replies ([`Manifests::take_draft`]), delivers each reply to the
-//! call it answers, takes over the calls a keeper in this process is still
-//! running, and issues the rest again, or fails them as of unknown outcome
-//! if that isn't safe.
+//! is done with: from the draft on, a tool call's [`Caller`](crate::Caller)
+//! refuses requests, since what they did there would be lost. A swap-in
+//! reads the draft back over a sandbox built on the same manifests, puts the
+//! files, held calls, outbox and effects back, and once the engine is
+//! restored, [resumes](Sandbox::resume) its calls: it takes the draft out of
+//! the slot with its replies ([`Manifests::take_draft`]), delivers each reply
+//! to the call it answers, takes over the calls a keeper in this process is
+//! still running, and issues the rest again, or fails them as of unknown
+//! outcome if that isn't safe.
 //!
 //! [`Manifests::save_draft`]: crate::Manifests::save_draft
 //! [`Manifests::save_reply`]: crate::Manifests::save_reply
@@ -59,7 +59,8 @@ pub const OUTCOME_UNKNOWN: Errno = Errno::Etimedout;
 
 impl Sandbox {
   /// Whether a draft could be taken now: the root process runs alone, every
-  /// call in flight can be [drafted](crate::CallRecord::draftable), every
+  /// call in flight can be [drafted](crate::CallRecord::draftable) or has a
+  /// reply ready that the engine hasn't taken, which the draft carries, every
   /// versioned mount can [restore](Txn::restore) its files on swap-in, and
   /// its working directory and descriptors are on neither transient nor live
   /// mounts. Refuses with `EBUSY` for the first two and transient mounts, and
@@ -69,7 +70,14 @@ impl Sandbox {
   /// [`draft`](Self::draft).
   pub fn draftable(&self) -> SysResult<()> {
     self.root.alone("draft")?;
-    if let Some(call) = self.in_flight().into_iter().find(|call| !call.draftable()) {
+    if let Some(call) = self
+      .root
+      .inner
+      .world
+      .live()
+      .iter()
+      .find_map(Process::undraftable)
+    {
       return Err(SysError::new(
         Errno::Ebusy,
         format!(
@@ -107,6 +115,12 @@ impl Sandbox {
   /// draft reached the slot, as when the slot's directory sync fails: the
   /// draft is visible, but may not survive a crash, and the sandbox still
   /// counts it as its own.
+  ///
+  /// From the draft until the host [keeps](Self::keep) the calls, a request
+  /// through a tool call's [`Caller`](crate::Caller) fails with `ESTALE`:
+  /// if the agent is swapped out, what the request did here would be lost.
+  /// Once the engine carries on here instead, by submitting a request or
+  /// taking a reply, those requests work again.
   pub fn draft(&self, images: Vec<ProcessImage>) -> SysResult<Draft> {
     self.capture()?.draft(images)
   }
@@ -220,8 +234,8 @@ impl Sandbox {
   /// which the draft has already saved, so it's canceled and issued again
   /// on swap-in instead. The sandbox stays in memory, held by the calls,
   /// until the last of them finishes, but nothing a kept call does in it
-  /// would last: from here on, a request through a kept tool call's
-  /// [`Caller`](crate::Caller) fails with `ESTALE`.
+  /// would last: as from the draft, a request through a kept tool call's
+  /// [`Caller`](crate::Caller) fails with `ESTALE`, now for good.
   pub fn keep(&self, draft: &Draft) -> Keeper {
     // Before the keeper first polls the calls, which may reach a caller.
     self.swapped_out();
@@ -231,12 +245,7 @@ impl Sandbox {
   }
 
   fn swapped_out(&self) {
-    self
-      .root
-      .inner
-      .world
-      .swapped_out
-      .store(true, std::sync::atomic::Ordering::Release);
+    self.root.inner.world.presence.leave();
   }
 }
 
@@ -780,11 +789,7 @@ impl Process {
   /// still lists the call and carries its reply.
   fn answer(&self, record: &CallRecord, result: SysResult<Reply>) {
     let slot = Slot::new();
-    {
-      let mut pending = lock(&self.inner.pending);
-      pending.track(slot, record.clone());
-      pending.answered.insert(slot, result.clone());
-    }
+    lock(&self.inner.pending).track(slot, record.clone());
     self.inner.charge_reply(Some(slot), &result);
     self.complete(slot, record.call, result);
   }
@@ -874,10 +879,12 @@ impl Inner {
         && saved.id == draft.id
       {
         self.common().drafted = Some(draft.id.clone());
+        self.world.presence.drafted();
       }
       return Err(error);
     }
     self.common().drafted = Some(draft.id.clone());
+    self.world.presence.drafted();
     Ok(draft)
   }
 }

@@ -18,6 +18,8 @@ const FST_MTIM: u32 = 4;
 const FST_MTIM_NOW: u32 = 8;
 const EVENT_CLOCK: u8 = 0;
 const SUBSCRIPTION_BYTES: u32 = 48;
+/// The most subscriptions one `poll_oneoff` takes; more is `EINVAL`.
+pub(crate) const MAX_SUBSCRIPTIONS: u32 = 4096;
 const EVENT_BYTES: u32 = 32;
 const ABSTIME: u16 = 1;
 /// The bytes of a dirent before its name.
@@ -648,10 +650,12 @@ impl Guest<'_> {
     count: u32,
     out: u32,
   ) -> Status<()> {
-    if count == 0 {
+    if count == 0 || count > MAX_SUBSCRIPTIONS {
       return Err(INVAL);
     }
     let now = u128::from(self.now(Clock::Monotonic).await?);
+    // Read once, for every absolute realtime subscription.
+    let mut realtime = None;
     let mut ready = Vec::new();
     let mut clocks = Vec::new();
     for index in 0..count {
@@ -664,7 +668,11 @@ impl Guest<'_> {
           let deadline = match (self.read_u16(base + 40)? & ABSTIME != 0, id) {
             (false, _) => now + timeout,
             (true, 0) => {
-              now + timeout.saturating_sub(u128::from(self.now(Clock::Realtime).await?))
+              let wall = match realtime {
+                Some(wall) => wall,
+                None => *realtime.insert(u128::from(self.now(Clock::Realtime).await?)),
+              };
+              now + timeout.saturating_sub(wall)
             }
             (true, _) => timeout,
           };
@@ -728,8 +736,11 @@ mod tests {
   use std::pin::pin;
   use std::task::{Context, Poll, Waker};
 
-  use pocket_abi::{CallId, DirEntry, Kernel, Kind, Reply, Request, SysResult};
+  use pocket_abi::{
+    CallId, DirEntry, Kernel, Kind, Reply, Request, SysResult, Timestamp,
+  };
 
+  use super::{ABSTIME, EVENT_CLOCK, MAX_SUBSCRIPTIONS, SUBSCRIPTION_BYTES};
   use crate::guest::{FAULT, Guest, INVAL, MAX_TRANSFER, OVERFLOW, count};
   use crate::{LISTING_BYTES, Paging, Wasi};
 
@@ -766,6 +777,7 @@ mod tests {
           self.largest = self.largest.max(data.len());
           Reply::Count(self.written.unwrap_or(data.len() as u64))
         }
+        Request::Now { .. } => Reply::Time(Timestamp::from_nanos(1_000_000)),
         Request::Random { len } => {
           // In pieces, as the sandbox answers.
           let len = (len as usize).min(64 * 1024);
@@ -924,6 +936,45 @@ mod tests {
         .all(|byte| *byte == 7)
     );
     assert_eq!(harness.memory[MIB as usize + 200_000], 0);
+  }
+
+  #[test]
+  fn poll_oneoff_takes_a_bounded_number_of_subscriptions_and_reads_the_clock_once() {
+    let mut harness = Harness::new(&[]);
+    // Absolute realtime clock subscriptions, all already due.
+    for index in 0..=MAX_SUBSCRIPTIONS {
+      let base = (MIB + SUBSCRIPTION_BYTES * index) as usize;
+      harness.memory[base..base + 8].copy_from_slice(&u64::from(index).to_le_bytes());
+      harness.memory[base + 8] = EVENT_CLOCK;
+      harness.memory[base + 16..base + 20].copy_from_slice(&0_u32.to_le_bytes());
+      harness.memory[base + 24..base + 32].copy_from_slice(&0_u64.to_le_bytes());
+      harness.memory[base + 40..base + 42].copy_from_slice(&ABSTIME.to_le_bytes());
+    }
+    let events = 3 * MIB;
+    assert_eq!(
+      ready(
+        harness
+          .guest()
+          .poll_oneoff(MIB, events, MAX_SUBSCRIPTIONS, OUT)
+      ),
+      Ok(())
+    );
+    assert_eq!(harness.count(), MAX_SUBSCRIPTIONS);
+    assert_eq!(
+      harness.spy.calls, 2,
+      "the monotonic clock once, and the realtime clock once for them all"
+    );
+
+    harness.spy.calls = 0;
+    assert_eq!(
+      ready(
+        harness
+          .guest()
+          .poll_oneoff(MIB, events, MAX_SUBSCRIPTIONS + 1, OUT)
+      ),
+      Err(INVAL)
+    );
+    assert_eq!(harness.spy.calls, 0, "refused before the kernel is asked");
   }
 
   #[test]

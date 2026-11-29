@@ -4,6 +4,7 @@ use pocket_abi::{
   Conflicts, DirEntry, Effect, Errno, Kernel, MountCaps, OpenFlags, Reply, Request,
   SysError, SysResult, ToolDescriptor, lock,
 };
+use pocket_sandbox::VmBuffer;
 use pocket_sandbox::{
   Budget, Caller, FetchRequest, FetchResponse, Host, Manifests, MemoryManifests, Network,
   OutboxEntry, ProcessImage, Sandbox,
@@ -623,8 +624,12 @@ fn checkpoint_refuses_while_calls_are_pending_but_commit_does_not() {
   struct Never;
 
   impl Network for Never {
-    fn fetch(&self, _request: FetchRequest, _budget: Budget) -> Op<FetchResponse> {
-      Op::later(std::future::pending::<SysResult<FetchResponse>>())
+    fn fetch(
+      &self,
+      _request: VmBuffer<FetchRequest>,
+      _budget: Budget,
+    ) -> Op<VmBuffer<FetchResponse>> {
+      Op::later(std::future::pending::<SysResult<VmBuffer<FetchResponse>>>())
     }
   }
 
@@ -891,14 +896,13 @@ fn staged_fetches_are_sent_after_commit_with_an_idempotency_key() {
       Ok(Effect::Staged)
     }
 
-    fn fetch(&self, request: FetchRequest, _budget: Budget) -> Op<FetchResponse> {
-      self.sent.lock().expect("lock").push(request);
-      Op::ok(FetchResponse {
-        status: 201,
-        headers: Vec::new(),
-        body: Vec::new(),
-        ..FetchResponse::default()
-      })
+    fn fetch(
+      &self,
+      request: VmBuffer<FetchRequest>,
+      _budget: Budget,
+    ) -> Op<VmBuffer<FetchResponse>> {
+      self.sent.lock().expect("lock").push(request.into_inner());
+      Op::ok(FetchResponse::unbudgeted(201, Vec::new(), Vec::new()))
     }
   }
 
@@ -1358,13 +1362,16 @@ impl Network for Answers {
     Ok(Effect::Staged)
   }
 
-  fn fetch(&self, _request: FetchRequest, _budget: Budget) -> Op<FetchResponse> {
-    Op::ok(FetchResponse {
-      status: *self.answer.lock().expect("lock"),
-      headers: Vec::new(),
-      body: Vec::new(),
-      ..FetchResponse::default()
-    })
+  fn fetch(
+    &self,
+    _request: VmBuffer<FetchRequest>,
+    _budget: Budget,
+  ) -> Op<VmBuffer<FetchResponse>> {
+    Op::ok(FetchResponse::unbudgeted(
+      *self.answer.lock().expect("lock"),
+      Vec::new(),
+      Vec::new(),
+    ))
   }
 }
 

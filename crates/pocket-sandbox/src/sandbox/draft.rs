@@ -737,10 +737,8 @@ impl Process {
           // The call was let in before the swap, so it's counted whatever
           // the limit now.
           let slot = Slot::new();
-          let charge = lock(&self.inner.pending)
-            .calls
-            .kept(request.payload_bytes());
-          if let Some(reply) = self.dispatch(slot, call, request.clone(), charge) {
+          let request = lock(&self.inner.pending).calls.kept(request.clone());
+          if let Some(reply) = self.dispatch(slot, call, request) {
             self.complete(slot, reply);
           }
         }
@@ -833,7 +831,7 @@ impl Inner {
     let (_, effects) = self.unrecorded();
     let (outbox, sequence) = {
       let common = self.common();
-      (common.outbox.clone(), common.sequence)
+      (common.outbox(), common.sequence)
     };
     let live = self.world.live();
     let draft = Draft {

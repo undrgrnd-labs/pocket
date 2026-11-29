@@ -14,11 +14,11 @@ pub struct Limits {
   /// Calls in flight per process, held ones included. A call is in flight
   /// from the moment its process submits it until its reply is taken.
   pub calls: usize,
-  /// Bytes of guest data that a process's calls in flight keep: what each
-  /// request carries (see
-  /// [`Request::payload_bytes`](pocket_abi::Request::payload_bytes)), from
-  /// when it's submitted, held ones included, until it's done with; and
-  /// each reply, until it's taken. A file read, a `ReadFile` and a spawn's
+  /// Bytes of guest data that a process's calls in flight keep, as each
+  /// takes in memory (see [`HeapSize`](crate::HeapSize)): each request,
+  /// from when it's submitted, held ones included, until it's done with,
+  /// and the record of it the sandbox keeps; and each reply, until it's
+  /// taken. A file read, a `ReadFile` and a spawn's
   /// image set their room aside before they read, and a fetch's response is
   /// counted as it arrives, so each fails with `EAGAIN` once there's no
   /// room rather than read further; a directory page is counted once the
@@ -34,12 +34,15 @@ pub struct Limits {
   /// with `EFBIG`, and the guest can read it in parts instead.
   pub call_bytes: usize,
   /// Bytes of guest data the whole sandbox keeps: every process's calls
-  /// (each up to [`call_bytes`](Self::call_bytes)) and the outbox, which
+  /// (each up to [`call_bytes`](Self::call_bytes)); each process's
+  /// arguments and environment, for as long as it lives; the records of
+  /// `Immediate` effects no generation has taken in; and the outbox, which
   /// holds staged fetches and tool calls until a commit moves them into a
   /// generation. Past it a call fails with `EAGAIN`, as it does past
-  /// `call_bytes`, and so does a staged fetch or tool call, before it runs.
-  /// Like `call_bytes`, one thing larger than this goes ahead when nothing
-  /// else is kept.
+  /// `call_bytes`, and so do a spawn, a staged fetch or tool call, and a
+  /// write that may reach a mount whose writes are `Immediate`, before they
+  /// act. Like `call_bytes`, one thing larger than this goes ahead when
+  /// nothing else is kept.
   pub sandbox_bytes: usize,
   /// Processes the sandbox has at once, the root, running children and
   /// children nobody has waited for yet. The host's own context doesn't

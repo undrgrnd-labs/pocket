@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 pocket-abi.workspace = true
+pocket-contracts.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 wasmparser.workspace = true

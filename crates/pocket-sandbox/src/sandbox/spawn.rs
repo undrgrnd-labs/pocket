@@ -10,6 +10,7 @@ use pocket_abi::{
   Clock, Errno, ExitStatus, Fd, Interest, Kind, MAX_SCRIPT_BYTES, MAX_WASM_BYTES, Pid,
   Reply, Signal, Stdio, SysError, SysResult, Timestamp, lock,
 };
+use pocket_contracts::VmBuffer;
 use std::collections::BTreeMap;
 use std::future::poll_fn;
 use std::sync::{Arc, Mutex};
@@ -270,12 +271,16 @@ impl Inner {
     let limit = self.refuse_early(&spawn)?;
     let (umask, environ) = {
       let state = self.state();
-      (state.umask, state.environ.clone())
+      (state.umask, Vec::clone(&state.environ))
     };
     let path = search_path(spawn.env, &environ);
     let mut argv = vec![spawn.program.to_owned()];
     argv.extend(spawn.args.iter().cloned());
     let (executable, argv) = self.executable(argv, &path, spawn.call).await?;
+    // The child keeps its arguments and environment for as long as it
+    // lives, so they're charged to the sandbox's budget for that long.
+    let argv = VmBuffer::new(&self.world.budget, argv)?;
+    let env = VmBuffer::new(&self.world.budget, spawn.env.to_vec())?;
     let cwd = match spawn.cwd {
       Some(dir) => self.world.vfs.directory(self.base(None)?, dir).await?,
       None => self.state().cwd,
@@ -344,7 +349,7 @@ impl Inner {
         cwd,
         umask,
         args: argv,
-        environ: spawn.env.to_vec(),
+        environ: env,
         fds,
         exit: None,
         finished: false,

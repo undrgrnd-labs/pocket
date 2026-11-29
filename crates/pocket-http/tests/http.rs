@@ -14,7 +14,7 @@ use axum::routing::any;
 use pocket_abi::testing::eventually;
 use pocket_abi::{Errno, SysError, SysResult};
 use pocket_contracts::Op;
-use pocket_contracts::{Budget, FetchRequest, FetchResponse, Network};
+use pocket_contracts::{Budget, FetchRequest, FetchResponse, Network, VmBuffer};
 use pocket_http::{Exchange, Http};
 use serde_json::{Value, json};
 
@@ -238,8 +238,10 @@ fn request(
   }
 }
 
-fn fetch(http: &Http, request: FetchRequest) -> SysResult<FetchResponse> {
-  http.fetch(request, Budget::unlimited()).wait()
+fn fetch(http: &Http, request: FetchRequest) -> SysResult<VmBuffer<FetchResponse>> {
+  http
+    .fetch(VmBuffer::unbudgeted(request), Budget::unlimited())
+    .wait()
 }
 
 fn json_body(response: &FetchResponse) -> Value {
@@ -517,7 +519,10 @@ fn a_body_past_the_budget_fails_and_is_not_retried() {
   let budget = Budget::new("process", 1_000);
   let _held = budget.take(10).expect("room");
   let error = http
-    .fetch(request("GET", "/big", &[], ""), budget.clone())
+    .fetch(
+      VmBuffer::unbudgeted(request("GET", "/big", &[], "")),
+      budget.clone(),
+    )
     .wait()
     .expect_err("over the budget");
   assert_eq!(error.errno, Errno::Eagain, "{error}");
@@ -525,7 +530,7 @@ fn a_body_past_the_budget_fails_and_is_not_retried() {
   assert_eq!(budget.used(), 10, "the refused body gave its bytes back");
   let response = http
     .fetch(
-      request("GET", "/big", &[], ""),
+      VmBuffer::unbudgeted(request("GET", "/big", &[], "")),
       Budget::new("process", 1_000),
     )
     .wait()
@@ -538,7 +543,10 @@ fn a_response_holds_its_bytes_against_the_budget_until_it_is_dropped() {
   let http = fast().allow(server()).build();
   let budget = Budget::new("process", 150_000);
   let first = http
-    .fetch(request("GET", "/big", &[], ""), budget.clone())
+    .fetch(
+      VmBuffer::unbudgeted(request("GET", "/big", &[], "")),
+      budget.clone(),
+    )
     .wait()
     .expect("room for one");
   assert!(
@@ -547,7 +555,10 @@ fn a_response_holds_its_bytes_against_the_budget_until_it_is_dropped() {
     first.body.len()
   );
   let error = http
-    .fetch(request("GET", "/big", &[], ""), budget.clone())
+    .fetch(
+      VmBuffer::unbudgeted(request("GET", "/big", &[], "")),
+      budget.clone(),
+    )
     .wait()
     .expect_err("no room beside the first");
   assert_eq!(error.errno, Errno::Eagain, "{error}");
@@ -750,12 +761,12 @@ fn until_held(key: &str, count: usize) {
 
 /// Sends a request to `/hold/{key}` through each of `callers` at once, and
 /// returns them still waiting.
-fn held(callers: &[&Http], key: &str) -> Vec<Op<FetchResponse>> {
+fn held(callers: &[&Http], key: &str) -> Vec<Op<VmBuffer<FetchResponse>>> {
   callers
     .iter()
     .map(|caller| {
       caller.fetch(
-        request("GET", &format!("/hold/{key}"), &[], ""),
+        VmBuffer::unbudgeted(request("GET", &format!("/hold/{key}"), &[], "")),
         Budget::unlimited(),
       )
     })
@@ -763,7 +774,7 @@ fn held(callers: &[&Http], key: &str) -> Vec<Op<FetchResponse>> {
 }
 
 /// Waits for every request in `pending`, and checks they all succeeded.
-fn all_ok(pending: Vec<Op<FetchResponse>>) {
+fn all_ok(pending: Vec<Op<VmBuffer<FetchResponse>>>) {
   let results: Vec<_> = pending.into_iter().map(Op::wait).collect();
   assert!(results.iter().all(Result::is_ok), "{results:?}");
 }
@@ -833,7 +844,7 @@ fn a_cancelled_fetch_stops_retrying() {
     })
     .build();
   let op = http.fetch(
-    request("GET", "/overloaded/cancelled", &[], ""),
+    VmBuffer::unbudgeted(request("GET", "/overloaded/cancelled", &[], "")),
     Budget::unlimited(),
   );
   wait_for_hits("cancelled", 1);
@@ -861,7 +872,7 @@ fn a_cancelled_fetch_stops_retrying() {
 fn a_fetch_dropped_before_it_is_polled_is_cancelled_too() {
   let http = Http::builder().allow(server()).build();
   drop(http.fetch(
-    request("GET", "/hold/never-polled", &[], ""),
+    VmBuffer::unbudgeted(request("GET", "/hold/never-polled", &[], "")),
     Budget::unlimited(),
   ));
   eventually("the dropped fetch to be counted", || {

@@ -11,7 +11,7 @@ use pocket_abi::{Effect, ToolDescriptor, lock};
 use pocket_vfs::{Blobs, Op};
 use serde_json::{Value, json};
 
-use crate::{Budget, Caller, FetchRequest, FetchResponse, Host, Network};
+use crate::{Budget, Caller, FetchRequest, FetchResponse, Host, Network, VmBuffer};
 
 /// A host with one tool, `messages.post`, an immediate effect that isn't
 /// idempotent. It replies `{ "posted": <arguments> }`.
@@ -90,7 +90,11 @@ impl Default for GatedNetwork {
 }
 
 impl Network for GatedNetwork {
-  fn fetch(&self, request: FetchRequest, _budget: Budget) -> Op<FetchResponse> {
+  fn fetch(
+    &self,
+    request: VmBuffer<FetchRequest>,
+    _budget: Budget,
+  ) -> Op<VmBuffer<FetchResponse>> {
     let number = self.0.fetches.fetch_add(1, Ordering::SeqCst) + 1;
     let gate = Arc::clone(&self.0);
     Op::later(async move {
@@ -104,12 +108,11 @@ impl Network for GatedNetwork {
         }
       })
       .await;
-      Ok(FetchResponse {
-        status: 200,
-        headers: Vec::new(),
-        body: (gate.reply)(&request, number).into_bytes(),
-        ..FetchResponse::default()
-      })
+      Ok(FetchResponse::unbudgeted(
+        200,
+        Vec::new(),
+        (gate.reply)(&request, number).into_bytes(),
+      ))
     })
   }
 }
@@ -172,8 +175,8 @@ impl Store {
 pub struct Legacy(pub Store);
 
 impl Blobs for Legacy {
-  fn get(&self, key: &str) -> Op<Option<Vec<u8>>> {
-    Op::ok(self.0.get(key))
+  fn get(&self, key: &str, max: u64) -> Op<Option<Vec<u8>>> {
+    Op::from(pocket_vfs::get_within(key, self.0.get(key).as_deref(), max))
   }
 
   fn put(&self, key: &str, data: Vec<u8>) -> Op<()> {
@@ -188,9 +191,9 @@ impl Blobs for Legacy {
 pub struct Bucket(pub Store);
 
 impl Blobs for Bucket {
-  fn get(&self, key: &str) -> Op<Option<Vec<u8>>> {
-    let found = self.0.get(key);
-    Op::later(async move { Ok(found) })
+  fn get(&self, key: &str, max: u64) -> Op<Option<Vec<u8>>> {
+    let found = pocket_vfs::get_within(key, self.0.get(key).as_deref(), max);
+    Op::later(async move { found })
   }
 
   fn put(&self, key: &str, data: Vec<u8>) -> Op<()> {
@@ -367,7 +370,11 @@ pub fn cancellation_draft(log: Arc<dyn crate::Manifests>) -> crate::Draft {
       Ok(Effect::Staged)
     }
 
-    fn fetch(&self, _request: FetchRequest, _budget: Budget) -> Op<FetchResponse> {
+    fn fetch(
+      &self,
+      _request: VmBuffer<FetchRequest>,
+      _budget: Budget,
+    ) -> Op<VmBuffer<FetchResponse>> {
       panic!("a staged request must not run before delivery");
     }
   }

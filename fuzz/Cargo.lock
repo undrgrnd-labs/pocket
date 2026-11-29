@@ -870,6 +870,7 @@ name = "pocket-wasi"
 version = "0.1.0"
 dependencies = [
  "pocket-abi",
+ "pocket-contracts",
  "serde",
  "serde_json",
  "wasmparser 0.258.3",

@@ -1,15 +1,15 @@
 use super::{COMMIT_ATTEMPTS, Common, Inner, Process, Slot, unsupported};
-use crate::{Budget, Charge, EffectRecord, OutboxEntry};
+use crate::{Budget, EffectRecord, OutboxEntry};
 use crate::{FetchRequest, FetchResponse};
 use pocket_abi::{
   Body, Effect, Errno, RecoveryAction, RecoveryIssue, Reply, Request, ResponseMode,
   SysError, SysResult, TransactionOutcome, lock,
 };
+use pocket_contracts::VmBuffer;
 use pocket_store::base64;
 use pocket_store::{
   Delivery, HeldCall, Manifest, MountVersion, ProcessImage, delivery_key,
 };
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -32,30 +32,26 @@ impl Common {
     budget: &Budget,
     refuse: bool,
   ) -> SysResult<()> {
+    if refuse {
+      let record = VmBuffer::new(budget, record).map_err(log_full)?;
+      self.keep_effect(record);
+    } else {
+      self.keep_effect(VmBuffer::kept(budget, record));
+    }
+    Ok(())
+  }
+
+  /// Adds `record`, already charged, as [`record_effect`](Self::record_effect)
+  /// does.
+  pub(super) fn keep_effect(&mut self, record: VmBuffer<EffectRecord>) {
+    self.interrupted |= record.effect.interrupts();
     if self.effects.len() + self.taken > self.sealed
       && let Some(last) = self.effects.last_mut()
-      && last.absorb(&record)
+      && last.update(|last| last.absorb(&record))
     {
-      self.interrupted |= record.effect.interrupts();
-      return Ok(());
+      return;
     }
-    let size = record_bytes(&record);
-    let charge = if refuse {
-      budget.take(size).map_err(|mut error| {
-        error.message.push_str(
-          "; a commit moves the effects it records out of memory and makes room",
-        );
-        error
-      })?
-    } else {
-      let mut charge = budget.charge();
-      charge.set(size);
-      charge
-    };
-    self.interrupted |= record.effect.interrupts();
     self.effects.push(record);
-    self.effect_charges.push(charge);
-    Ok(())
   }
 
   /// Lets go of the effects a generation took in, the first `end` of every
@@ -66,43 +62,20 @@ impl Common {
       return;
     }
     self.effects.drain(..count);
-    self.effect_charges.drain(..count);
     self.taken += count;
     if self.effects.capacity() > 2 * self.effects.len() {
       self.effects.shrink_to_fit();
-      self.effect_charges.shrink_to_fit();
     }
   }
 }
 
-/// About how many bytes an effect record holds in memory.
-fn record_bytes(record: &EffectRecord) -> usize {
-  let name = match &record.name {
-    Cow::Owned(name) => name.capacity(),
-    Cow::Borrowed(_) => 0,
-  };
-  size_of::<EffectRecord>()
-    .saturating_add(name)
-    .saturating_add(record.tool.as_ref().map_or(0, String::capacity))
-    .saturating_add(
-      record
-        .arguments
-        .as_ref()
-        .map_or(0, |arguments| arguments.sha256.capacity()),
-    )
-}
-
-/// About how many bytes an outbox entry holds in memory.
-pub(super) fn entry_bytes(entry: &OutboxEntry) -> usize {
-  entry_size(&entry.tool, &entry.arguments, &entry.receipt)
-    .saturating_add(entry.key.as_ref().map_or(0, String::len))
-}
-
-fn entry_size(tool: &str, arguments: &Value, receipt: &Value) -> usize {
-  size_of::<OutboxEntry>()
-    .saturating_add(tool.len())
-    .saturating_add(pocket_abi::json_bytes(arguments))
-    .saturating_add(pocket_abi::json_bytes(receipt))
+/// What an effect that doesn't fit gets: the sandbox's budget is full, and
+/// a commit, which moves the effects it records out of memory, makes room.
+pub(super) fn log_full(mut error: SysError) -> SysError {
+  error
+    .message
+    .push_str("; a commit moves the effects it records out of memory and makes room");
+  error
 }
 
 /// Why a checkpoint can't commit: `path` moved from the version its program
@@ -216,7 +189,7 @@ impl Inner {
     } else {
       Some(self.capture_kernel().await?)
     };
-    let outbox = self.common().outbox.clone();
+    let outbox = self.common().outbox();
     let (recorded, unrecorded) = self.unrecorded();
     let parked: Vec<HeldCall> = self.world.held();
 
@@ -447,7 +420,7 @@ impl Inner {
     let mut common = self.common();
     let end = common.taken + common.effects.len();
     common.sealed = end;
-    (end, common.effects.clone())
+    (end, common.effects())
   }
 
   /// Notes that a generation took in the effects before `recorded`, and
@@ -525,7 +498,11 @@ impl Inner {
     }
   }
 
-  async fn send(&self, entry: &OutboxEntry, key: &str) -> SysResult<FetchResponse> {
+  async fn send(
+    &self,
+    entry: &OutboxEntry,
+    key: &str,
+  ) -> SysResult<VmBuffer<FetchResponse>> {
     let network = self
       .world
       .network
@@ -543,58 +520,79 @@ impl Inner {
       body: body_from_json(field("body")).map_err(decode)?,
     };
     // The host delivers the outbox for itself, not for a process.
-    network.fetch(request, Budget::unlimited()).await
+    network
+      .fetch(VmBuffer::unbudgeted(request), Budget::unlimited())
+      .await
   }
 
-  #[allow(clippy::too_many_arguments)]
+  /// Serves `request`, a fetch, for `call`. The request's parts move into
+  /// the [`FetchRequest`] the network gets, which keeps the request's
+  /// charge, and the response's parts are charged as they arrive, until
+  /// the call's reply holds them.
   pub(super) async fn fetch(
     &self,
-    request: &Request,
+    request: VmBuffer<Request>,
     call: Option<Slot>,
-    method: &str,
-    url: &str,
-    headers: &[(String, String)],
-    body: &Body,
-    response: ResponseMode,
-    effect: Option<Effect>,
   ) -> SysResult<Reply> {
-    let body = match body {
-      Body::Empty => Vec::new(),
-      Body::Bytes(bytes) => bytes.clone(),
-      Body::Stream => return Err(unsupported(request)),
+    let Request::Fetch {
+      body,
+      response,
+      effect,
+      ..
+    } = &*request
+    else {
+      unreachable!("fetch is called for Fetch")
     };
-    if response == ResponseMode::Stream {
-      return Err(unsupported(request));
+    if matches!(body, Body::Stream) || *response == ResponseMode::Stream {
+      return Err(unsupported(&request));
     }
+    let effect = *effect;
     let network = self
       .world
       .network
       .clone()
-      .ok_or_else(|| unsupported(request))?;
-    let fetch = FetchRequest {
-      method: method.to_owned(),
-      url: url.to_owned(),
-      headers: headers.to_vec(),
-      body,
+      .ok_or_else(|| unsupported(&request))?;
+    // Only its opcode and name are read once its parts have moved.
+    let shell = Request::Fetch {
+      method: String::new(),
+      url: String::new(),
+      headers: Vec::new(),
+      body: Body::Empty,
+      response: ResponseMode::Buffered,
+      effect,
     };
+    let fetch = request.map(|request| match request {
+      Request::Fetch {
+        method,
+        url,
+        headers,
+        body,
+        ..
+      } => FetchRequest {
+        method,
+        url,
+        headers,
+        body: match body {
+          Body::Bytes(bytes) => bytes,
+          Body::Empty | Body::Stream => Vec::new(),
+        },
+      },
+      _ => unreachable!("fetch is called for Fetch"),
+    });
     let effect = network.classify(&fetch, effect)?;
-    self.admit(request, effect)?;
-    self.record(request, effect)?;
+    self.admit(&shell, effect)?;
+    self.record(&shell, effect)?;
     self.admitted(call, effect);
 
     if effect == Effect::Staged {
+      let fetch = fetch.into_inner();
       let arguments = serde_json::json!({
         "method": fetch.method,
         "url": fetch.url,
         "headers": fetch.headers,
         "body": body_to_json(fetch.body),
       });
-      let charge = self
-        .world
-        .budget
-        .take(entry_size(FETCH_TOOL, &arguments, &Value::Null))
-        .map_err(outbox_full)?;
-      self.stage(FETCH_TOOL, arguments, Value::Null, charge)?;
+      self.stage(FETCH_TOOL, arguments, Value::Null, true)?;
       return Ok(Reply::Response {
         status: 202,
         headers: Vec::new(),
@@ -603,17 +601,17 @@ impl Inner {
     }
 
     let budget = lock(&self.pending).calls.budget.clone();
+    let response = network.fetch(fetch, budget).await?;
+    // The response's buffer has held it since it arrived, and the call's
+    // reply goes on holding it until the engine takes it.
+    if let Some(call) = call {
+      lock(&self.pending).calls.arrived(call, response.size());
+    }
     let FetchResponse {
       status,
       headers,
       body,
-      charge,
-    } = network.fetch(fetch, budget).await?;
-    // The network's charge has held the response since it arrived, and
-    // goes on holding it as the reply's until the engine takes it.
-    if let Some(call) = call {
-      lock(&self.pending).calls.adopt(call, charge);
-    }
+    } = response.into_inner();
     Ok(Reply::Response {
       status,
       headers,
@@ -632,26 +630,32 @@ impl Inner {
     Ok(())
   }
 
-  /// Adds an entry to the outbox, which `charge` holds the bytes of.
+  /// Adds an entry to the outbox, charged to the sandbox's budget: with
+  /// `refuse`, refused with `EAGAIN` if the budget has no room, for a call
+  /// not yet made, and otherwise counted whatever the limit.
   fn stage(
     &self,
     tool: &str,
     arguments: Value,
     receipt: Value,
-    charge: Charge,
+    refuse: bool,
   ) -> SysResult<()> {
+    let entry = OutboxEntry {
+      sequence: 0,
+      tool: tool.to_owned(),
+      arguments,
+      receipt,
+      key: None,
+    };
+    let mut entry = if refuse {
+      VmBuffer::new(&self.world.budget, entry).map_err(outbox_full)?
+    } else {
+      VmBuffer::kept(&self.world.budget, entry)
+    };
     let mut common = self.common();
     let sequence = common.next_sequence()?;
-    common.stage(
-      OutboxEntry {
-        sequence,
-        tool: tool.to_owned(),
-        arguments,
-        receipt,
-        key: None,
-      },
-      charge,
-    );
+    entry.update(|entry| entry.sequence = sequence);
+    common.stage(entry);
     Ok(())
   }
 
@@ -683,14 +687,8 @@ impl Inner {
     self.admit(request, effect)?;
     // A staged call goes in the outbox once the host answers it, so the room
     // for its arguments is taken first: past the limit it doesn't run.
-    let charge = if effect == Effect::Staged {
-      Some(
-        self
-          .world
-          .budget
-          .take(entry_size(name, arguments, &Value::Null))
-          .map_err(outbox_full)?,
-      )
+    let room = if effect == Effect::Staged {
+      Some(VmBuffer::new(&self.world.budget, arguments.clone()).map_err(outbox_full)?)
     } else {
       None
     };
@@ -698,10 +696,10 @@ impl Inner {
     self.admitted(call, effect);
     let caller = crate::host::caller(Process::unowned(Arc::clone(self)));
     let value = host.call(&caller, name, arguments.clone(), effect).await?;
-    if let Some(mut charge) = charge {
-      // The receipt comes from the host, so it's counted whatever the limit.
-      charge.set(entry_size(name, arguments, &value));
-      self.stage(name, arguments.clone(), value.clone(), charge)?;
+    if let Some(room) = room {
+      // The receipt comes from the host, so the entry is counted whatever
+      // the limit; the room its arguments took is given back as it is.
+      self.stage(name, room.into_inner(), value.clone(), false)?;
     }
     Ok(Reply::Json(value))
   }

@@ -70,6 +70,13 @@ impl Guest<'_> {
     if self.wasi.checkpoint.buffer.is_none() {
       return Some("the command has no Asyncify buffer to unwind into".to_owned());
     }
+    if self.wasi.checkpoint.overflowed() {
+      return Some(
+        "the import made more kernel calls than its journal keeps, so it can't be \
+         replayed"
+          .to_owned(),
+      );
+    }
     let kind = match pending {
       Pending::Transfer { fd, .. } => match self.kernel.begin(Request::Fstat { fd }) {
         Blocked::Ready(Ok(Reply::Metadata(metadata))) => Some(metadata.kind),

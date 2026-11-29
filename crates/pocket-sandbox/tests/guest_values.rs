@@ -6,6 +6,7 @@
 use pocket_abi::{
   Body, Effect, Errno, Kernel, MountCaps, Request, ResponseMode, SysResult,
 };
+use pocket_sandbox::VmBuffer;
 use pocket_sandbox::testing::GatedNetwork;
 use pocket_sandbox::{
   Budget, FetchRequest, FetchResponse, HeldCall, MemoryManifests, Network,
@@ -208,7 +209,11 @@ impl Network for HonorsKeys {
     self.0.classify(request, requested)
   }
 
-  fn fetch(&self, request: FetchRequest, budget: Budget) -> Op<FetchResponse> {
+  fn fetch(
+    &self,
+    request: VmBuffer<FetchRequest>,
+    budget: Budget,
+  ) -> Op<VmBuffer<FetchResponse>> {
     self.0.fetch(request, budget)
   }
 }

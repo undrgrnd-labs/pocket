@@ -104,6 +104,7 @@ impl Process {
     if let Some(error) = self.inner.refused(&request) {
       return Err(error);
     }
+    let request = self.inner.counted(request);
     block_on(self.inner.guarded_io(request, None, false)).map(drop)
   }
 }

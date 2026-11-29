@@ -17,6 +17,7 @@ use pocket_abi::{
   Clock, Fd, Library, OpenFlags, RecoveryAction, RecoveryIssue, SysError, SysResult,
   Timestamp, TransactionOutcome,
 };
+use pocket_contracts::VmBuffer;
 use pocket_store::{Manifest, Manifests, MemoryManifests};
 use pocket_vfs::{BlockingPool, Objects, Offload, Txn, WallClock};
 use std::collections::{BTreeMap, BTreeSet};
@@ -386,12 +387,10 @@ impl Builder {
         common: Mutex::new(Common {
           entropy: self.entropy,
           effects: Vec::new(),
-          effect_charges: Vec::new(),
           taken: 0,
           sealed: 0,
           interrupted: false,
           outbox: Vec::new(),
-          staged: Vec::new(),
           sequence: 0,
           drafted: None,
           committed: BTreeMap::new(),
@@ -404,8 +403,8 @@ impl Builder {
       state: Mutex::new(State {
         cwd,
         umask: UMASK,
-        args: self.args,
-        environ: self.environ,
+        args: VmBuffer::kept(&budget, self.args),
+        environ: VmBuffer::kept(&budget, self.environ),
         fds: fds.clone(),
         exit: None,
         finished: false,
@@ -443,8 +442,8 @@ fn host(
     state: Mutex::new(State {
       cwd,
       umask: UMASK,
-      args: Vec::new(),
-      environ: root.state().environ.clone(),
+      args: VmBuffer::kept(&root.world.budget, Vec::new()),
+      environ: VmBuffer::kept(&root.world.budget, Vec::clone(&root.state().environ)),
       fds,
       exit: None,
       finished: false,

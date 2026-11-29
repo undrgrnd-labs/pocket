@@ -1,5 +1,5 @@
 use pocket_abi::{
-  Effect, Errno, Kernel, MountCaps, OpenFlags, Reply, Request, ToolDescriptor,
+  Effect, Errno, Kernel, MountCaps, OpenFlags, RemoveKind, Reply, Request, ToolDescriptor,
 };
 use pocket_sandbox::{
   Caller, Draft, EffectRecord, Host, Limits, MemoryManifests, ProcessImage, Sandbox,
@@ -169,6 +169,62 @@ fn writes_leave_one_record_for_a_run_and_none_once_committed() {
     assert_eq!(after.len(), usize::from(caps == MountCaps::EXTERNAL));
     assert!(after.iter().all(|record| record.count == 1));
   }
+}
+
+/// Records that differ from the last one aren't absorbed into it, so writes
+/// that take turns add one record each; on the blocking path nothing used
+/// to stop them.
+#[test]
+fn alternating_writes_to_an_immediate_mount_cannot_grow_the_effect_log_past_the_budget() {
+  let limit = 64 << 10;
+  let sandbox = Sandbox::builder()
+    .root(MemoryStore::new(MountCaps::EXTERNAL).open())
+    .manifests(MemoryManifests::new("alternating"))
+    .limits(Limits {
+      sandbox_bytes: limit,
+      ..Limits::default()
+    })
+    .build()
+    .unwrap();
+  let mut root = sandbox.root();
+  let mkdir = || Request::Mkdir {
+    path: "/d".into(),
+    recursive: false,
+    mode: 0o755,
+  };
+  let rmdir = || Request::Remove {
+    path: "/d".into(),
+    kind: RemoveKind::EmptyDir,
+  };
+  let mut refused = None;
+  for turn in 0..100_000 {
+    let request = if turn % 2 == 0 { mkdir() } else { rmdir() };
+    match root.block(request) {
+      Ok(_) => {}
+      Err(error) => {
+        assert_eq!(error.errno, Errno::Eagain, "{error}");
+        refused = Some(turn);
+        break;
+      }
+    }
+  }
+  let refused = refused.expect("the log fills up");
+  let records = sandbox.unrecorded().len();
+  assert!(
+    records * size_of::<EffectRecord>() <= limit,
+    "{records} records for a budget of {limit}"
+  );
+  // The refused write wasn't made.
+  let exists = root.block(Request::Stat {
+    path: "/d".into(),
+    follow: true,
+  });
+  assert_eq!(exists.is_ok(), refused % 2 == 1);
+
+  // A commit takes the log out of memory and makes room.
+  sandbox.commit().unwrap();
+  let request = if refused % 2 == 0 { mkdir() } else { rmdir() };
+  root.block(request).unwrap();
 }
 
 #[test]

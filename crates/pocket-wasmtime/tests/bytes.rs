@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use pocket_abi::{Exit, Runner, lock};
+use pocket_sandbox::VmBuffer;
 use pocket_sandbox::{Budget, FetchRequest, FetchResponse, Network, Run, Sandbox};
 use pocket_vfs::{BlobFs, Blobs, Op};
 use pocket_wasmtime::WasmRunner;
@@ -36,8 +37,11 @@ fn every_byte() -> Vec<u8> {
 struct Slow(Arc<Mutex<BTreeMap<String, Vec<u8>>>>);
 
 impl Blobs for Slow {
-  fn get(&self, key: &str) -> Op<Option<Vec<u8>>> {
-    later(lock(&self.0).get(key).cloned())
+  fn get(&self, key: &str, max: u64) -> Op<Option<Vec<u8>>> {
+    match pocket_vfs::get_within(key, lock(&self.0).get(key).map(Vec::as_slice), max) {
+      Ok(found) => later(found),
+      Err(error) => Op::err(error),
+    }
   }
 
   fn put(&self, key: &str, data: Vec<u8>) -> Op<()> {
@@ -50,14 +54,13 @@ impl Blobs for Slow {
 struct Echo(Arc<Mutex<Vec<Vec<u8>>>>);
 
 impl Network for Echo {
-  fn fetch(&self, request: FetchRequest, _budget: Budget) -> Op<FetchResponse> {
-    lock(&self.0).push(request.body);
-    later(FetchResponse {
-      status: 200,
-      headers: Vec::new(),
-      body: every_byte(),
-      ..FetchResponse::default()
-    })
+  fn fetch(
+    &self,
+    request: VmBuffer<FetchRequest>,
+    _budget: Budget,
+  ) -> Op<VmBuffer<FetchResponse>> {
+    lock(&self.0).push(request.into_inner().body);
+    later(FetchResponse::unbudgeted(200, Vec::new(), every_byte()))
   }
 }
 

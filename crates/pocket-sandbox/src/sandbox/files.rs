@@ -7,6 +7,7 @@ use pocket_abi::{
   READDIR_PAGE, RemoveKind, RenameMode, Reply, Request, SysError, SysResult, Timestamp,
   Whence, lock,
 };
+use pocket_contracts::{VmBuffer, VmBytes};
 use pocket_vfs::{Attr, FILE_READ_CHUNK};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -105,15 +106,55 @@ impl Inner {
       .record_effect(record, &self.world.budget, refuse)
   }
 
-  pub(super) fn wrote(&self, request: &Request, loc: Loc) {
+  /// Room in the sandbox's budget for the record of `request`, a write that
+  /// may reach a mount whose writes are `Immediate` effects, taken before
+  /// it acts: past the limit the write is refused with `EAGAIN` rather than
+  /// make the effect log grow past it. `loc` is where it writes, if that's
+  /// known before it acts. A write that can't reach such a mount needs no
+  /// room.
+  pub(super) fn record_room(
+    &self,
+    request: &Request,
+    loc: Option<Loc>,
+  ) -> SysResult<Option<VmBuffer<EffectRecord>>> {
+    let effect = match loc {
+      Some(loc) => match self.world.vfs.caps(loc).write_effect() {
+        Some(effect @ Effect::Immediate { .. }) => effect,
+        _ => return Ok(None),
+      },
+      None if self.world.vfs.writes_effects() => Effect::Immediate { idempotent: false },
+      None => return Ok(None),
+    };
+    let record = EffectRecord::new(request, effect);
+    VmBuffer::new(&self.world.budget, record)
+      .map(Some)
+      .map_err(super::effects::log_full)
+  }
+
+  /// Notes that `request` wrote to `loc`, recording its effect, if that's
+  /// `Immediate`, in `room`, the room [`record_room`](Self::record_room)
+  /// took for it.
+  pub(super) fn wrote(
+    &self,
+    request: &Request,
+    loc: Loc,
+    room: Option<VmBuffer<EffectRecord>>,
+  ) {
     if !self.world.vfs.caps(loc).is_transient() {
       super::writeback::update_bytes(&self.world.dirty_bytes, |bytes| {
         bytes.saturating_add(1)
       });
     }
-    if let Some(effect) = self.world.vfs.caps(loc).write_effect() {
+    match (self.world.vfs.caps(loc).write_effect(), room) {
+      (Some(effect @ Effect::Immediate { .. }), Some(mut room)) => {
+        room.update(|record| record.effect = effect);
+        self.common().keep_effect(room);
+      }
       // The write has happened, so its record is kept whatever the budget.
-      let _ = self.keep_record(request, effect, false);
+      (Some(effect), None) => {
+        let _ = self.keep_record(request, effect, false);
+      }
+      _ => {}
     }
   }
 
@@ -655,7 +696,7 @@ impl Inner {
     &self,
     fd: Fd,
     offset: Option<u64>,
-    data: Vec<u8>,
+    data: VmBytes,
     wait_for_pipe: bool,
   ) -> SysResult<(Reply, Option<Loc>)> {
     let file = self.file(fd)?;
@@ -681,6 +722,8 @@ impl Inner {
       Target::Pipe(_) => return Err(SysError::bad_fd(fd)),
     };
     self.world.vfs.writable(loc, &fd.to_string())?;
+    // The mount keeps what's written under a budget of its own.
+    let data = data.into_inner();
     let (position, written) = if flags.append {
       let length = data.len() as u64;
       (self.append(loc, data).await?, length)

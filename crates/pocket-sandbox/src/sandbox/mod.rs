@@ -59,7 +59,7 @@ pub use capture::Capture;
 pub use draft::{Keeper, OUTCOME_UNKNOWN};
 pub use driver::ProcessDriver;
 use files::severed;
-use pocket_contracts::{Budget, Charge};
+use pocket_contracts::{Budget, VmBuffer};
 use pocket_store::{CallRecord, Timer};
 use pocket_store::{Delivery, HeldCall, Manifest, Manifests, ProcessImage, SavedReply};
 pub use writeback::{WritebackPolicy, WritebackTicks};
@@ -148,8 +148,10 @@ type Shared<T> = Arc<Mutex<T>>;
 struct State {
   cwd: Loc,
   umask: u32,
-  args: Vec<String>,
-  environ: Vec<(String, String)>,
+  /// The process's arguments and environment, held against the sandbox's
+  /// budget for as long as the process lives.
+  args: VmBuffer<Vec<String>>,
+  environ: VmBuffer<Vec<(String, String)>>,
   fds: BTreeMap<Fd, Shared<OpenFile>>,
   exit: Option<i32>,
   finished: bool,
@@ -158,11 +160,10 @@ struct State {
 struct Common {
   entropy: Entropy,
   /// The `Immediate` effects admitted that no generation has taken in yet,
-  /// oldest first. Effects don't roll back, so an abort leaves them alone
-  /// and the next generation takes them in.
-  effects: Vec<EffectRecord>,
-  /// What each of `effects` holds against the sandbox's budget, by index.
-  effect_charges: Vec<Charge>,
+  /// oldest first, each held against the sandbox's budget. Effects don't
+  /// roll back, so an abort leaves them alone and the next generation takes
+  /// them in.
+  effects: Vec<VmBuffer<EffectRecord>>,
   /// How many records have left `effects` for a generation: the place of
   /// `effects[0]` among every record this sandbox has kept.
   taken: usize,
@@ -173,10 +174,9 @@ struct Common {
   /// Whether the sandbox has admitted an effect that
   /// [interrupts](pocket_abi::Effect::interrupts).
   interrupted: bool,
-  outbox: Vec<OutboxEntry>,
-  /// What each entry of `outbox` holds against the sandbox's budget, by
-  /// index.
-  staged: Vec<Charge>,
+  /// The staged fetches and tool calls no generation has taken in yet,
+  /// each held against the sandbox's budget.
+  outbox: Vec<VmBuffer<OutboxEntry>>,
   sequence: u64,
   /// The id of the last draft this sandbox took or swapped in. Its effects
   /// are among `effects` already, so a commit that supersedes it mustn't
@@ -192,48 +192,57 @@ struct Common {
 }
 
 impl Common {
-  /// Adds `entry` to the outbox, with what it holds against the sandbox's
-  /// budget.
-  fn stage(&mut self, entry: OutboxEntry, charge: Charge) {
+  /// Adds `entry` to the outbox.
+  fn stage(&mut self, entry: VmBuffer<OutboxEntry>) {
     self.outbox.push(entry);
-    self.staged.push(charge);
   }
 
   /// Takes the first `count` entries out of the outbox, once a generation
   /// holds them, and gives back what they held.
   fn unstage(&mut self, count: usize) {
     self.outbox.drain(..count);
-    self.staged.drain(..count);
   }
 
   /// Empties the outbox.
   fn clear_outbox(&mut self) {
     self.outbox.clear();
-    self.staged.clear();
   }
 
   /// Makes `entries` the outbox, counting them against `budget` whatever
   /// its limit, since they're here already.
   fn replace_outbox(&mut self, entries: Vec<OutboxEntry>, budget: &Budget) {
-    self.staged = entries
-      .iter()
-      .map(|entry| {
-        let mut charge = budget.charge();
-        charge.set(effects::entry_bytes(entry));
-        charge
-      })
+    self.outbox = entries
+      .into_iter()
+      .map(|entry| VmBuffer::kept(budget, entry))
       .collect();
-    self.outbox = entries;
+  }
+
+  /// A copy of the outbox.
+  fn outbox(&self) -> Vec<OutboxEntry> {
+    self
+      .outbox
+      .iter()
+      .map(|entry| OutboxEntry::clone(entry))
+      .collect()
+  }
+
+  /// A copy of the effects no generation has taken in.
+  fn effects(&self) -> Vec<EffectRecord> {
+    self
+      .effects
+      .iter()
+      .map(|record| EffectRecord::clone(record))
+      .collect()
   }
 
   /// The bytes the effects no generation has taken in hold.
   fn effect_bytes(&self) -> usize {
-    self.effect_charges.iter().map(Charge::size).sum()
+    self.effects.iter().map(VmBuffer::size).sum()
   }
 
   /// The bytes the outbox holds.
   fn outbox_bytes(&self) -> usize {
-    self.staged.iter().map(Charge::size).sum()
+    self.outbox.iter().map(VmBuffer::size).sum()
   }
 
   fn next_sequence(&mut self) -> SysResult<u64> {
@@ -882,7 +891,7 @@ impl Sandbox {
   /// [`Manifest::effects`](crate::Manifest::effects) and the sandbox lets
   /// them go.
   pub fn unrecorded(&self) -> Vec<EffectRecord> {
-    self.root.inner.common().effects.clone()
+    self.root.inner.common().effects()
   }
 
   /// The id of the draft this sandbox last took ([`draft`](Self::draft)) or
@@ -1135,6 +1144,7 @@ impl Process {
     if let Some(error) = self.inner.refused(&request) {
       return Err(error);
     }
+    let request = self.inner.counted(request);
     block_on(self.inner.guarded(request, None))
   }
 
@@ -1340,7 +1350,7 @@ impl Process {
   }
 
   pub(crate) fn outbox(&self) -> Vec<OutboxEntry> {
-    self.inner.common().outbox.clone()
+    self.inner.common().outbox()
   }
 
   pub(crate) fn stdout(&self) -> Vec<u8> {
@@ -1652,21 +1662,18 @@ impl Process {
   }
 
   /// Starts `request` in `slot`, as the call the engine knows by `call`,
-  /// with `charge` holding its data, keeping it in the table until the
-  /// engine takes its reply. The reply comes back here if it's ready at
-  /// once, and then whoever takes it decides what becomes of the call.
+  /// keeping it in the table until the engine takes its reply. The reply
+  /// comes back here if it's ready at once, and then whoever takes it
+  /// decides what becomes of the call.
   fn dispatch(
     &self,
     slot: Slot,
     call: CallId,
-    request: Request,
-    charge: Charge,
+    request: VmBuffer<Request>,
   ) -> Option<SysResult<Reply>> {
-    lock(&self.inner.pending).calls.start(
-      slot,
-      CallRecord::new(self.inner.pid, call, &request, false),
-      charge,
-    );
+    lock(&self.inner.pending)
+      .calls
+      .start(slot, CallRecord::new(self.inner.pid, call, &request, false));
     self.run_call(slot, call, request)
   }
 
@@ -1677,7 +1684,7 @@ impl Process {
     &self,
     slot: Slot,
     call: CallId,
-    request: Request,
+    request: VmBuffer<Request>,
   ) -> Option<SysResult<Reply>> {
     let mut future = self.inner.guarded(request, Some(slot));
     let waker = noop_waker();
@@ -1748,17 +1755,14 @@ impl Kernel for Process {
       return Some(Err(error));
     }
     let limits = &self.inner.world.limits;
-    let charge = match lock(&self.inner.pending)
-      .calls
-      .admit(call, &request, limits)
-    {
-      Ok(charge) => charge,
+    let request = match lock(&self.inner.pending).calls.admit(call, request, limits) {
+      Ok(request) => request,
       Err(error) => return Some(Err(error)),
     };
     let slot = Slot::new();
     match self.verdict(&request) {
       Verdict::Allow => {
-        let reply = self.dispatch(slot, call, request, charge);
+        let reply = self.dispatch(slot, call, request);
         if reply.is_some() {
           // Answered at once, so the engine has the reply already.
           let taken = lock(&self.inner.pending).calls.take(slot);
@@ -1770,13 +1774,14 @@ impl Kernel for Process {
       Verdict::Hold => {
         let mut pending = lock(&self.inner.pending);
         let ticket = pending.ticket();
-        let held = HeldCall {
-          pid: self.inner.pid,
+        let pid = self.inner.pid;
+        let held = request.map(|request| HeldCall {
+          pid,
           call,
           ticket,
           request,
-        };
-        pending.calls.hold(slot, held, charge);
+        });
+        pending.calls.hold(slot, held);
         None
       }
     }
@@ -1839,6 +1844,9 @@ impl Kernel for Process {
       } => Some(*deadline),
       _ => None,
     };
+    // The engine waits for the call, so it isn't refused for room, but
+    // what it holds is counted while it runs.
+    let request = self.inner.counted(request);
     let mut future = self.inner.guarded(request, None);
     let waker = noop_waker();
     match future.as_mut().poll(&mut Context::from_waker(&waker)) {
@@ -1912,33 +1920,6 @@ fn canonical(mut request: Request) -> SysResult<Request> {
   Ok(request)
 }
 
-/// About how many bytes of host memory `reply` holds beyond its own size:
-/// its data, names and headers. A tool call's JSON comes from the host, so
-/// it isn't counted.
-fn reply_bytes(reply: &Reply) -> usize {
-  let pairs = |pairs: &[(String, String)]| -> usize {
-    pairs
-      .iter()
-      .map(|(name, value)| name.len() + value.len())
-      .sum()
-  };
-  match reply {
-    Reply::Bytes(bytes) => bytes.len(),
-    Reply::Response { headers, body, .. } => pairs(headers) + body.len(),
-    Reply::Head { headers, .. } | Reply::Pairs(headers) => pairs(headers),
-    Reply::Entries { entries, next } => {
-      entries
-        .iter()
-        .map(|entry| size_of::<pocket_abi::DirEntry>() + entry.name.len())
-        .sum::<usize>()
-        + next.as_ref().map_or(0, String::len)
-    }
-    Reply::Path(path) => path.len(),
-    Reply::Strings(strings) => strings.iter().map(String::len).sum(),
-    _ => 0,
-  }
-}
-
 fn unsupported(request: &Request) -> SysError {
   SysError::unsupported(format!(
     "{} (opcode {:#06x})",
@@ -1952,6 +1933,12 @@ impl Inner {
   /// `call`, before it reads that much, or fails with `EAGAIN` if the
   /// process's calls hold too much already. A request that isn't a
   /// submitted call, which its caller waits for, sets nothing aside.
+  /// `request`, which a caller waits for rather than submits, counted
+  /// against the process's budget whatever the limit while it's served.
+  fn counted(&self, request: Request) -> VmBuffer<Request> {
+    lock(&self.pending).calls.kept(request)
+  }
+
   fn reserve(&self, call: Option<Slot>, size: usize) -> SysResult<()> {
     match call {
       Some(call) => lock(&self.pending).calls.reserve(call, size),
@@ -1991,17 +1978,21 @@ impl Inner {
 
   /// Serves `request`, the engine's `call` if it came through
   /// [`Kernel::submit`], so the call's record learns its effect class.
-  fn guarded(self: &Arc<Self>, request: Request, call: Option<Slot>) -> PendingReply {
+  fn guarded(
+    self: &Arc<Self>,
+    request: VmBuffer<Request>,
+    call: Option<Slot>,
+  ) -> PendingReply {
     self.guarded_io(request, call, true)
   }
 
   fn guarded_io(
     self: &Arc<Self>,
-    request: Request,
+    request: VmBuffer<Request>,
     call: Option<Slot>,
     wait_for_pipe: bool,
   ) -> PendingReply {
-    let resume = match &request {
+    let resume = match &*request {
       Request::Read { fd: STDIN, .. } => Resume::Eof,
       Request::Write {
         fd: STDOUT | STDERR,
@@ -2009,9 +2000,11 @@ impl Inner {
       } => Resume::Broken,
       Request::Poll { .. } => {
         let inner = Arc::clone(self);
-        let request = request.clone();
+        let budget = lock(&self.pending).calls.budget.clone();
+        let request = VmBuffer::kept(&budget, Request::clone(&request));
         Resume::Again(Box::new(move || {
-          Box::pin(Arc::clone(&inner).handle(request.clone(), call))
+          let again = VmBuffer::kept(&budget, Request::clone(&request));
+          Box::pin(Arc::clone(&inner).handle(again, call))
         }))
       }
       _ => Resume::Keep,
@@ -2086,7 +2079,7 @@ impl Process {
     world.vfs.fs(top).open(top.node).wait()?;
     let (umask, environ) = {
       let state = self.inner.state();
-      (state.umask, state.environ.clone())
+      (state.umask, (*state.environ).clone())
     };
 
     Ok(Process::owned(Arc::new(Inner {
@@ -2095,8 +2088,8 @@ impl Process {
       state: Mutex::new(State {
         cwd: top,
         umask,
-        args: Vec::new(),
-        environ,
+        args: VmBuffer::kept(&world.budget, Vec::new()),
+        environ: VmBuffer::kept(&world.budget, environ),
         fds: BTreeMap::new(),
         exit: None,
         finished: false,
@@ -2179,19 +2172,20 @@ impl Inner {
   fn pipe_call(&self, fd: Fd, call: Option<Slot>, request: &Request) {
     if let Some(call) = call
       && matches!(self.target(fd), Ok(Target::Pipe(_)))
-      && let Some(record) = lock(&self.pending).calls.record_mut(call)
     {
-      record.effect = Some(pocket_abi::Effect::Pure);
-      record.request = Some(request.clone());
+      lock(&self.pending).calls.update_record(call, |record| {
+        record.effect = Some(pocket_abi::Effect::Pure);
+        record.request = Some(request.clone());
+      });
     }
   }
 
   /// Notes that `call` was admitted under `effect`, in its record.
   fn admitted(&self, call: Option<Slot>, effect: pocket_abi::Effect) {
-    if let Some(call) = call
-      && let Some(record) = lock(&self.pending).calls.record_mut(call)
-    {
-      record.effect = Some(effect);
+    if let Some(call) = call {
+      lock(&self.pending)
+        .calls
+        .update_record(call, |record| record.effect = Some(effect));
     }
   }
 

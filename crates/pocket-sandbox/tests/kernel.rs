@@ -5,6 +5,7 @@ use pocket_abi::{
   Body, Effect, Errno, Exit, Kernel, Reply, Request, ResponseMode, SysResult,
   ToolDescriptor,
 };
+use pocket_sandbox::VmBuffer;
 use pocket_sandbox::{
   Budget, Caller, FetchRequest, FetchResponse, Host, Network, Sandbox,
 };
@@ -18,26 +19,37 @@ struct Recorder {
 }
 
 impl Network for Recorder {
-  fn fetch(&self, request: FetchRequest, _budget: Budget) -> Op<FetchResponse> {
+  fn fetch(
+    &self,
+    request: VmBuffer<FetchRequest>,
+    _budget: Budget,
+  ) -> Op<VmBuffer<FetchResponse>> {
     let body = format!("{} {}", request.method, request.url).into_bytes();
-    self.requests.lock().expect("lock").push(request);
-    Op::ok(FetchResponse {
-      status: 200,
-      headers: vec![
+    self
+      .requests
+      .lock()
+      .expect("lock")
+      .push(request.into_inner());
+    Op::ok(FetchResponse::unbudgeted(
+      200,
+      vec![
         ("set-cookie".to_owned(), "a=1".to_owned()),
         ("set-cookie".to_owned(), "b=2".to_owned()),
       ],
       body,
-      ..FetchResponse::default()
-    })
+    ))
   }
 }
 
 struct Never;
 
 impl Network for Never {
-  fn fetch(&self, _request: FetchRequest, _budget: Budget) -> Op<FetchResponse> {
-    Op::later(std::future::pending::<SysResult<FetchResponse>>())
+  fn fetch(
+    &self,
+    _request: VmBuffer<FetchRequest>,
+    _budget: Budget,
+  ) -> Op<VmBuffer<FetchResponse>> {
+    Op::later(std::future::pending::<SysResult<VmBuffer<FetchResponse>>>())
   }
 }
 

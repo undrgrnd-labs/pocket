@@ -15,7 +15,11 @@ use crate::txn::Txn;
 
 /// A flat key-value object store that [`BlobFs`] maps a tree onto.
 pub trait Blobs: Send + Sync {
-  fn get(&self, key: &str) -> Op<Option<Vec<u8>>>;
+  /// The whole of `key`, or `None` if there is no such object. An object
+  /// larger than `max` bytes fails with `EFBIG`, and a store that reads
+  /// objects in parts stops once it has read more than `max`, so a caller
+  /// never holds more than it set aside, whatever the object's size.
+  fn get(&self, key: &str, max: u64) -> Op<Option<Vec<u8>>>;
 
   fn put(&self, key: &str, data: Vec<u8>) -> Op<()>;
 
@@ -30,9 +34,11 @@ pub trait Blobs: Send + Sync {
   /// Up to `len` bytes of `key` from `offset`, with the size of the whole
   /// object, or `None` if there is no such object. An offset past the end
   /// gives no bytes. The default fetches the whole object with
-  /// [`get`](Self::get) and slices it.
+  /// [`get`](Self::get), however large, and slices it; `BlobFs` only asks
+  /// for ranges of a store whose [`ranges`](Self::ranges) says it reads
+  /// them itself.
   fn get_range(&self, key: &str, offset: u64, len: u32) -> Op<Option<(Vec<u8>, u64)>> {
-    self.get(key).map(move |found| {
+    self.get(key, u64::MAX).map(move |found| {
       Ok(found.map(|data| (slice(&data, offset, len).to_vec(), data.len() as u64)))
     })
   }
@@ -70,6 +76,27 @@ const DIRECTORY_BYTES: u64 = 128;
 
 fn directory_bytes(path: &str) -> u64 {
   DIRECTORY_BYTES + 3 * path.len() as u64
+}
+
+/// What a store that holds `object`, the object at `key` if there is one,
+/// in memory gives for a [`get`](Blobs::get) of at most `max` bytes: a copy,
+/// or `EFBIG`, without copying it, if it's larger.
+pub fn get_within(
+  key: &str,
+  object: Option<&[u8]>,
+  max: u64,
+) -> SysResult<Option<Vec<u8>>> {
+  match object {
+    Some(data) if data.len() as u64 > max => Err(larger_than(key, max)),
+    found => Ok(found.map(<[u8]>::to_vec)),
+  }
+}
+
+fn larger_than(key: &str, max: u64) -> SysError {
+  SysError::new(
+    Errno::Efbig,
+    format!("{key} is larger than the {max} bytes set aside for it"),
+  )
 }
 
 fn too_big() -> SysError {
@@ -681,29 +708,71 @@ impl Inner {
 
   /// Loads the whole of `key` from the store, with a reservation that pays
   /// for it. The reservation is made before the store is asked, for the size
-  /// this mount knows, or else for the largest object it may write (or its
-  /// whole budget, if that's smaller), and then fitted to the object. So a
-  /// load fails with `EDQUOT` without touching the store when the budget has
-  /// no room, and one that turns out larger than its reservation fails with
-  /// `EDQUOT` as soon as it arrives if the budget can't grow to hold it.
+  /// this mount knows, and the store is asked for no more than that. An
+  /// object larger than this mount believed, as another writer can make it,
+  /// is asked for again with a reservation for the largest object this mount
+  /// may write (or its whole budget, if that's smaller), as one whose size
+  /// it doesn't know is from the start. So a load never holds more than its
+  /// reservation: it fails with `EDQUOT` without touching the store when the
+  /// budget has no room, and with `EFBIG` for an object larger than the
+  /// mount allows.
   fn fetch(&self, key: &str) -> Op<Loaded> {
+    let (known, most, budgeted) = {
+      let state = self.lock();
+      let most = state.max_object.min(state.budget.limit());
+      let budgeted = most < state.max_object;
+      (state.files.get(key).map(|file| file.size), most, budgeted)
+    };
+    // Past the budget's whole limit an object could be written, but not
+    // loaded.
+    let largest = move |loaded: SysResult<Loaded>| match loaded {
+      Err(error) if error.errno == Errno::Efbig && budgeted => Err(SysError::new(
+        Errno::Edquot,
+        format!(
+          "{}; it doesn't fit this mount's memory budget",
+          error.message
+        ),
+      )),
+      loaded => loaded,
+    };
+    match known {
+      Some(size) if size < most => {
+        let inner = self.clone();
+        let key = key.to_owned();
+        self
+          .fetch_within(&key, size)
+          .then(Ok)
+          .and_then(move |loaded| match loaded {
+            Err(error) if error.errno == Errno::Efbig => {
+              inner.fetch_within(&key, most).then(largest)
+            }
+            loaded => Op::from(loaded),
+          })
+      }
+      _ => self.fetch_within(key, most).then(largest),
+    }
+  }
+
+  /// Loads the whole of `key` with a reservation of `max` bytes, fitted to
+  /// the object once it's here, failing with `EFBIG` if it's larger.
+  fn fetch_within(&self, key: &str, max: u64) -> Op<Loaded> {
     let (held, load) = {
       let mut state = self.lock();
-      let guess = match state.files.get(key) {
-        Some(file) => file.size,
-        None => state.max_object.min(state.budget.limit()),
-      };
-      let held = match state.reserve(guess) {
+      let held = match state.reserve(max) {
         Ok(held) => held,
         Err(error) => return Op::err(error),
       };
       (held, self.begin(&mut state, key))
     };
     let state = Arc::clone(&self.state);
-    self.blobs.get(key).map(move |found| {
+    let key = key.to_owned();
+    self.blobs.get(&key, max).map(move |found| {
       let mut state = lock(&state);
       let fresh = load.finish(&mut state);
       let found = match found {
+        // A store that read past what it was asked for is refused all the
+        // same.
+        Some(data) if data.len() as u64 > max => return Err(larger_than(&key, max)),
         Some(data) => {
           let mut held = held;
           state.grow(&mut held, data.len() as u64)?;

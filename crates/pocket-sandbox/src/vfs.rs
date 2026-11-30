@@ -232,6 +232,17 @@ impl Vfs {
     self.fs(loc).caps()
   }
 
+  /// Whether a write to any mount takes an `Immediate` effect, which the
+  /// sandbox keeps a record of.
+  pub(crate) fn writes_effects(&self) -> bool {
+    self.mounts.iter().any(|mount| {
+      matches!(
+        mount.fs.caps().write_effect(),
+        Some(pocket_abi::Effect::Immediate { .. })
+      )
+    })
+  }
+
   /// Refuses writes that can't be undone from here on: see
   /// [`contained`](Self::contained).
   pub(crate) fn contain(&mut self) {

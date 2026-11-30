@@ -75,8 +75,8 @@ pub use clock::ManualClock;
 pub use cutoff::Cutoff;
 pub use limits::Limits;
 pub use pocket_contracts::{
-  Budget, Caller, Calling, Charge, FetchRequest, FetchResponse, Host, Network,
-  OutboxEntry, Policy, Verdict, method_effect,
+  Budget, Caller, Calling, Charge, FetchRequest, FetchResponse, HeapSize, Host, Network,
+  OutboxEntry, Policy, Verdict, VmBuffer, VmBytes, method_effect,
 };
 pub use pocket_store::{
   Arguments, CallRecord, ClockState, Collected, Delivery, Descriptor, Draft,

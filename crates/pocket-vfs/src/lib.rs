@@ -28,7 +28,7 @@ mod objects;
 pub mod pages;
 mod txn;
 
-pub use blob::{BlobFs, Blobs};
+pub use blob::{BlobFs, Blobs, get_within};
 pub use blocking::{BlockingJob, BlockingPool, Offload};
 pub use budget::{MemoryBudget, MemoryReservation, PersistenceLimit};
 pub use fs::{Attr, FILE_READ_CHUNK, FileSystem, NodeId, Page, WallClock, span, stale};

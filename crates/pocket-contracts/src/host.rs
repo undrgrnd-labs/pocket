@@ -141,3 +141,12 @@ pub struct OutboxEntry {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub key: Option<String>,
 }
+
+impl crate::HeapSize for OutboxEntry {
+  fn heap_size(&self) -> usize {
+    self.tool.heap_size()
+      + self.arguments.heap_size()
+      + self.receipt.heap_size()
+      + self.key.heap_size()
+  }
+}

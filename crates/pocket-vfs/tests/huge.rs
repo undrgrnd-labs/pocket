@@ -6,15 +6,15 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use pocket_abi::{Errno, Kind, MAX_FILE_SIZE, lock};
-use pocket_vfs::{Attr, BlobFs, Blobs, FileSystem, Memory, NodeId, Op, span};
+use pocket_vfs::{Attr, BlobFs, Blobs, FileSystem, Memory, NodeId, Op, get_within, span};
 
 #[derive(Default)]
 struct Bucket(Arc<Mutex<BTreeMap<String, Vec<u8>>>>);
 
 impl Blobs for Bucket {
-  fn get(&self, key: &str) -> Op<Option<Vec<u8>>> {
+  fn get(&self, key: &str, max: u64) -> Op<Option<Vec<u8>>> {
     let objects = lock(&self.0);
-    Op::ok(objects.get(key).cloned())
+    Op::from(get_within(key, objects.get(key).map(Vec::as_slice), max))
   }
 
   fn put(&self, key: &str, data: Vec<u8>) -> Op<()> {

@@ -97,9 +97,13 @@ impl Store {
 }
 
 impl Blobs for Store {
-  fn get(&self, key: &str) -> Op<Option<Vec<u8>>> {
+  fn get(&self, key: &str, max: u64) -> Op<Option<Vec<u8>>> {
     self.gets.fetch_add(1, Ordering::Relaxed);
-    Op::ok(self.object(key))
+    Op::from(pocket_vfs::get_within(
+      key,
+      self.object(key).as_deref(),
+      max,
+    ))
   }
 
   fn put(&self, key: &str, data: Vec<u8>) -> Op<()> {
@@ -666,8 +670,8 @@ fn rename_refuses_what_a_blob_store_cannot_do() {
 fn the_filesystem_is_blocking_only_when_the_store_is() {
   struct Slow(Store);
   impl Blobs for Slow {
-    fn get(&self, key: &str) -> Op<Option<Vec<u8>>> {
-      self.0.get(key)
+    fn get(&self, key: &str, max: u64) -> Op<Option<Vec<u8>>> {
+      self.0.get(key, max)
     }
     fn put(&self, key: &str, data: Vec<u8>) -> Op<()> {
       self.0.put(key, data)
@@ -790,6 +794,45 @@ fn a_change_that_needs_more_than_the_budget_fails_with_edquot() {
 }
 
 #[test]
+fn an_object_larger_than_the_mount_believes_is_loaded_only_within_its_reservation() {
+  let store = Store::full();
+  store.seed("f", b"small");
+  for name in ["a", "b", "c"] {
+    store.seed(name, &[7; 1000]);
+  }
+  let budget = MemoryBudget::new(2500);
+  let fs = BlobFs::new(store.clone())
+    .with_memory_budget(budget.clone())
+    .with_max_object_size(1000);
+  let root = fs.root();
+  let f = wait(fs.lookup(root, "f")).unwrap();
+  // Loading the others drops f's contents, the least recently used, but the
+  // mount still believes it holds 5 bytes.
+  for name in ["a", "b", "c"] {
+    wait(fs.lookup(root, name)).unwrap();
+  }
+  assert_eq!(wait(fs.getattr(f)).unwrap().size, 5);
+
+  // Another writer makes it far larger than the mount allows: the load asks
+  // the store for no more than it set aside, and fails cleanly.
+  store.seed("f", &vec![1; 100_000]);
+  let gets = store.gets();
+  assert_eq!(errno(wait(fs.read(f, 0, 10))), Errno::Efbig);
+  assert_eq!(
+    store.gets(),
+    gets + 2,
+    "once at its believed size, once at the cap"
+  );
+  assert!(budget.used() <= 2500, "{}", budget.used());
+
+  // One that grew but still fits is loaded with room for it.
+  store.seed("f", &[2; 600]);
+  assert_eq!(wait(fs.read(f, 590, 100)).unwrap(), [2; 10]);
+  assert_eq!(wait(fs.getattr(f)).unwrap().size, 600);
+  assert!(budget.used() <= 2500, "{}", budget.used());
+}
+
+#[test]
 fn a_store_that_reads_ranges_serves_reads_without_loading_whole_objects() {
   let store = Store::ranged();
   store.seed("big", &vec![5; 100_000]);
@@ -867,8 +910,8 @@ fn readdir_with_a_limit_of_zero_returns_one_entry() {
 struct Deferred(Store);
 
 impl Blobs for Deferred {
-  fn get(&self, key: &str) -> Op<Option<Vec<u8>>> {
-    let found = wait(self.0.get(key));
+  fn get(&self, key: &str, max: u64) -> Op<Option<Vec<u8>>> {
+    let found = wait(self.0.get(key, max));
     Op::later(async move { found })
   }
 

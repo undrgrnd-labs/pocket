@@ -1,6 +1,6 @@
 use pocket_abi::{Effect, Errno, SysError, SysResult};
 
-use crate::{Budget, Charge, Op};
+use crate::{Budget, HeapSize, Op, VmBuffer};
 
 /// An HTTP request a process made, as the sandbox hands it to a [`Network`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,17 +12,42 @@ pub struct FetchRequest {
   pub body: Vec<u8>,
 }
 
+impl HeapSize for FetchRequest {
+  fn heap_size(&self) -> usize {
+    self.method.heap_size()
+      + self.url.heap_size()
+      + self.headers.heap_size()
+      + self.body.heap_size()
+  }
+}
+
 /// What a [`Network`] got back, with the whole body read.
 #[derive(Debug, Default)]
 pub struct FetchResponse {
   pub status: u16,
   pub headers: Vec<(String, String)>,
   pub body: Vec<u8>,
-  /// What the headers and body hold against the [`Budget`] the fetch was
-  /// given, kept with them until the sandbox counts them as the call's
-  /// reply, so a response nobody has taken yet still counts. A network that
-  /// charges nothing leaves it empty.
-  pub charge: Charge,
+}
+
+impl HeapSize for FetchResponse {
+  fn heap_size(&self) -> usize {
+    self.headers.heap_size() + self.body.heap_size()
+  }
+}
+
+impl FetchResponse {
+  /// A response charged to nothing, as a network that keeps no count gives.
+  pub fn unbudgeted(
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+  ) -> VmBuffer<Self> {
+    VmBuffer::unbudgeted(Self {
+      status,
+      headers,
+      body,
+    })
+  }
 }
 
 /// The effect class a fetch has by its method alone: `GET`, `HEAD` and
@@ -85,14 +110,19 @@ pub trait Network: Send + Sync {
   /// `Err` means no response came back. A staged fetch being delivered
   /// carries an `idempotency-key` header, the same on every attempt at it.
   ///
-  /// The response's headers and body are read against `budget`, the bytes
-  /// the process that made the fetch may still have the host keep: the
-  /// network charges them to it as they arrive, and fails with what
-  /// [`Charge::grow`] returns, `EAGAIN`, once they don't fit, rather than
-  /// read further. It hands the charge back in the response's
-  /// [`charge`](FetchResponse::charge), which holds the bytes until the
-  /// sandbox counts the response as the call's reply, however long that
-  /// waits. A fetch the host makes for itself, such as delivering the
-  /// outbox, gets [`Budget::unlimited`].
-  fn fetch(&self, request: FetchRequest, budget: Budget) -> Op<FetchResponse>;
+  /// The request comes charged to the budget of the process that made it,
+  /// and the network holds it that way for as long as it keeps it. The
+  /// response is read against `budget`, the bytes that process may still
+  /// have the host keep: the network reads it into one [`VmBuffer`]
+  /// charged to it as the headers and body arrive, and fails with what
+  /// [`VmBuffer::new`] or [`VmBuffer::extend_within`] returns, `EAGAIN`,
+  /// once they don't fit, rather than read further. The buffer holds the
+  /// bytes until the sandbox counts the response as the call's reply,
+  /// however long that waits. A fetch the host makes for itself, such as
+  /// delivering the outbox, gets [`Budget::unlimited`].
+  fn fetch(
+    &self,
+    request: VmBuffer<FetchRequest>,
+    budget: Budget,
+  ) -> Op<VmBuffer<FetchResponse>>;
 }

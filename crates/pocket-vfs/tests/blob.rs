@@ -9,8 +9,13 @@ use pocket_vfs::{BlobFs, Blobs, FileSystem, Op};
 struct Store(Arc<Mutex<HashMap<String, Vec<u8>>>>);
 
 impl Blobs for Store {
-  fn get(&self, key: &str) -> Op<Option<Vec<u8>>> {
-    Op::ok(self.0.lock().unwrap().get(key).cloned())
+  fn get(&self, key: &str, max: u64) -> Op<Option<Vec<u8>>> {
+    let objects = self.0.lock().unwrap();
+    Op::from(pocket_vfs::get_within(
+      key,
+      objects.get(key).map(Vec::as_slice),
+      max,
+    ))
   }
 
   fn put(&self, key: &str, data: Vec<u8>) -> Op<()> {

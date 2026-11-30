@@ -4,24 +4,26 @@
 //! Each call the engine submitted and hasn't taken the reply to has one
 //! entry here, in one [`Stage`]: held for the host's approval, running, or
 //! answered with a reply the engine hasn't taken. Taking the reply removes
-//! the entry. Whatever the call keeps on the host lives on its entry: the
-//! request it holds, the room set aside for its reply, the reply itself and
-//! what that holds against the budget. A future that finishes, the host's
-//! release, reject or a cancel, and a swap-in's answers only move an entry
-//! from one stage to the next; the engine takes replies from the entries,
-//! and a draft is what the table holds. So every reply that's ready and
-//! untaken is in the draft, and nothing a draft lists as answered is issued
-//! again.
+//! the entry. Whatever the call keeps on the host is charged to the
+//! table's budget, on its entry or with its future: its record, its request
+//! and its reply, each a [`VmBuffer`], and the room set aside for the reply
+//! before it's read. A running call's request is held by its future, which
+//! lets it go when the call is done with it. A future that finishes, the
+//! host's release, reject or a cancel, and a swap-in's answers only move an
+//! entry from one stage to the next; the engine takes replies from the
+//! entries, and a draft is what the table holds. So every reply that's
+//! ready and untaken is in the draft, and nothing a draft lists as answered
+//! is issued again.
 
 use std::collections::{BTreeMap, HashMap};
 
 use futures_util::future::{AbortHandle, BoxFuture};
 use futures_util::stream::FuturesUnordered;
 use pocket_abi::{CallId, Completion, Errno, Reply, Request, SysError, SysResult};
-use pocket_contracts::{Budget, Charge};
+use pocket_contracts::{Budget, Charge, VmBuffer};
 use pocket_store::{CallRecord, HeldCall, SavedReply};
 
-use super::{Slot, reply_bytes};
+use super::Slot;
 use crate::limits::Limits;
 
 /// A call's reply, and the slot of the call it answers.
@@ -34,37 +36,33 @@ pub(super) type CallFuture = BoxFuture<'static, Finished>;
 
 /// Where a call is in its life.
 pub(super) enum Stage {
-  /// Held for the host's approval, so it hasn't run. `request` holds the
-  /// request's bytes.
-  Held { held: HeldCall, request: Charge },
+  /// Held for the host's approval, so it hasn't run.
+  Held { held: VmBuffer<HeldCall> },
   /// Running: a future in [`Calls::futures`] answers it, and `abort`, once
-  /// the future is there, cancels it. `request` holds the request's bytes
-  /// and `reply` what the call has set aside, or read, for its reply.
+  /// the future is there, cancels it. The future holds the request, and
+  /// `reply` the room the call has set aside, or read, for its reply.
   Running {
-    request: Charge,
     reply: Charge,
     abort: Option<AbortHandle>,
   },
-  /// Answered, with a reply the engine hasn't taken. `reply` holds the
-  /// reply's bytes, and `order` is when it was answered, so replies are
-  /// taken oldest first.
+  /// Answered, with a reply the engine hasn't taken. `order` is when it was
+  /// answered, so replies are taken oldest first.
   Answered {
-    result: SysResult<Reply>,
-    reply: Charge,
+    result: VmBuffer<SysResult<Reply>>,
     order: u64,
   },
 }
 
 /// One call: what the engine submitted, and where it is.
 pub(super) struct Call {
-  pub(super) record: CallRecord,
+  pub(super) record: VmBuffer<CallRecord>,
   pub(super) stage: Stage,
 }
 
 impl Call {
   /// The call's record, saying whether it's held.
   fn record(&self) -> CallRecord {
-    let mut record = self.record.clone();
+    let mut record = CallRecord::clone(&self.record);
     record.held = matches!(self.stage, Stage::Held { .. });
     record
   }
@@ -130,14 +128,18 @@ impl Calls {
   /// `call` id that's still in the table, held ones included: the id names
   /// one request until its reply is taken, so a second submit can't
   /// replace a request the host already reviewed, or run outside the
-  /// count. What it returns holds the request's data until the call is done
-  /// with it.
+  /// count. It returns the request, charged for what it takes in memory
+  /// until the call is done with it. A request that holds nothing on the
+  /// heap, such as a read or an `fstat`, is counted but not refused for
+  /// room: what it takes is fixed, and `limits.calls` bounds how many there
+  /// are, so a process past its bytes can still read the pipe its waiting
+  /// writes fill.
   pub(super) fn admit(
     &self,
     call: CallId,
-    request: &Request,
+    request: Request,
     limits: &Limits,
-  ) -> SysResult<Charge> {
+  ) -> SysResult<VmBuffer<Request>> {
     if self.ids.contains_key(&call) {
       return Err(SysError::new(
         Errno::Ebusy,
@@ -150,15 +152,17 @@ impl Calls {
         self.entries.len()
       )));
     }
-    self.budget.take(request.payload_bytes())
+    if pocket_contracts::HeapSize::heap_size(&request) == 0 {
+      return Ok(self.kept(request));
+    }
+    VmBuffer::new(&self.budget, request)
   }
 
-  /// A charge of `size` bytes, whatever the limit, for what's here
-  /// already: a request a manifest or a draft brought back, or a reply.
-  pub(super) fn kept(&self, size: usize) -> Charge {
-    let mut charge = self.budget.charge();
-    charge.set(size);
-    charge
+  /// `value`, charged to this table's budget whatever the limit, for
+  /// what's here already: a request a manifest or a draft brought back, a
+  /// reply, or the record the table keeps of a call it admitted.
+  pub(super) fn kept<T: pocket_contracts::HeapSize>(&self, value: T) -> VmBuffer<T> {
+    VmBuffer::kept(&self.budget, value)
   }
 
   fn insert(&mut self, slot: Slot, call: Call) {
@@ -171,29 +175,25 @@ impl Calls {
   }
 
   /// Adds `held` in `slot`, held for approval.
-  pub(super) fn hold(&mut self, slot: Slot, held: HeldCall, request: Charge) {
-    let record = CallRecord::new(held.pid, held.call, &held.request, true);
+  pub(super) fn hold(&mut self, slot: Slot, held: VmBuffer<HeldCall>) {
+    let record = self.kept(CallRecord::new(held.pid, held.call, &held.request, true));
     self.insert(
       slot,
       Call {
         record,
-        stage: Stage::Held { held, request },
+        stage: Stage::Held { held },
       },
     );
   }
 
   /// Adds `record` in `slot`, running, before its future is polled.
-  pub(super) fn start(&mut self, slot: Slot, record: CallRecord, request: Charge) {
+  pub(super) fn start(&mut self, slot: Slot, record: CallRecord) {
     let reply = self.budget.charge();
     self.insert(
       slot,
       Call {
-        record,
-        stage: Stage::Running {
-          request,
-          reply,
-          abort: None,
-        },
+        record: self.kept(record),
+        stage: Stage::Running { reply, abort: None },
       },
     );
   }
@@ -209,12 +209,8 @@ impl Calls {
     self.insert(
       slot,
       Call {
-        record,
-        stage: Stage::Running {
-          request: Charge::default(),
-          reply,
-          abort: None,
-        },
+        record: self.kept(record),
+        stage: Stage::Running { reply, abort: None },
       },
     );
     self.answer(slot, result);
@@ -243,28 +239,20 @@ impl Calls {
   }
 
   /// Takes the held call in `slot` out of the held calls and starts it
-  /// running, returning its request.
-  pub(super) fn release(&mut self, slot: Slot) -> Option<Request> {
+  /// running, returning its request, still charged.
+  pub(super) fn release(&mut self, slot: Slot) -> Option<VmBuffer<Request>> {
     let call = self.entries.get_mut(&slot)?;
     if !matches!(call.stage, Stage::Held { .. }) {
       return None;
     }
     let reply = self.budget.charge();
-    let Stage::Held { held, request } = std::mem::replace(
-      &mut call.stage,
-      Stage::Running {
-        request: Charge::default(),
-        reply,
-        abort: None,
-      },
-    ) else {
+    let Stage::Held { held } =
+      std::mem::replace(&mut call.stage, Stage::Running { reply, abort: None })
+    else {
       unreachable!("checked above");
     };
-    if let Stage::Running { request: place, .. } = &mut call.stage {
-      *place = request;
-    }
-    call.record.held = false;
-    Some(held.request)
+    call.record.update(|record| record.held = false);
+    Some(held.map(|held| held.request))
   }
 
   /// Answers the call in `slot` with `result`, if it's held or running
@@ -274,17 +262,16 @@ impl Calls {
     let Some(call) = self.entries.get_mut(&slot) else {
       return false;
     };
-    let mut reply = match &mut call.stage {
+    let reply = match &mut call.stage {
       Stage::Held { .. } => self.budget.charge(),
       Stage::Running { reply, .. } => std::mem::take(reply),
       Stage::Answered { .. } => return false,
     };
     // The bytes are here already, so they're counted whatever the limit.
-    reply.set(result.as_ref().map_or(0, reply_bytes));
+    let result = VmBuffer::reserved(reply, result);
     self.answers += 1;
     call.stage = Stage::Answered {
       result,
-      reply,
       order: self.answers,
     };
     true
@@ -374,10 +361,10 @@ impl Calls {
       let Stage::Answered { result, .. } = call.stage else {
         unreachable!("only answered calls are taken");
       };
-      bytes = bytes.saturating_add(result.as_ref().map_or(0, reply_bytes));
+      bytes = bytes.saturating_add(result.size());
       ready.push(Completion {
         id: call.record.call,
-        result,
+        result: result.into_inner(),
       });
     }
     (ready, left)
@@ -394,8 +381,8 @@ impl Calls {
       .iter()
       .filter(|(slot, _)| !skip(**slot))
       .filter_map(|(&slot, call)| match &call.stage {
-        Stage::Answered { result, order, .. } => {
-          Some((*order, slot, &call.record, result))
+        Stage::Answered { result, order } => {
+          Some((*order, slot, &*call.record, &**result))
         }
         _ => None,
       })
@@ -403,8 +390,16 @@ impl Calls {
       .map(|(_, slot, record, result)| (slot, record, result))
   }
 
-  pub(super) fn record_mut(&mut self, slot: Slot) -> Option<&mut CallRecord> {
-    self.entries.get_mut(&slot).map(|call| &mut call.record)
+  /// Changes the record of the call in `slot`, if there is one, with
+  /// `change`.
+  pub(super) fn update_record(
+    &mut self,
+    slot: Slot,
+    change: impl FnOnce(&mut CallRecord),
+  ) {
+    if let Some(call) = self.entries.get_mut(&slot) {
+      call.record.update(change);
+    }
   }
 
   /// The running call in `slot`'s charge for its reply, if it's running.
@@ -429,17 +424,12 @@ impl Calls {
     }
   }
 
-  /// Takes `charge`, which a network read the running call in `slot`'s
-  /// response against, as its reply's charge, so the bytes stay counted
-  /// from when they arrived until the reply is taken. A charge against
-  /// some other budget is dropped, and the reply is counted when it's
-  /// answered.
-  pub(super) fn adopt(&mut self, slot: Slot, charge: Charge) {
-    if !self.budget.holds(&charge) {
-      return;
-    }
+  /// Counts `size` bytes for the running call in `slot`'s reply, whatever
+  /// the limit, for a reply that has arrived and is on its way to the
+  /// entry: what held it is about to let it go.
+  pub(super) fn arrived(&mut self, slot: Slot, size: usize) {
     if let Some(reply) = self.reply(slot) {
-      *reply = charge;
+      reply.set(size);
     }
   }
 
@@ -449,7 +439,7 @@ impl Calls {
       .entries
       .iter()
       .filter_map(|(&slot, call)| match &call.stage {
-        Stage::Held { held, .. } => Some((slot, held)),
+        Stage::Held { held } => Some((slot, &**held)),
         _ => None,
       })
   }
@@ -481,7 +471,7 @@ impl Calls {
         Stage::Answered { result, .. } => Some(SavedReply {
           pid: call.record.pid,
           call: call.record.call,
-          result: result.clone(),
+          result: SysResult::clone(result),
         }),
         _ => None,
       })
@@ -503,8 +493,8 @@ impl Calls {
       if self.ids.contains_key(&held.call) {
         continue;
       }
-      let request = self.kept(held.request.payload_bytes());
-      self.hold(slot(), held, request);
+      let held = self.kept(held);
+      self.hold(slot(), held);
     }
   }
 
@@ -563,7 +553,8 @@ impl Calls {
 
   /// Moves the call `other` has in the slot `call` names here, under the
   /// same slot, with `record`, charged to this table's budget. Returns
-  /// whether `other` had it.
+  /// whether `other` had it. A running call's request stays charged where
+  /// it was admitted, held by its future, until the call is done with it.
   pub(super) fn move_from(
     &mut self,
     other: &mut Self,
@@ -577,28 +568,23 @@ impl Calls {
       return false;
     };
     let stage = match moved.stage {
-      Stage::Held { held, request } => Stage::Held {
-        request: self.kept(request.size()),
-        held,
+      Stage::Held { held } => Stage::Held {
+        held: held.move_to(&self.budget),
       },
-      Stage::Running {
-        request,
-        reply,
-        abort,
-      } => Stage::Running {
-        request: self.kept(request.size()),
-        reply: self.kept(reply.size()),
-        abort,
-      },
-      Stage::Answered { result, reply, .. } => {
+      Stage::Running { reply, abort } => {
+        let mut room = self.budget.charge();
+        room.set(reply.size());
+        Stage::Running { reply: room, abort }
+      }
+      Stage::Answered { result, .. } => {
         self.answers += 1;
         Stage::Answered {
-          result,
-          reply: self.kept(reply.size()),
+          result: result.move_to(&self.budget),
           order: self.answers,
         }
       }
     };
+    let record = self.kept(record);
     self.insert(slot, Call { record, stage });
     true
   }

@@ -9,6 +9,7 @@ use pocket_abi::{
   CallId, Effect, Errno, Fd, Kernel, OpenFlags, Pid, Reply, Request, Stdio, SysError,
   SysResult, ToolDescriptor,
 };
+use pocket_sandbox::VmBuffer;
 use pocket_sandbox::{
   Budget, Caller, Executable, FetchRequest, FetchResponse, Host, Image, Launched,
   Launcher, Limits, Network, Policy, Sandbox, Verdict,
@@ -78,7 +79,7 @@ fn calls_in_flight_are_capped_and_room_returns_when_one_finishes() {
 fn pending_writes_cannot_hold_more_than_the_byte_limit() {
   let sandbox = Sandbox::builder()
     .limits(Limits {
-      call_bytes: 3 * MIB,
+      call_bytes: 6 * MIB,
       ..Limits::default()
     })
     .build()
@@ -86,7 +87,9 @@ fn pending_writes_cannot_hold_more_than_the_byte_limit() {
   let mut root = sandbox.root();
   let (reader, writer) = pipe(&mut root);
   // The first write fills the pipe and is answered at once with what fit,
-  // and nobody reads, so each of the next waits with its megabyte.
+  // and nobody reads, so each of the next waits with its megabyte, held
+  // twice: in the request, and in the record a swap-in would issue it again
+  // from.
   assert!(matches!(
     root.submit(10, write(writer, MIB)),
     Some(Ok(Reply::Count(_)))
@@ -97,10 +100,13 @@ fn pending_writes_cannot_hold_more_than_the_byte_limit() {
   assert_eq!(
     errno(root.submit(14, write(writer, MIB))),
     Errno::Eagain,
-    "a fourth megabyte passes the limit"
+    "a fourth waiting write passes the limit"
   );
-  // A call without data isn't counted against the bytes.
-  assert!(root.submit(15, Request::Fstat { fd: reader }).is_some());
+  // A call without data isn't refused for them.
+  assert!(matches!(
+    root.submit(15, Request::Fstat { fd: reader }),
+    Some(Ok(Reply::Metadata(_)))
+  ));
 
   // Once the pipe is read from, the writes finish and give their bytes back.
   let mut finished = 0;
@@ -166,6 +172,80 @@ impl Policy for Hold {
   }
 }
 
+/// A fetch with `pairs` headers named `x` with empty values: next to no
+/// text, but a vec with room for each pair.
+fn fetch_with_headers(pairs: usize) -> Request {
+  Request::Fetch {
+    method: "GET".to_owned(),
+    url: "https://example.com/".to_owned(),
+    headers: vec![("x".to_owned(), String::new()); pairs],
+    body: pocket_abi::Body::Empty,
+    response: pocket_abi::ResponseMode::Buffered,
+    effect: None,
+  }
+}
+
+/// Counting only the text of headers, many held fetches of short headers
+/// once made the host hold a hundred times what they were charged.
+#[test]
+fn held_fetches_are_charged_what_their_headers_take_in_memory() {
+  let call_bytes = 4 * MIB;
+  let sandbox = Sandbox::builder()
+    .policy(Hold)
+    .limits(Limits {
+      call_bytes,
+      ..Limits::default()
+    })
+    .build()
+    .expect("sandbox");
+  let mut root = sandbox.root();
+  let pairs = 20_000;
+  // What one request's headers take, measured from their allocations: the
+  // vec's room for each pair, and the one byte each name holds.
+  let headers = fetch_with_headers(pairs);
+  let Request::Fetch { headers: list, .. } = &headers else {
+    unreachable!()
+  };
+  let taken = list.capacity() * size_of::<(String, String)>()
+    + list
+      .iter()
+      .map(|(name, value)| name.capacity() + value.capacity())
+      .sum::<usize>();
+  assert!(taken > 20 * pairs, "{taken}");
+
+  let mut held = 0;
+  for call in 0..100 {
+    match root.submit(call, fetch_with_headers(pairs)) {
+      None => held += 1,
+      Some(Err(error)) => {
+        assert_eq!(error.errno, Errno::Eagain, "{error}");
+        break;
+      }
+      Some(Ok(reply)) => panic!("{reply:?}"),
+    }
+  }
+  assert!(held >= 1);
+  assert_eq!(sandbox.held().len(), held);
+  // Each held fetch is charged at least what its headers take, in its
+  // request and in the record a draft would carry, and no more fit than
+  // the limit allows.
+  assert!(
+    root.call_bytes() >= held * 2 * taken,
+    "{} charged for {held} fetches of {taken} bytes",
+    root.call_bytes()
+  );
+  assert!(held * taken <= call_bytes, "{held} held");
+
+  // Rejecting them gives it all back.
+  for call in sandbox.held() {
+    sandbox
+      .reject(&call, SysError::new(Errno::Eacces, "no"))
+      .expect("reject");
+  }
+  assert_eq!(root.wait(None).len(), held);
+  assert_eq!(root.call_bytes(), 0);
+}
+
 fn tool_call(bytes: usize) -> Request {
   Request::Call {
     name: "notes.add".to_owned(),
@@ -222,8 +302,8 @@ fn the_outbox_counts_against_the_sandbox_and_a_commit_makes_room() {
     .host(Notes)
     .limits(Limits {
       // Two entries, and room for a third call's arguments while it runs,
-      // but not for staging them too.
-      sandbox_bytes: 7 * MIB / 2,
+      // in its request and its record, but not for staging them too.
+      sandbox_bytes: 9 * MIB / 2,
       ..Limits::default()
     })
     .build()
@@ -247,7 +327,7 @@ fn the_outbox_counts_against_the_sandbox_and_a_commit_makes_room() {
   // process holding nothing, a write still doesn't fit beside the outbox.
   let (_reader, writer) = pipe(&mut root);
   assert_eq!(
-    errno(root.submit(20, write(writer, 2 * MIB))),
+    errno(root.submit(20, write(writer, 3 * MIB))),
     Errno::Eagain
   );
 
@@ -262,16 +342,21 @@ fn the_outbox_counts_against_the_sandbox_and_a_commit_makes_room() {
 struct Sized(usize);
 
 impl Network for Sized {
-  fn fetch(&self, _: FetchRequest, budget: Budget) -> Op<FetchResponse> {
+  fn fetch(
+    &self,
+    _: VmBuffer<FetchRequest>,
+    budget: Budget,
+  ) -> Op<VmBuffer<FetchResponse>> {
     let size = self.0;
     Op::later(async move {
-      let charge = budget.take(size)?;
-      Ok(FetchResponse {
-        status: 200,
-        headers: Vec::new(),
-        body: vec![0; size],
-        charge,
-      })
+      VmBuffer::new(
+        &budget,
+        FetchResponse {
+          status: 200,
+          headers: Vec::new(),
+          body: vec![0; size],
+        },
+      )
     })
   }
 }
@@ -333,17 +418,23 @@ struct Threaded {
 }
 
 impl Network for Threaded {
-  fn fetch(&self, _: FetchRequest, budget: Budget) -> Op<FetchResponse> {
+  fn fetch(
+    &self,
+    _: VmBuffer<FetchRequest>,
+    budget: Budget,
+  ) -> Op<VmBuffer<FetchResponse>> {
     *self.budget.lock().expect("budget") = Some(budget.clone());
     let (sender, receiver) = futures_channel::oneshot::channel();
     let (size, finished) = (self.size, self.finished.clone());
     std::thread::spawn(move || {
-      let response = budget.take(size).map(|charge| FetchResponse {
-        status: 200,
-        headers: Vec::new(),
-        body: vec![0; size],
-        charge,
-      });
+      let response = VmBuffer::new(
+        &budget,
+        FetchResponse {
+          status: 200,
+          headers: Vec::new(),
+          body: vec![0; size],
+        },
+      );
       let _ = sender.send(response);
       let _ = finished.send(());
     });
@@ -624,7 +715,9 @@ fn with_writer_waiting(
 
 #[test]
 fn a_read_file_takes_its_reply_out_of_the_byte_limit() {
-  let (sandbox, mut root, reader) = with_writer_waiting(2 * MIB, 2 * MIB);
+  // The waiting write holds its megabyte twice, in its request and its
+  // record.
+  let (sandbox, mut root, reader) = with_writer_waiting(3 * MIB, MIB);
   install(&sandbox, "/file", vec![1; MIB]);
   install(&sandbox, "/empty", Vec::new());
   assert_eq!(
@@ -650,7 +743,7 @@ fn a_read_file_takes_its_reply_out_of_the_byte_limit() {
 
 #[test]
 fn a_file_read_takes_its_length_out_of_the_byte_limit_and_a_pipe_read_doesnt() {
-  let (sandbox, mut root, _reader) = with_writer_waiting(2 * MIB, 2 * MIB);
+  let (sandbox, mut root, _reader) = with_writer_waiting(3 * MIB, MIB);
   install(&sandbox, "/file", vec![1; MIB]);
   let Some(Ok(Reply::Fd(fd))) = root.submit(
     20,

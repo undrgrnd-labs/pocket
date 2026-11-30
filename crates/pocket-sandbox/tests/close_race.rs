@@ -22,7 +22,7 @@ struct Held {
 }
 
 impl Blobs for Held {
-  fn get(&self, _key: &str) -> Op<Option<Vec<u8>>> {
+  fn get(&self, _key: &str, _max: u64) -> Op<Option<Vec<u8>>> {
     Op::ok(None)
   }
 

@@ -64,6 +64,12 @@ pub struct HeldCall {
   pub request: Request,
 }
 
+impl pocket_contracts::HeapSize for HeldCall {
+  fn heap_size(&self) -> usize {
+    self.request.heap_size()
+  }
+}
+
 /// A process's execution state in a checkpoint: the id of its engine image,
 /// in whatever store holds the images.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

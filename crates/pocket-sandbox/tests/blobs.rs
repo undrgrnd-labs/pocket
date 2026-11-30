@@ -199,9 +199,9 @@ fn blob_mounts_are_external_and_never_versioned() {
 struct Recorded(Arc<Mutex<Option<ThreadId>>>);
 
 impl Blobs for Recorded {
-  fn get(&self, _key: &str) -> Op<Option<Vec<u8>>> {
+  fn get(&self, key: &str, max: u64) -> Op<Option<Vec<u8>>> {
     *self.0.lock().expect("thread") = Some(std::thread::current().id());
-    Op::ok(Some(b"data".to_vec()))
+    Op::from(pocket_vfs::get_within(key, Some(b"data"), max))
   }
 
   fn put(&self, _key: &str, _data: Vec<u8>) -> Op<()> {

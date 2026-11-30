@@ -9,6 +9,7 @@
 use std::borrow::Cow;
 
 use pocket_abi::{CallId, Effect, Pid, Request, Timestamp};
+use pocket_contracts::HeapSize;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -234,6 +235,23 @@ impl Arguments {
       bytes: text.len() as u64,
       sha256,
     }
+  }
+}
+
+impl HeapSize for CallRecord {
+  fn heap_size(&self) -> usize {
+    self.name.heap_size() + self.request.heap_size()
+  }
+}
+
+impl HeapSize for EffectRecord {
+  fn heap_size(&self) -> usize {
+    self.name.heap_size()
+      + self.tool.heap_size()
+      + self
+        .arguments
+        .as_ref()
+        .map_or(0, |arguments| arguments.sha256.heap_size())
   }
 }
 

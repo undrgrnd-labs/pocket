@@ -55,7 +55,7 @@ use std::time::{Duration, Instant};
 
 use pocket_abi::{Errno, SysError, SysResult};
 use pocket_contracts::{Budget, Op};
-use pocket_contracts::{FetchRequest, FetchResponse, Network, method_effect};
+use pocket_contracts::{FetchRequest, FetchResponse, Network, VmBuffer, method_effect};
 use reqwest::{Method, Url};
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::Semaphore;
@@ -734,14 +734,14 @@ impl<T> Drop for AbortOnDrop<T> {
 /// or, if the task is aborted first, by drop, which reports `ECANCELED`.
 struct Flight {
   layer: Arc<Layer>,
-  request: FetchRequest,
+  request: VmBuffer<FetchRequest>,
   began: Instant,
   attempts: u32,
   finished: bool,
 }
 
 impl Flight {
-  fn begin(layer: Arc<Layer>, request: FetchRequest) -> Self {
+  fn begin(layer: Arc<Layer>, request: VmBuffer<FetchRequest>) -> Self {
     layer.add(|c| &c.requests, 1);
     layer.add(|c| &c.in_flight, 1);
     Self {
@@ -754,7 +754,10 @@ impl Flight {
   }
 
   /// Counts the outcome, tells the observers and hands the outcome back.
-  fn finish(&mut self, outcome: SysResult<FetchResponse>) -> SysResult<FetchResponse> {
+  fn finish(
+    &mut self,
+    outcome: SysResult<VmBuffer<FetchResponse>>,
+  ) -> SysResult<VmBuffer<FetchResponse>> {
     self.finished = true;
     let layer = &self.layer;
     let latency = self.began.elapsed();
@@ -773,7 +776,7 @@ impl Flight {
     layer.observe(&Exchange {
       caller: layer.caller.as_deref(),
       request: &self.request,
-      outcome: outcome.as_ref(),
+      outcome: outcome.as_deref(),
       attempts: self.attempts,
       latency,
     });
@@ -816,11 +819,15 @@ impl Network for Http {
   ///   certificate; the message carries the cause.
   ///
   /// An HTTP error status isn't a failure: it comes back as a response.
-  fn fetch(&self, mut request: FetchRequest, budget: Budget) -> Op<FetchResponse> {
+  fn fetch(
+    &self,
+    mut request: VmBuffer<FetchRequest>,
+    budget: Budget,
+  ) -> Op<VmBuffer<FetchResponse>> {
     let inner = Arc::clone(&self.inner);
     let layer = Arc::clone(&self.layer);
-    let checked = layer
-      .rewrite(&mut request)
+    let checked = request
+      .update(|request| layer.rewrite(request))
       .and_then(|()| inner.check(&request))
       .and_then(|target| layer.admit(&request).map(|()| target));
     let target = match checked {
@@ -899,7 +906,7 @@ impl Inner {
     attempts: &mut u32,
     target: Target,
     budget: &Budget,
-  ) -> SysResult<FetchResponse> {
+  ) -> SysResult<VmBuffer<FetchResponse>> {
     // A caller's own cap first, so a caller waiting on it doesn't hold one
     // of the client's places meanwhile.
     let mut permits = Vec::new();
@@ -957,7 +964,7 @@ impl Inner {
     url: &Url,
     method: Method,
     budget: &Budget,
-  ) -> SysResult<(FetchResponse, Option<Duration>)> {
+  ) -> SysResult<(VmBuffer<FetchResponse>, Option<Duration>)> {
     let mut outgoing = self
       .client
       .request(method, url.clone())
@@ -992,10 +999,9 @@ impl Inner {
       .await
       .map_err(|error| transport(url, &error))?;
     let status = response.status().as_u16();
-    // What this attempt reads counts against the process's budget, and the
-    // charge goes back with the response, so the bytes stay counted until
-    // the sandbox takes them as the reply.
-    let mut charge = budget.charge();
+    // What this attempt reads is held in a buffer charged to the process's
+    // budget, which goes back as the response, so the bytes stay counted
+    // until the sandbox takes them as the reply.
     let over =
       |error: SysError| SysError::new(error.errno, format!("{url}: {}", error.message));
     let headers: Vec<(String, String)> = response
@@ -1008,44 +1014,37 @@ impl Inner {
         )
       })
       .collect();
-    charge
-      .grow(
-        headers
-          .iter()
-          .map(|(name, value)| name.len() + value.len())
-          .sum(),
-      )
-      .map_err(over)?;
     let retry_after = response
       .headers()
       .get(reqwest::header::RETRY_AFTER)
       .and_then(|value| value.to_str().ok())
       .and_then(|value| value.trim().parse::<u64>().ok())
       .map(Duration::from_secs);
-    let mut body = Vec::new();
+    let mut read = VmBuffer::new(
+      budget,
+      FetchResponse {
+        status,
+        headers,
+        body: Vec::new(),
+      },
+    )
+    .map_err(over)?;
     while let Some(chunk) = response
       .chunk()
       .await
       .map_err(|error| transport(url, &error))?
     {
-      charge.grow(chunk.len()).map_err(over)?;
-      if body.len() + chunk.len() > self.max_response_bytes {
+      if read.body.len() + chunk.len() > self.max_response_bytes {
         return Err(SysError::new(
           Errno::Efbig,
           format!("{url}: response is over {} bytes", self.max_response_bytes),
         ));
       }
-      body.extend_from_slice(&chunk);
+      read
+        .extend_within(|response| &mut response.body, &chunk)
+        .map_err(over)?;
     }
-    Ok((
-      FetchResponse {
-        status,
-        headers,
-        body,
-        charge,
-      },
-      retry_after,
-    ))
+    Ok((read, retry_after))
   }
 }
 

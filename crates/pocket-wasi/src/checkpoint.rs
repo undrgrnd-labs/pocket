@@ -15,6 +15,7 @@
 use std::collections::VecDeque;
 
 use pocket_abi::{Fd, Kind, Reply, Request, SysError, SysResult, Timestamp};
+use pocket_contracts::HeapSize;
 use serde::{Deserialize, Serialize};
 
 use crate::{Append, Cursor, Paging};
@@ -44,6 +45,12 @@ pub(crate) enum Phase {
 /// it and fails rather than running forever while its driver waits for the
 /// unwind to end.
 pub(crate) const UNWIND_FUEL: u64 = 1 << 24;
+
+/// The most kernel calls one import's journal keeps.
+pub(crate) const MAX_JOURNAL: usize = 1024;
+
+/// The most bytes the replies in one import's journal may take in memory.
+pub(crate) const MAX_JOURNAL_BYTES: usize = 1 << 20;
 
 /// What Binaryen's `asyncify_get_state` returns while unwinding.
 pub(crate) const ASYNCIFY_UNWINDING: i32 = 1;
@@ -122,8 +129,14 @@ pub(crate) struct Buffer {
 pub(crate) struct Checkpoint {
   pub(crate) buffer: Option<Buffer>,
   pub(crate) phase: Phase,
-  /// The replies the current import has had, oldest first.
+  /// The replies the current import has had, oldest first, up to
+  /// [`MAX_JOURNAL`] of them in [`MAX_JOURNAL_BYTES`].
   journal: Vec<Entry>,
+  /// The bytes the journal's replies take in memory. Once the current
+  /// import has had more replies than the journal keeps, the journal is let
+  /// go and this is past [`MAX_JOURNAL_BYTES`] for the rest of the import,
+  /// which then can't be unwound.
+  journal_bytes: usize,
   /// The replies a rewound import gets back, before it calls the kernel.
   replay: VecDeque<Entry>,
   /// The call the import is blocked in.
@@ -164,6 +177,7 @@ impl Checkpoint {
   /// other starts a fresh one.
   pub(crate) fn enter(&mut self, rewound: bool) {
     self.pending = None;
+    self.journal_bytes = 0;
     if rewound {
       self.phase = Phase::Running;
       self.replay = std::mem::take(&mut self.journal).into();
@@ -183,7 +197,7 @@ impl Checkpoint {
     let entry = self.replay.pop_front()?;
     if entry.opcode == opcode {
       let result = entry.result.clone();
-      self.journal.push(entry);
+      self.keep(entry);
       return Some(result);
     }
     self.replay.clear();
@@ -193,13 +207,40 @@ impl Checkpoint {
     ))))
   }
 
+  /// Whether the current import has had more replies than its journal
+  /// keeps, so it can't be unwound.
+  pub(crate) fn overflowed(&self) -> bool {
+    self.journal_bytes > MAX_JOURNAL_BYTES
+  }
+
+  /// Journals the reply to a call with `opcode`, if the command keeps a
+  /// journal and it has room.
   pub(crate) fn record(&mut self, opcode: u16, result: &SysResult<Reply>) {
-    if self.journaled {
-      self.journal.push(Entry {
+    if self.journaled && !self.overflowed() {
+      self.keep(Entry {
         opcode,
         result: result.clone(),
       });
     }
+  }
+
+  /// Adds `entry` to the journal, or, past [`MAX_JOURNAL`] entries or
+  /// [`MAX_JOURNAL_BYTES`], lets the journal go and marks the import as one
+  /// that can't be unwound.
+  fn keep(&mut self, entry: Entry) {
+    if self.overflowed() {
+      return;
+    }
+    self.journal_bytes = self
+      .journal_bytes
+      .saturating_add(size_of::<Entry>())
+      .saturating_add(entry.result.heap_size());
+    if self.journal.len() >= MAX_JOURNAL || self.overflowed() {
+      self.journal_bytes = usize::MAX;
+      self.journal = Vec::new();
+      return;
+    }
+    self.journal.push(entry);
   }
 }
 
@@ -281,10 +322,49 @@ impl crate::Wasi {
 
 #[cfg(test)]
 mod tests {
-  use pocket_abi::Kind;
+  use pocket_abi::{Kind, Reply};
 
-  use super::WasiState;
+  use super::{Checkpoint, MAX_JOURNAL, MAX_JOURNAL_BYTES, WasiState};
   use crate::{Cursor, Wasi};
+
+  fn journaling() -> Checkpoint {
+    let mut checkpoint = Checkpoint {
+      journaled: true,
+      ..Checkpoint::default()
+    };
+    checkpoint.enter(false);
+    checkpoint
+  }
+
+  #[test]
+  fn a_journal_past_its_count_is_let_go_and_marks_the_import() {
+    let mut checkpoint = journaling();
+    for _ in 0..MAX_JOURNAL {
+      checkpoint.record(0x0401, &Ok(Reply::Unit));
+    }
+    assert!(!checkpoint.overflowed());
+    assert_eq!(checkpoint.journal.len(), MAX_JOURNAL);
+    for _ in 0..1_000_000 {
+      checkpoint.record(0x0401, &Ok(Reply::Unit));
+    }
+    assert!(checkpoint.overflowed());
+    assert_eq!(checkpoint.journal.len(), 0);
+    assert_eq!(checkpoint.journal.capacity(), 0, "its memory is let go");
+
+    checkpoint.enter(false);
+    assert!(!checkpoint.overflowed(), "the next import starts afresh");
+  }
+
+  #[test]
+  fn a_journal_past_its_bytes_is_let_go() {
+    let mut checkpoint = journaling();
+    let reply = Ok(Reply::Bytes(vec![0; MAX_JOURNAL_BYTES / 2]));
+    checkpoint.record(0x0501, &reply);
+    assert!(!checkpoint.overflowed());
+    checkpoint.record(0x0501, &reply);
+    assert!(checkpoint.overflowed());
+    assert_eq!(checkpoint.journal.len(), 0);
+  }
 
   #[test]
   fn an_image_from_before_paging_restores_its_listings_as_pages() {

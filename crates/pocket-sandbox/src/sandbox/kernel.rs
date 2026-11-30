@@ -1,6 +1,7 @@
 //! Saving the root process's kernel state in a draft or checkpoint, and
 //! putting it back on restore. See [`crate::kernel`] for the format.
 
+use pocket_contracts::VmBuffer;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
@@ -80,8 +81,8 @@ impl Inner {
       (
         state.cwd,
         state.umask,
-        state.args.clone(),
-        state.environ.clone(),
+        Vec::clone(&state.args),
+        Vec::clone(&state.environ),
         state.exit,
         state.finished,
         state.fds.clone(),
@@ -459,8 +460,10 @@ impl Inner {
       let mut state = self.state();
       let was_finished = state.finished;
       state.umask = process.umask;
-      state.args.clone_from(&process.args);
-      state.environ.clone_from(&process.environ);
+      // What the image brought back is here already, so it's kept whatever
+      // the limit.
+      state.args = VmBuffer::kept(&self.world.budget, process.args.clone());
+      state.environ = VmBuffer::kept(&self.world.budget, process.environ.clone());
       state.exit = process.exit;
       state.finished = process.finished;
       (

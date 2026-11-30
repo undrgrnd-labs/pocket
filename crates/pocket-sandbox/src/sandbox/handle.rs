@@ -7,6 +7,7 @@ use pocket_abi::{
   Errno, Kind, Metadata, OpenFlags, READDIR_PAGE, Reply, Request, SysError, SysResult,
   lock,
 };
+use pocket_contracts::VmBuffer;
 use pocket_vfs::{Attr, FILE_READ_CHUNK};
 use std::sync::{Arc, Mutex};
 
@@ -18,10 +19,26 @@ impl Inner {
   #[allow(clippy::too_many_lines)]
   pub(super) async fn handle(
     self: Arc<Self>,
-    request: Request,
+    request: VmBuffer<Request>,
     call: Option<Slot>,
   ) -> SysResult<Reply> {
-    match &request {
+    if matches!(*request, Request::Fetch { .. }) {
+      return self.fetch(request, call).await;
+    }
+    let room = match &*request {
+      Request::Mkdir { .. }
+      | Request::Remove { .. }
+      | Request::Rename { .. }
+      | Request::Copy { .. }
+      | Request::Symlink { .. }
+      | Request::Link { .. }
+      | Request::SetAttr { .. } => self.record_room(&request, None)?,
+      Request::Open { flags, .. } if flags.write || flags.append || flags.truncate => {
+        self.record_room(&request, None)?
+      }
+      _ => None,
+    };
+    match &*request {
       Request::Cancel { .. } => Err(SysError::invalid("cancel must be submitted")),
       Request::Stat { path, follow } => {
         let loc = self
@@ -64,7 +81,7 @@ impl Inner {
           .vfs
           .mkdir(self.base(path.at)?, &path.path, *recursive, mode & !umask)
           .await?;
-        self.wrote(&request, dir);
+        self.wrote(&request, dir, room);
         Ok(Reply::Unit)
       }
       Request::Remove { path, kind } => {
@@ -73,7 +90,7 @@ impl Inner {
           .vfs
           .remove(self.base(path.at)?, &path.path, *kind)
           .await?;
-        self.wrote(&request, dir);
+        self.wrote(&request, dir, room);
         Ok(Reply::Unit)
       }
       Request::Rename { from, to, mode } => {
@@ -86,7 +103,7 @@ impl Inner {
             *mode,
           )
           .await?;
-        self.wrote(&request, dir);
+        self.wrote(&request, dir, room);
         Ok(Reply::Unit)
       }
       Request::Copy {
@@ -105,7 +122,7 @@ impl Inner {
           .copy(source, base, to.path.clone(), *recursive, *no_replace)
           .await?;
         let walk = self.world.vfs.walk(base, &to.path, false).await?;
-        self.wrote(&request, walk.dir);
+        self.wrote(&request, walk.dir, room);
         Ok(Reply::Unit)
       }
       Request::Symlink { target, path } => {
@@ -114,7 +131,7 @@ impl Inner {
           .vfs
           .symlink(self.base(path.at)?, target, &path.path)
           .await?;
-        self.wrote(&request, dir);
+        self.wrote(&request, dir, room);
         Ok(Reply::Unit)
       }
       Request::Readlink { path } => Ok(Reply::Path(
@@ -133,7 +150,7 @@ impl Inner {
             (self.base(new.at)?, &new.path),
           )
           .await?;
-        self.wrote(&request, dir);
+        self.wrote(&request, dir, room);
         Ok(Reply::Unit)
       }
       Request::SetAttr {
@@ -153,7 +170,7 @@ impl Inner {
           changed: None,
         };
         self.world.vfs.fs(loc).setattr(loc.node, attr).await?;
-        self.wrote(&request, loc);
+        self.wrote(&request, loc, room);
         Ok(Reply::Unit)
       }
       Request::Access { path, mode } => {
@@ -231,7 +248,7 @@ impl Inner {
           .open_node(self.base(path.at)?, &path.path, *flags, *mode)
           .await?;
         if flags.write || flags.append || flags.truncate {
-          self.wrote(&request, loc);
+          self.wrote(&request, loc, room);
         }
         let fs = self.world.vfs.fs(loc);
         fs.open(loc.node).await?;
@@ -350,20 +367,6 @@ impl Inner {
         }
         Ok(Reply::Fd(self.allocate(file, *to)?))
       }
-      Request::Fetch {
-        method,
-        url,
-        headers,
-        body,
-        response,
-        effect,
-      } => {
-        self
-          .fetch(
-            &request, call, method, url, headers, body, *response, *effect,
-          )
-          .await
-      }
       Request::Now { clock } => Ok(Reply::Time(self.world.clock.now(*clock))),
       Request::Random { len } => {
         let mut bytes = vec![0_u8; (*len as usize).min(MAX_RANDOM)];
@@ -374,8 +377,8 @@ impl Inner {
           .map_err(SysError::io)?;
         Ok(Reply::Bytes(bytes))
       }
-      Request::Args => Ok(Reply::Strings(self.state().args.clone())),
-      Request::Environ => Ok(Reply::Pairs(self.state().environ.clone())),
+      Request::Args => Ok(Reply::Strings(Vec::clone(&self.state().args))),
+      Request::Environ => Ok(Reply::Pairs(Vec::clone(&self.state().environ))),
       Request::Cwd => {
         let cwd = self.state().cwd;
         Ok(Reply::Path(format!(
@@ -421,6 +424,7 @@ impl Inner {
           .cloned()
           .collect(),
       )),
+      Request::Fetch { .. } => unreachable!("a fetch is served above"),
       Request::Watch { .. }
       | Request::Shutdown { .. }
       | Request::FetchHead { .. }
@@ -432,7 +436,10 @@ impl Inner {
 // The two requests that carry a payload take it out of the request rather
 // than copy it; the request is only read afterwards for its opcode and name.
 impl Inner {
-  async fn write_file(&self, mut request: Request) -> SysResult<Reply> {
+  async fn write_file(&self, request: VmBuffer<Request>) -> SysResult<Reply> {
+    // The mount keeps what's written under a budget of its own.
+    let room = self.record_room(&request, None)?;
+    let mut request = request.into_inner();
     let Request::WriteFile {
       path,
       data,
@@ -447,7 +454,7 @@ impl Inner {
     if *atomic {
       let data = std::mem::take(data);
       let dir = self.atomic_write(base, &path.path, data, *mode).await?;
-      self.wrote(&request, dir);
+      self.wrote(&request, dir, room);
       return Ok(Reply::Unit);
     }
     let flags = OpenFlags {
@@ -462,30 +469,38 @@ impl Inner {
     } else {
       self.write_all(loc, 0, data).await?;
     }
-    self.wrote(&request, loc);
+    self.wrote(&request, loc, room);
     Ok(Reply::Unit)
   }
 
   pub(super) async fn write_fd(
     &self,
-    mut request: Request,
+    request: VmBuffer<Request>,
     call: Option<Slot>,
     wait_for_pipe: bool,
   ) -> SysResult<Reply> {
     // A pipe write records the whole request, so it does that first.
-    let Request::Write { fd, offset, .. } = &request else {
+    let Request::Write { fd, offset, .. } = *request else {
       unreachable!("write_fd is called for Write")
     };
-    let (fd, offset) = (*fd, *offset);
     self.pipe_call(fd, call, &request);
-    let Request::Write { data, .. } = &mut request else {
-      unreachable!("write_fd is called for Write")
+    // The data stays charged while a pipe write waits for room.
+    let data = request.map(|request| match request {
+      Request::Write { data, .. } => data,
+      _ => unreachable!("write_fd is called for Write"),
+    });
+    let request = Request::Write {
+      fd,
+      offset,
+      data: Vec::new(),
     };
-    let (reply, loc) = self
-      .write(fd, offset, std::mem::take(data), wait_for_pipe)
-      .await?;
+    let room = match self.target(fd) {
+      Ok(Target::Node(loc)) => self.record_room(&request, Some(loc))?,
+      _ => None,
+    };
+    let (reply, loc) = self.write(fd, offset, data, wait_for_pipe).await?;
     if let Some(loc) = loc {
-      self.wrote(&request, loc);
+      self.wrote(&request, loc, room);
     }
     Ok(reply)
   }

@@ -5,41 +5,67 @@ use std::path::{Path, PathBuf};
 
 use pocket_abi::{SysError, SysResult, buffers};
 use pocket_vfs::{check_id, object_id};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+use serde_json::Value;
 
-use super::{DirManifests, parse_draft, read_dir, readable, sync_dir, temporary};
+use super::record::{self, Newer, Read, Record};
+use super::{DirManifests, read_dir, read_if_there, readable, sync_dir, temporary};
 use crate::manifest::{Draft, SavedReply, random_id};
 
+/// The start of a saved reply's file, which says which version of the
+/// format follows.
 const MAGIC: &[u8; 8] = b"PKREPLY1";
 
-#[derive(Serialize, Deserialize)]
+/// The draft slot's storage formats this version reads: absent, for a draft
+/// with its replies in it, or 1, for a draft whose replies are files beside
+/// it.
+const STORAGE_FORMATS: &[u64] = &[1];
+
+/// The slot's file when the draft's replies are stored beside it.
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct StoredDraft {
+struct StoredDraft<D> {
   storage_format: u32,
-  draft: Draft,
+  draft: D,
   replies: String,
 }
 
+/// What a draft slot holds.
 pub(super) struct Slot {
-  pub(super) draft: Draft,
+  pub(super) draft: Record<Draft>,
+  /// The directory of its replies, if they're stored beside it.
   replies: Option<String>,
+  /// Whether the file around a draft whose replies are stored beside it has
+  /// fields this version doesn't know.
+  unknown: bool,
 }
 
-fn encode(reply: &SavedReply) -> SysResult<Vec<u8>> {
-  let (header, buffers) = buffers::encode(reply)
-    .map_err(|error| SysError::io(format!("reply does not encode: {error}")))?;
-  let mut data = Vec::new();
-  data.extend_from_slice(MAGIC);
-  for bytes in std::iter::once(header).chain(buffers) {
-    data.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-    data.extend_from_slice(&bytes);
+impl Slot {
+  /// Fails with `ENOSYS` if writing the draft again, at `path`, while
+  /// `doing`, would drop fields this version doesn't know from the file
+  /// around it.
+  pub(super) fn check_rewritable(&self, path: &Path, doing: &str) -> SysResult<()> {
+    if self.unknown {
+      return Err(SysError::unsupported(format!(
+        "{}: {doing} a draft whose slot has fields this version doesn't know",
+        path.display()
+      )));
+    }
+    Ok(())
   }
-  Ok(data)
 }
 
 fn decode(mut data: &[u8]) -> SysResult<SavedReply> {
   let invalid = || SysError::io("invalid saved reply frame");
   if !data.starts_with(MAGIC) {
+    if data.starts_with(&MAGIC[..7])
+      && data.get(7).is_some_and(|version| *version > MAGIC[7])
+    {
+      return Err(SysError::io(format!(
+        "saved reply format {} is not supported (a newer version wrote it)",
+        char::from(data[7])
+      )));
+    }
     return Err(invalid());
   }
   data = &data[MAGIC.len()..];
@@ -60,45 +86,99 @@ fn decode(mut data: &[u8]) -> SysResult<SavedReply> {
 }
 
 /// Reads the draft slot file `data`, which is in `path`: a draft, or a
-/// draft whose replies are stored beside it.
-fn parse_slot(path: &Path, data: &[u8]) -> SysResult<Slot> {
-  #[derive(Deserialize)]
-  #[serde(rename_all = "camelCase")]
-  struct Version {
-    storage_format: Option<u32>,
-  }
-  let Version { storage_format } = serde_json::from_slice(data).map_err(|error| {
+/// draft whose replies are stored beside it, as [`record::read`] reads a
+/// record. A slot is newer than this version if its storage format or its
+/// draft's format is.
+pub(super) fn read_slot(path: &Path, data: &[u8]) -> SysResult<Read<Slot>> {
+  let invalid = |error: &dyn std::fmt::Display| {
     SysError::io(format!("{}: invalid draft: {error}", path.display()))
-  })?;
-  let slot = if let Some(format) = storage_format {
-    if format != 1 {
-      return Err(SysError::io(format!(
-        "draft storage format {format} is not supported"
-      )));
+  };
+  let mut raw: Value = serde_json::from_slice(data).map_err(|error| invalid(&error))?;
+  let Some(format) = raw.get("storageFormat") else {
+    return Ok(match record::from_value::<Draft>(path, raw)? {
+      Read::Current(draft) => Read::Current(Slot {
+        draft,
+        replies: None,
+        unknown: false,
+      }),
+      Read::Newer(newer) => Read::Newer(newer),
+    });
+  };
+  let format = format
+    .as_u64()
+    .ok_or_else(|| invalid(&"`storageFormat` is not a version"))?;
+  if !STORAGE_FORMATS.contains(&format) {
+    if format > STORAGE_FORMATS.last().copied().unwrap_or_default() {
+      return Ok(Read::Newer(Newer {
+        what: "draft storage",
+        version: format,
+        known: STORAGE_FORMATS,
+        raw,
+      }));
     }
-    let stored: StoredDraft = serde_json::from_slice(data).map_err(|error| {
-      SysError::io(format!("{}: invalid stored draft: {error}", path.display()))
-    })?;
-    stored.draft.validate_format()?;
-    if stored.replies.len() != 32
-      || !stored.replies.bytes().all(|byte| byte.is_ascii_hexdigit())
+    return Err(SysError::io(format!(
+      "draft storage format {format} is not supported"
+    )));
+  }
+  let object = raw
+    .as_object_mut()
+    .ok_or_else(|| invalid(&"not a JSON object"))?;
+  let replies = match object.get("replies") {
+    Some(Value::String(replies))
+      if replies.len() == 32 && replies.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
     {
-      return Err(SysError::io("invalid draft reply directory"));
+      replies.clone()
     }
-    if stored.draft.cancelled || !stored.draft.replies.is_empty() {
-      return Err(SysError::io("invalid saved reply draft"));
-    }
-    Slot {
-      draft: stored.draft,
-      replies: Some(stored.replies),
-    }
-  } else {
-    Slot {
-      draft: parse_draft(path, data)?,
-      replies: None,
+    _ => return Err(SysError::io("invalid draft reply directory")),
+  };
+  let unknown = object
+    .keys()
+    .any(|key| !matches!(key.as_str(), "storageFormat" | "draft" | "replies"));
+  let draft = object
+    .remove("draft")
+    .ok_or_else(|| invalid(&"missing field `draft`"))?;
+  let draft = match record::from_value::<Draft>(path, draft)? {
+    Read::Current(draft) => draft,
+    Read::Newer(newer) => {
+      return Ok(Read::Newer(Newer {
+        raw: serde_json::from_slice(data).map_err(|error| invalid(&error))?,
+        ..newer
+      }));
     }
   };
-  Ok(slot)
+  if draft.typed().cancelled || !draft.typed().replies.is_empty() {
+    return Err(SysError::io("invalid saved reply draft"));
+  }
+  Ok(Read::Current(Slot {
+    draft,
+    replies: Some(replies),
+    unknown,
+  }))
+}
+
+/// A slot as this version writes it, checked to read back.
+fn reads_back(path: &Path, data: &[u8]) -> SysResult<()> {
+  read_slot(path, data)?.current(path).map(drop)
+}
+
+/// `reply`'s file. One read from a draft as `raw`, with fields this version
+/// doesn't know, is written as that JSON, so it keeps them.
+fn encode_reply(reply: &SavedReply, raw: Option<&Value>) -> SysResult<Vec<u8>> {
+  let encoded = match raw {
+    Some(raw) if serde_json::to_value(reply).ok().as_ref() != Some(raw) => {
+      buffers::encode(raw)
+    }
+    _ => buffers::encode(reply),
+  };
+  let (header, buffers) =
+    encoded.map_err(|error| SysError::io(format!("reply does not encode: {error}")))?;
+  let mut data = Vec::new();
+  data.extend_from_slice(MAGIC);
+  for bytes in std::iter::once(header).chain(buffers) {
+    data.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    data.extend_from_slice(&bytes);
+  }
+  Ok(data)
 }
 
 impl DirManifests {
@@ -110,17 +190,17 @@ impl DirManifests {
     self.replies_root().join(name)
   }
 
-  pub(super) fn read_slot(&self) -> SysResult<Option<Slot>> {
+  /// What the slot holds, if anything.
+  pub(super) fn read_slot(&self) -> SysResult<Option<Read<Slot>>> {
     let path = self.draft_path();
-    let data = match fs::read(&path) {
-      Ok(data) => data,
-      Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-      Err(error) => return Err(SysError::from_io(&path, &error)),
-    };
-    parse_slot(&path, &data).map(Some)
+    read_if_there(&path)?
+      .map(|data| read_slot(&path, &data))
+      .transpose()
   }
 
-  pub(super) fn read_replies(&self, slot: &mut Slot) -> SysResult<()> {
+  /// The slot's draft, with the replies stored beside it.
+  pub(super) fn with_replies(&self, slot: Slot) -> SysResult<Draft> {
+    let mut draft = slot.draft.into_typed();
     if let Some(name) = &slot.replies {
       let files = self.reply_files(name)?;
       if files.is_empty() {
@@ -134,10 +214,10 @@ impl DirManifests {
             path.display()
           )));
         }
-        slot.draft.replies.push(decode(&data)?);
+        draft.replies.push(decode(&data)?);
       }
     }
-    Ok(())
+    Ok(draft)
   }
 
   fn reply_files(&self, name: &str) -> SysResult<Vec<(PathBuf, String)>> {
@@ -185,8 +265,14 @@ impl DirManifests {
       .collect()
   }
 
-  fn append_reply(&self, name: &str, index: usize, reply: &SavedReply) -> SysResult<()> {
-    let data = encode(reply)?;
+  fn append_reply(
+    &self,
+    name: &str,
+    index: usize,
+    reply: &SavedReply,
+    raw: Option<&Value>,
+  ) -> SysResult<()> {
+    let data = encode_reply(reply, raw)?;
     let dir = self.replies_path(name);
     let path = dir.join(format!("{index:020}-{}", object_id(&data)));
     readable(&path, &data, |_, data| decode(data))?;
@@ -195,47 +281,64 @@ impl DirManifests {
     sync_dir(&dir)
   }
 
-  pub(super) fn append_slot_reply(&self, slot: Slot, reply: SavedReply) -> SysResult<()> {
+  pub(super) fn append_slot_reply(
+    &self,
+    slot: Slot,
+    reply: &SavedReply,
+  ) -> SysResult<()> {
     if let Some(name) = slot.replies {
       let index = self.reply_files(&name)?.len();
       if index == 0 {
         return Err(SysError::io("missing saved replies"));
       }
       sync_dir(&self.dir)?;
-      self.append_reply(&name, index, &reply)?;
+      self.append_reply(&name, index, reply, None)?;
       let _ = self.clean_replies(Some(&name));
       Ok(())
     } else {
+      // The replies already in the draft keep what this version doesn't
+      // know of them.
       let mut draft = slot.draft;
-      draft.replies.push(reply);
+      let mut replies = draft.list("replies");
+      replies.push(
+        serde_json::to_value(reply)
+          .map_err(|error| SysError::io(format!("reply does not encode: {error}")))?,
+      );
+      draft.set("replies", Value::Array(replies))?;
       self.write_draft(&draft)
     }
   }
 
-  pub(super) fn write_draft(&self, draft: &Draft) -> SysResult<()> {
+  /// Puts `draft` in the slot. Its replies, if it has any, are stored beside
+  /// it, each as it was read if it was.
+  pub(super) fn write_draft(&self, draft: &Record<Draft>) -> SysResult<()> {
     let path = self.draft_path();
     let mut keep = None;
-    let data = if draft.replies.is_empty() {
-      let data = serde_json::to_vec(draft).expect("plain data encodes as JSON");
-      readable(&path, &data, parse_slot)?;
+    let typed = draft.typed();
+    let data = if typed.replies.is_empty() {
+      let data = draft.encode();
+      readable(&path, &data, reads_back)?;
       data
     } else {
       let name = random_id()?;
-      let mut stored = StoredDraft {
+      let raw_replies = draft.list("replies");
+      let mut without = draft.clone();
+      without.update(|draft| draft.replies.clear());
+      let data = serde_json::to_vec(&StoredDraft {
         storage_format: 1,
-        draft: draft.clone(),
+        draft: &without,
         replies: name.clone(),
-      };
-      stored.draft.replies.clear();
-      let data = serde_json::to_vec(&stored).expect("plain data encodes as JSON");
-      readable(&path, &data, parse_slot)?;
+      })
+      .expect("plain data encodes as JSON");
+      readable(&path, &data, reads_back)?;
       let root = self.replies_root();
       self.store.create_dir(&root)?;
       let dir = self.replies_path(&name);
       fs::create_dir(&dir).map_err(|error| SysError::from_io(&dir, &error))?;
       sync_dir(&root)?;
-      for (index, reply) in draft.replies.iter().enumerate() {
-        if let Err(error) = self.append_reply(&name, index, reply) {
+      for (index, reply) in typed.replies.iter().enumerate() {
+        if let Err(error) = self.append_reply(&name, index, reply, raw_replies.get(index))
+        {
           let _ = fs::remove_dir_all(&dir);
           return Err(error);
         }
@@ -252,7 +355,7 @@ impl DirManifests {
         error.errno,
         format!(
           "draft {} is in the slot, but may not survive a crash: {}",
-          draft.id, error.message
+          typed.id, error.message
         ),
       )
     })?;

@@ -1,3 +1,4 @@
+mod record;
 mod replies;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -12,16 +13,18 @@ use pocket_abi::{
   Errno, RecoveryAction, RecoveryIssue, SysError, SysResult, TransactionOutcome, lock,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::manifest::{
-  Draft, FsDraft, Manifest, Manifests, Promotion, Retention, SavedReply, carry,
-  check_filesystem_draft, check_name, check_next, check_parent, fold, is_listed_name,
-  random_id, superseded,
+  Draft, FsDraft, Manifest, Manifests, Promotion, Retention, SavedReply,
+  check_filesystem_draft, check_name, check_next, check_parent, delivery_key, fold,
+  is_listed_name, random_id,
 };
 use crate::store::Collected;
 use pocket_contracts::OutboxEntry;
 use pocket_vfs::Op;
 use pocket_vfs::{Objects, check_id, object_id};
+use record::{Read, Record};
 
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
 /// Tells apart the [`DirManifests`] of one process, so each records its own
@@ -173,6 +176,62 @@ impl Roots {
   }
 }
 
+/// A roots file has no version field: one without it is version 1, which is
+/// what this version writes.
+impl record::Kind for Roots {
+  const WHAT: &'static str = "lease";
+  const UNVERSIONED: Option<u64> = Some(1);
+  const VERSIONS: &'static [u64] = &[1];
+}
+
+/// What the live leases keep, as [`DirStore::leases`] reads them.
+#[derive(Debug, Default)]
+struct Leases {
+  roots: Roots,
+  /// What the leases' roots files hold that this version doesn't read:
+  /// fields it doesn't know, and whole files a newer version wrote or that
+  /// don't read as roots.
+  unread: Vec<Value>,
+  /// Whether some lease's roots file is one this version can't read in
+  /// full, so `roots` may miss what it keeps.
+  newer: bool,
+  /// Dead leases deleted.
+  reaped: u64,
+}
+
+impl Leases {
+  /// Adds the roots file `data`, at `path`, of a live lease.
+  fn add(&mut self, path: &Path, data: &[u8]) -> SysResult<()> {
+    match record::read::<Roots>(path, data) {
+      Ok(Read::Current(roots)) => {
+        self.unread.extend(roots.unknown());
+        self.roots.extend(roots.into_typed());
+      }
+      Ok(Read::Newer(newer)) => {
+        self.newer = true;
+        self.unread.push(newer.raw);
+      }
+      Err(error) => {
+        let raw = serde_json::from_slice(data).map_err(|_| error)?;
+        self.newer = true;
+        self.unread.push(raw);
+      }
+    }
+    Ok(())
+  }
+
+  /// Fails with `ENOSYS` if some lease keeps what this version can't tell,
+  /// for `doing` something that must count everything leases keep.
+  fn complete(&self, doing: &str) -> SysResult<()> {
+    if self.newer {
+      return Err(SysError::unsupported(format!(
+        "{doing} with a live lease that a newer version wrote, whose roots this version can't read in full"
+      )));
+    }
+    Ok(())
+  }
+}
+
 /// This process's lease in a store: `leases/<id>.lock`, which it holds
 /// locked for as long as the lease lives, and `leases/<id>.roots`, which
 /// lists what the lease keeps. Dropping it deletes both.
@@ -256,7 +315,7 @@ impl Lease {
   /// means nothing once its process is gone, crash or not.
   fn save(&mut self) -> SysResult<()> {
     self.stale = true;
-    let data = serde_json::to_vec(&self.roots()).expect("plain data encodes as JSON");
+    let data = Record::new(self.roots()).encode();
     let staged = stage(&self.tmp, &data, false)?;
     let path = self.roots_path();
     fs::rename(staged.path(), &path).map_err(|error| SysError::from_io(&path, &error))?;
@@ -299,16 +358,32 @@ impl Drop for Lease {
 ///
 /// Mount versions that aren't objects in this store are skipped: a git
 /// mount's versions are commits in its own repository, and a scratch mount's
-/// are counters. A mount version that is an object here but isn't a tree
-/// record, or a manifest, draft or lease that doesn't parse, stops the collection
-/// before it deletes anything, because its roots can't be enumerated.
+/// are counters. A mount version or image that is an object here but doesn't
+/// read as a tree record or page table stops the collection before it
+/// deletes anything, because its roots can't be enumerated, as does a
+/// manifest, draft or lease file that isn't JSON at all.
 ///
-/// A manifest or draft that a newer version wrote is the exception, so one
+/// A record this version can't read in full doesn't stop it, so one
 /// context in a mixed-version fleet doesn't stop collection for every
-/// other: one whose format is past what this version reads, or a manifest
-/// with fields it doesn't know. The collection keeps every object such a
-/// record names by id, anywhere in it, with what those reach, and reports
-/// the context in [`Collected::newer`].
+/// other: a manifest, draft, filesystem draft or lease in a format past
+/// what this version reads, the fields of one it doesn't know, or JSON that
+/// doesn't read as the record it should be. The collection keeps every
+/// object such a part names by id, as a value or a key, with as much of what
+/// those reach as it can find, and reports the context in
+/// [`Collected::newer`].
+///
+/// # Versions
+///
+/// Every record kept as JSON (generations, the draft slot, the filesystem
+/// draft and lease roots) has a version: its `format`, the slot's
+/// `storageFormat`, or, for lease roots, none, which is version 1. A newer
+/// version raises it for a change older ones must not ignore. Fields it adds
+/// without raising it are ones an older version may ignore, so this one
+/// reads such a record, and keeps those fields, as they were, whenever it
+/// copies or rewrites it: a fork, a promotion, a prune, a cancelled draft
+/// and a reply saved into one. A record in a format past what this version
+/// reads fails to read with `EIO`, and whatever would copy, rewrite or
+/// remove it fails with `ENOSYS` and leaves it as it was.
 ///
 /// # Leases
 ///
@@ -525,13 +600,12 @@ impl DirStore {
   /// The roots of every live lease, this process's among them, and how many
   /// dead ones it deleted. A lease whose lock it can take belongs to a
   /// process that has died.
-  fn leases(&self) -> SysResult<(Roots, u64)> {
-    let mut roots = Roots::default();
+  fn leases(&self) -> SysResult<Leases> {
+    let mut leases = Leases::default();
     let own = self.lease().as_ref().map(|lease| {
-      roots.extend(lease.roots());
+      leases.roots.extend(lease.roots());
       lease.id.clone()
     });
-    let mut reaped = 0;
     for entry in read_dir(&self.root.join("leases"))? {
       let name = entry.file_name();
       let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".lock")) else {
@@ -551,20 +625,17 @@ impl DirStore {
         Ok(()) => {
           remove(&listed)?;
           remove(&path)?;
-          reaped += 1;
+          leases.reaped += 1;
         }
-        Err(TryLockError::WouldBlock) => match fs::read(&listed) {
-          Ok(data) => roots.extend(
-            serde_json::from_slice(&data)
-              .map_err(|error| SysError::io(format!("{}: {error}", listed.display())))?,
-          ),
-          Err(error) if error.kind() == ErrorKind::NotFound => {}
-          Err(error) => return Err(SysError::from_io(&listed, &error)),
-        },
+        Err(TryLockError::WouldBlock) => {
+          if let Some(data) = read_if_there(&listed)? {
+            leases.add(&listed, &data)?;
+          }
+        }
         Err(TryLockError::Error(error)) => return Err(SysError::from_io(&path, &error)),
       }
     }
-    Ok((roots, reaped))
+    Ok(leases)
   }
 
   fn lock(&self) -> SysResult<File> {
@@ -620,7 +691,8 @@ impl DirStore {
     // committed after its log is read, by a sandbox dropped before the
     // second read. That takes a whole swap-in and step within one
     // collection's scan.
-    let (leased, reaped) = self.leases()?;
+    let leased = self.leases()?;
+    let reaped = leased.reaped;
     #[cfg(any(test, feature = "testing"))]
     crate::testing::after_leases();
     let Reached {
@@ -694,7 +766,7 @@ impl DirStore {
   /// name once the logs and slots are read, as well as every generation in a
   /// log, how many dead leases the second read of the leases deleted, and
   /// the contexts with records from a newer version ([`Collected::newer`]).
-  fn reachable(&self, mut leased: Roots) -> SysResult<Reached> {
+  fn reachable(&self, mut leased: Leases) -> SysResult<Reached> {
     let mut reachable = crate::reach::Reachable::default();
     let mut newer = BTreeSet::new();
     for entry in read_dir(&self.root.join("contexts"))? {
@@ -708,29 +780,30 @@ impl DirStore {
       for generation in manifests.list()? {
         let path = manifests.generation_path(generation);
         if let Some(data) = read_if_there(&path)?
-          && self.mark_generation(&mut reachable, &context, &path, &data)?
+          && self.mark_generation(&mut reachable, &context, generation, &path, &data)?
         {
           newer.insert(context.clone());
         }
       }
       {
         let _slot = manifests.lock_slot()?;
-        match manifests.read_draft() {
-          Ok(Some(draft)) => reachable.draft(self, &context, &draft)?,
-          Ok(None) => {}
-          Err(error) => {
-            self.mark_newer(
-              &mut reachable,
-              &manifests.draft_path(),
-              Draft::CANCELLED_FORMAT,
-              error,
-            )?;
+        let path = manifests.draft_path();
+        if let Some(data) = read_if_there(&path)? {
+          let read = replies::read_slot(&path, &data).map(|read| match read {
+            Read::Current(slot) => Read::Current(slot.draft),
+            Read::Newer(newer) => Read::Newer(newer),
+          });
+          if self.mark_record(&mut reachable, &data, read, |reachable, draft| {
+            reachable.draft(self, &context, draft)
+          })? {
             newer.insert(context.clone());
           }
         }
       }
-      match manifests.read_filesystem_draft() {
-        Ok(Some(draft)) => {
+      let path = manifests.filesystem_draft_path();
+      if let Some(data) = read_if_there(&path)? {
+        let read = record::read::<FsDraft>(&path, &data);
+        if self.mark_record(&mut reachable, &data, read, |reachable, draft| {
           for mount in &draft.mounts {
             if let Some(version) = &mount.version {
               reachable.tree(self, &version.0, || {
@@ -738,18 +811,20 @@ impl DirStore {
               })?;
             }
           }
-        }
-        Ok(None) => {}
-        Err(error) => {
-          let path = manifests.filesystem_draft_path();
-          self.mark_newer(&mut reachable, &path, FsDraft::FORMAT, error)?;
+          Ok(())
+        })? {
           newer.insert(context.clone());
         }
       }
     }
     // What moved from a slot into a lease since the leases were first read.
-    let (moved, reaped) = self.leases()?;
-    leased.extend(moved);
+    let moved = self.leases()?;
+    let reaped = moved.reaped;
+    leased.roots.extend(moved.roots);
+    leased.unread.extend(moved.unread);
+    // What a newer process's lease keeps that this version can't read.
+    reachable.named(self, &leased.unread)?;
+    let leased = leased.roots;
     // A pinned object may be an engine image, which keeps its pages.
     for id in &leased.objects {
       reachable.image(self, id, || "pinned by a live process".to_owned())?;
@@ -775,7 +850,7 @@ impl DirStore {
         .join("generations")
         .join(format!("{generation:020}.json"));
       if let Some(data) = read_if_there(&path)?
-        && self.mark_generation(&mut reachable, context, &path, &data)?
+        && self.mark_generation(&mut reachable, context, *generation, &path, &data)?
       {
         newer.insert(context.clone());
       }
@@ -787,49 +862,55 @@ impl DirStore {
     })
   }
 
-  /// Marks what the generation in `data`, read from `path` in `context`'s
-  /// log, refers to, and returns whether a newer version wrote it, so this
-  /// one can't read all of it: then it marks every object the record names
-  /// by id ([`Reachable::named`](crate::reach::Reachable::named)). A record
-  /// that doesn't read for any other reason fails, as its roots can't be
-  /// enumerated.
+  /// Marks what `generation` of `context`'s log, read from `path` as
+  /// `data`, refers to, as [`mark_record`](Self::mark_record) does.
   fn mark_generation(
     &self,
     reachable: &mut crate::reach::Reachable,
     context: &str,
+    generation: u64,
     path: &Path,
     data: &[u8],
   ) -> SysResult<bool> {
-    match parse_manifest(path, data) {
-      Ok(manifest) => {
-        reachable.mark(self, context, &manifest)?;
-        if lossless(&manifest, data) {
-          return Ok(false);
-        }
-      }
-      Err(error) if !is_newer(data, Manifest::FORMAT) => return Err(error),
-      Err(_) => {}
-    }
-    reachable.named(self, data, || path.display().to_string())?;
-    Ok(true)
+    reachable
+      .generations
+      .insert((context.to_owned(), generation));
+    let read = record::read::<Manifest>(path, data);
+    self.mark_record(reachable, data, read, |reachable, manifest| {
+      reachable.mark(self, context, manifest)
+    })
   }
 
-  /// Marks every object the record at `path`, which failed to read with
-  /// `error`, names by id, if a newer version than this one wrote it: its
-  /// format is past `latest`. Otherwise it fails with `error`.
-  fn mark_newer(
+  /// Marks what the record `read` from `data` refers to: with
+  /// `mark` for what this version reads of it, and, for what it doesn't,
+  /// every object that names by id
+  /// ([`Reachable::named`](crate::reach::Reachable::named)). That's the
+  /// fields it doesn't know of a record it reads, and the whole of one a
+  /// newer version wrote, or one that's JSON but doesn't read as this
+  /// version's record, so neither stops the collection for every other
+  /// context. Returns whether there was any such part. A file that isn't
+  /// JSON at all names nothing that can be found, so it fails, as its roots
+  /// can't be enumerated.
+  fn mark_record<T: record::Kind>(
     &self,
     reachable: &mut crate::reach::Reachable,
-    path: &Path,
-    latest: u32,
-    error: SysError,
-  ) -> SysResult<()> {
-    match read_if_there(path)? {
-      Some(data) if is_newer(&data, latest) => {
-        reachable.named(self, &data, || path.display().to_string())
+    data: &[u8],
+    read: SysResult<Read<Record<T>>>,
+    mark: impl FnOnce(&mut crate::reach::Reachable, &T) -> SysResult<()>,
+  ) -> SysResult<bool> {
+    let unread = match read {
+      Ok(Read::Current(record)) => {
+        mark(reachable, record.typed())?;
+        record.unknown()
       }
-      _ => Err(error),
+      Ok(Read::Newer(newer)) => vec![newer.raw],
+      Err(error) => vec![serde_json::from_slice(data).map_err(|_| error)?],
+    };
+    if unread.is_empty() {
+      return Ok(false);
     }
+    reachable.named(self, &unread)?;
+    Ok(true)
   }
 
   /// The directory the store lives in.
@@ -1282,113 +1363,58 @@ impl Drop for DirManifests {
   }
 }
 
-/// Reads the record in `data`, a manifest or a draft, which is in `path`.
-/// It checks the record's `format` before anything else in it, so a record
-/// from another version of the format fails with a message that says so,
-/// not with whichever field first didn't parse.
-fn parse<T: serde::de::DeserializeOwned>(
-  path: &Path,
-  what: &str,
-  supported: &[u32],
-  data: &[u8],
-) -> SysResult<T> {
-  #[derive(Deserialize)]
-  struct Versioned {
-    format: u32,
-  }
-  let corrupt = |error: &dyn std::fmt::Display| {
-    SysError::new(
-      Errno::Eio,
-      format!(
-        "{}: not a {what} this version reads: {error}",
-        path.display()
-      ),
-    )
-  };
-  let Versioned { format } = serde_json::from_slice(data).map_err(|e| corrupt(&e))?;
-  if !supported.contains(&format) {
-    return Err(SysError::new(
-      Errno::Eio,
-      format!(
-        "{}: {what} format {format} is not supported (this version reads formats {supported:?})",
-        path.display()
-      ),
-    ));
-  }
-  serde_json::from_slice(data).map_err(|e| corrupt(&e))
-}
+impl record::Kind for Manifest {
+  const WHAT: &'static str = "manifest";
+  const VERSIONS: &'static [u64] = &[1, Manifest::FORMAT as u64];
 
-fn parse_manifest(path: &Path, data: &[u8]) -> SysResult<Manifest> {
-  let manifest: Manifest = parse(path, "manifest", &[1, Manifest::FORMAT], data)?;
-  manifest.validate_format()?;
-  Ok(manifest)
-}
-
-/// Whether `data` is a record that a newer version of the format wrote: its
-/// `format` is past `latest`, the newest this version reads, or, for a draft
-/// slot, its `storageFormat` is past 1 or its draft's `format` past
-/// `latest`.
-fn is_newer(data: &[u8], latest: u32) -> bool {
-  let Ok(value) = serde_json::from_slice::<serde_json::Value>(data) else {
-    return false;
-  };
-  let past = |value: &serde_json::Value, key: &str, latest: u32| {
-    value
-      .get(key)
-      .and_then(serde_json::Value::as_u64)
-      .is_some_and(|format| format > u64::from(latest))
-  };
-  past(&value, "format", latest)
-    || past(&value, "storageFormat", 1)
-    || value
-      .get("draft")
-      .is_some_and(|draft| past(draft, "format", latest))
-}
-
-/// Whether `record`, as this version encodes it, holds everything in
-/// `data`, the JSON it was read from. Fields this version doesn't know are
-/// in `data` alone, and rewriting the record would drop them. A field
-/// `data` holds as `null`, `[]` or `{}` says nothing, so it doesn't count
-/// when it's missing from `record`.
-///
-/// Two differences come from this version's own changes to the format, not
-/// from a newer one, so they don't count either: bytes `data` holds as an
-/// array of numbers, which this version writes as base64 text, and the
-/// effect record's `input`, which this version no longer keeps.
-fn lossless<T: Serialize>(record: &T, data: &[u8]) -> bool {
-  fn empty(value: &serde_json::Value) -> bool {
-    match value {
-      serde_json::Value::Null => true,
-      serde_json::Value::Array(values) => values.is_empty(),
-      serde_json::Value::Object(map) => map.is_empty(),
-      _ => false,
-    }
-  }
-  fn holds(encoded: &serde_json::Value, read: &serde_json::Value) -> bool {
-    match (encoded, read) {
-      (serde_json::Value::Object(encoded), serde_json::Value::Object(read)) => {
-        read.iter().all(|(key, read)| match encoded.get(key) {
-          Some(encoded) => holds(encoded, read),
-          None => empty(read) || key == "input",
-        })
+  /// Format 2 as earlier builds wrote it: effect records holding a tool
+  /// call's arguments whole, as `input`, which this version doesn't keep,
+  /// and held requests' bytes as arrays of numbers.
+  fn upgrade(raw: &mut Map<String, Value>) {
+    record::each(raw, "effects", |effect| {
+      if let Some(effect) = effect.as_object_mut() {
+        effect.remove("input");
       }
-      (serde_json::Value::Array(encoded), serde_json::Value::Array(read)) => {
-        encoded.len() == read.len()
-          && encoded
-            .iter()
-            .zip(read)
-            .all(|(encoded, read)| holds(encoded, read))
-      }
-      (serde_json::Value::String(_), serde_json::Value::Array(read)) => read
-        .iter()
-        .all(|byte| byte.as_u64().is_some_and(|byte| byte <= 255)),
-      (encoded, read) => encoded == read,
-    }
+    });
+    record::each(raw, "held", |held| {
+      record::upgrade_request(held.get_mut("request"));
+    });
   }
-  let Ok(read) = serde_json::from_slice::<serde_json::Value>(data) else {
-    return false;
-  };
-  serde_json::to_value(record).is_ok_and(|encoded| holds(&encoded, &read))
+
+  fn validate(&self) -> SysResult<()> {
+    self.validate_format()
+  }
+}
+
+impl record::Kind for Draft {
+  const WHAT: &'static str = "draft";
+  const VERSIONS: &'static [u64] =
+    &[1, Draft::FORMAT as u64, Draft::CANCELLED_FORMAT as u64];
+
+  /// What earlier builds wrote, as for a [`Manifest`], and bytes in the
+  /// requests of calls in flight and in saved replies as arrays of numbers.
+  fn upgrade(raw: &mut Map<String, Value>) {
+    <Manifest as record::Kind>::upgrade(raw);
+    record::each(raw, "calls", |call| {
+      record::upgrade_request(call.get_mut("request"));
+    });
+    record::each(raw, "replies", |reply| {
+      record::upgrade_result(reply.get_mut("result"));
+    });
+  }
+
+  fn validate(&self) -> SysResult<()> {
+    self.validate_format()
+  }
+}
+
+impl record::Kind for FsDraft {
+  const WHAT: &'static str = "filesystem draft";
+  const VERSIONS: &'static [u64] = &[FsDraft::FORMAT as u64];
+
+  fn validate(&self) -> SysResult<()> {
+    self.validate_format()
+  }
 }
 
 /// Fails with `EINVAL` unless `data`, about to be written to `path`, reads
@@ -1409,22 +1435,63 @@ fn readable<T>(
   })
 }
 
-/// `manifest` as the JSON its generation file holds, checked to read back.
-fn encode_manifest(path: &Path, manifest: &Manifest) -> SysResult<Vec<u8>> {
-  let data = serde_json::to_vec(manifest).expect("plain data encodes as JSON");
-  readable(path, &data, parse_manifest)?;
-  Ok(data)
+/// Reads a record of kind `T` that this version wrote and so must read.
+fn reads_back<T: record::Kind>(path: &Path, data: &[u8]) -> SysResult<()> {
+  record::read::<T>(path, data)?.current(path).map(drop)
 }
 
-fn parse_draft(path: &Path, data: &[u8]) -> SysResult<Draft> {
-  let draft: Draft = parse(
-    path,
-    "draft",
-    &[1, Draft::FORMAT, Draft::CANCELLED_FORMAT],
-    data,
-  )?;
-  draft.validate_format()?;
-  Ok(draft)
+/// A superseded draft's effects, as [`superseded`](crate::manifest::superseded)
+/// gives them, as they were read.
+fn superseded(
+  draft: &Record<Draft>,
+  previous: Option<u64>,
+  own: Option<&str>,
+) -> Vec<Value> {
+  let typed = draft.typed();
+  if typed.base != previous || own == Some(typed.id.as_str()) {
+    return Vec::new();
+  }
+  draft.list("effects")
+}
+
+/// One effect record as it was read, for a prune's
+/// [`fold`](crate::manifest::fold), which counts a run of records that are
+/// the same in everything but their count, fields this version doesn't know
+/// included, as one.
+struct RawEffect(Value);
+
+impl crate::manifest::Absorb for RawEffect {
+  fn absorb(&mut self, next: &Self) -> bool {
+    let count = |effect: &Value| effect.get("count").and_then(Value::as_u64).unwrap_or(1);
+    let rest = |effect: &Value| {
+      let mut effect = effect.as_object().cloned().unwrap_or_default();
+      effect.remove("count");
+      effect
+    };
+    if rest(&self.0) != rest(&next.0) {
+      return false;
+    }
+    let total = count(&self.0).saturating_add(count(&next.0));
+    if let Some(effect) = self.0.as_object_mut() {
+      effect.insert("count".to_owned(), total.into());
+    }
+    true
+  }
+}
+
+impl crate::manifest::Folded for Record<Manifest> {
+  type Effect = RawEffect;
+
+  fn take_effects(&mut self) -> Vec<RawEffect> {
+    self.list("effects").into_iter().map(RawEffect).collect()
+  }
+
+  fn set_effects(&mut self, effects: Vec<RawEffect>) -> SysResult<()> {
+    self.set(
+      "effects",
+      Value::Array(effects.into_iter().map(|effect| effect.0).collect()),
+    )
+  }
 }
 
 impl DirManifests {
@@ -1504,40 +1571,53 @@ impl DirManifests {
     self.dir.join("draft")
   }
 
-  /// The draft in this context's slot, if any.
+  /// The draft in this context's slot, if any, with the replies saved for
+  /// it. One a newer version wrote fails with `EIO`.
   fn read_draft(&self) -> SysResult<Option<Draft>> {
-    let Some(mut slot) = self.read_slot()? else {
+    let Some(slot) = self.read_slot()? else {
       return Ok(None);
     };
-    self.read_replies(&mut slot)?;
-    Ok(Some(slot.draft))
+    let slot = slot.current(&self.draft_path())?;
+    self.with_replies(slot).map(Some)
+  }
+
+  /// What the slot holds, if anything, to change or remove it while
+  /// `doing`: `ENOSYS` if a newer version wrote it, which this version
+  /// would change without knowing all of it, or remove without knowing
+  /// whether it may.
+  fn writable_slot(&self, doing: &str) -> SysResult<Option<replies::Slot>> {
+    self
+      .read_slot()?
+      .map(|slot| slot.writable(&self.draft_path(), doing))
+      .transpose()
   }
 
   pub(crate) fn filesystem_draft_path(&self) -> PathBuf {
     self.dir.join("filesystem-draft")
   }
 
+  /// The filesystem draft, if there's one and it's based on the head. One a
+  /// newer version wrote fails with `EIO`.
   fn read_filesystem_draft(&self) -> SysResult<Option<FsDraft>> {
     let path = self.filesystem_draft_path();
-    match fs::read(&path) {
-      Ok(data) => {
-        let draft: FsDraft = parse(&path, "filesystem draft", &[FsDraft::FORMAT], &data)?;
-        draft.validate_format()?;
-        if self.list()?.last().copied() == draft.base {
-          Ok(Some(draft))
-        } else {
-          Ok(None)
-        }
-      }
-      Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-      Err(error) => Err(SysError::from_io(&path, &error)),
+    let Some(data) = read_if_there(&path)? else {
+      return Ok(None);
+    };
+    let draft = record::read::<FsDraft>(&path, &data)?
+      .current(&path)?
+      .into_typed();
+    if self.list()?.last().copied() == draft.base {
+      Ok(Some(draft))
+    } else {
+      Ok(None)
     }
   }
 
-  fn write_filesystem_draft(&self, draft: &FsDraft) -> SysResult<()> {
+  fn write_filesystem_draft(&self, draft: FsDraft) -> SysResult<()> {
     let _slot = self.lock_slot()?;
-    check_filesystem_draft(self.list()?.last().copied(), draft)?;
-    let data = serde_json::to_string(draft).expect("plain data encodes as JSON");
+    check_filesystem_draft(self.list()?.last().copied(), &draft)?;
+    let data = Record::new(draft).encode();
+    readable(&self.filesystem_draft_path(), &data, reads_back::<FsDraft>)?;
     self.record(&self.dir, "filesystem-draft", &data)
   }
 
@@ -1575,36 +1655,43 @@ impl DirManifests {
     Ok(())
   }
 
-  fn save_draft_locked(&self, draft: &Draft) -> SysResult<()> {
+  fn save_draft_locked(&self, draft: Draft) -> SysResult<()> {
     draft.validate_format()?;
     let _slot = self.lock_slot()?;
-    self.check_draft_discard()?;
-    self.write_draft(draft)
+    self.check_draft_discard("replacing")?;
+    self.write_draft(&Record::new(draft))
   }
 
-  fn check_draft_discard(&self) -> SysResult<()> {
-    if let Some(draft) = self.read_draft()? {
-      draft.discardable(self.list()?.last().copied())?;
+  /// Fails unless the slot's draft may be dropped, while `doing` so.
+  fn check_draft_discard(&self, doing: &str) -> SysResult<()> {
+    if let Some(slot) = self.writable_slot(doing)? {
+      slot
+        .draft
+        .typed()
+        .discardable(self.list()?.last().copied())?;
     }
     Ok(())
   }
 
   fn clear_draft_locked(&self) -> SysResult<()> {
     let _slot = self.lock_slot()?;
-    self.check_draft_discard()?;
+    self.check_draft_discard("clearing")?;
     self.remove_draft()
   }
 
   fn cancel_draft_locked(&self, id: &str) -> SysResult<bool> {
     let _slot = self.lock_slot()?;
-    let Some(mut draft) = self.read_draft()? else {
+    let Some(slot) = self.writable_slot("cancelling")? else {
       return Ok(false);
     };
+    let draft = slot.draft.typed();
     if draft.id != id {
       return Ok(false);
     }
     if draft.base == self.list()?.last().copied() && !draft.effects.is_empty() {
-      draft.cancel();
+      slot.check_rewritable(&self.draft_path(), "cancelling")?;
+      let mut draft = slot.draft;
+      draft.update(Draft::cancel);
       self.write_draft(&draft)?;
     } else {
       self.remove_draft()?;
@@ -1617,10 +1704,10 @@ impl DirManifests {
     self.remove_filesystem_draft()
   }
 
-  fn save_reply_locked(&self, id: &str, reply: SavedReply) -> SysResult<bool> {
+  fn save_reply_locked(&self, id: &str, reply: &SavedReply) -> SysResult<bool> {
     let _slot = self.lock_slot()?;
-    match self.read_slot()? {
-      Some(slot) if slot.draft.id == id && !slot.draft.cancelled => {
+    match self.writable_slot("saving a reply into")? {
+      Some(slot) if slot.draft.typed().id == id && !slot.draft.typed().cancelled => {
         self.append_slot_reply(slot, reply)?;
         Ok(true)
       }
@@ -1630,8 +1717,9 @@ impl DirManifests {
 
   fn take_draft_locked(&self, id: &str) -> SysResult<Option<Draft>> {
     let _slot = self.lock_slot()?;
-    match self.read_draft()? {
-      Some(draft) if draft.id == id && !draft.cancelled => {
+    match self.writable_slot("taking")? {
+      Some(slot) if slot.draft.typed().id == id && !slot.draft.typed().cancelled => {
+        let draft = self.with_replies(slot)?;
         self.remove_draft()?;
         Ok(Some(draft))
       }
@@ -1663,13 +1751,37 @@ impl DirManifests {
     Ok(generations)
   }
 
+  /// `generation`'s manifest, if the log has it, as [`record::read`] reads
+  /// it.
+  fn read_record(&self, generation: u64) -> SysResult<Option<Read<Record<Manifest>>>> {
+    let path = self.generation_path(generation);
+    read_if_there(&path)?
+      .map(|data| record::read(&path, &data))
+      .transpose()
+  }
+
+  /// `generation`'s manifest, if the log has it. One a newer version wrote
+  /// fails with `EIO`.
   fn read(&self, generation: u64) -> SysResult<Option<Manifest>> {
     let path = self.generation_path(generation);
-    match fs::read(&path) {
-      Ok(data) => parse_manifest(&path, &data).map(Some),
-      Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-      Err(error) => Err(SysError::from_io(&path, &error)),
-    }
+    self
+      .read_record(generation)?
+      .map(|read| Ok(read.current(&path)?.into_typed()))
+      .transpose()
+  }
+
+  /// `generation`'s manifest, if the log has it, to copy or rewrite it
+  /// while `doing`: `ENOSYS` if a newer version wrote it.
+  fn writable(
+    &self,
+    generation: u64,
+    doing: &str,
+  ) -> SysResult<Option<Record<Manifest>>> {
+    let path = self.generation_path(generation);
+    self
+      .read_record(generation)?
+      .map(|read| read.writable(&path, doing))
+      .transpose()
   }
 
   fn current(&self) -> SysResult<Option<Manifest>> {
@@ -1679,20 +1791,37 @@ impl DirManifests {
     }
   }
 
-  fn link(&self, manifest: &Manifest) -> SysResult<()> {
-    let path = self.generation_path(manifest.generation);
-    let data = encode_manifest(&path, manifest)?;
+  /// [`writable`](Self::writable) for the head.
+  fn writable_head(&self, doing: &str) -> SysResult<Option<Record<Manifest>>> {
+    match self.list()?.last() {
+      Some(generation) => self.writable(*generation, doing),
+      None => Ok(None),
+    }
+  }
+
+  /// `manifest` as the bytes its generation file holds, checked to read
+  /// back.
+  fn encode_manifest(
+    &self,
+    manifest: &Record<Manifest>,
+  ) -> SysResult<(PathBuf, Vec<u8>)> {
+    let path = self.generation_path(manifest.typed().generation);
+    let data = manifest.encode();
+    readable(&path, &data, reads_back::<Manifest>)?;
+    Ok((path, data))
+  }
+
+  fn link(&self, manifest: &Record<Manifest>) -> SysResult<()> {
+    let generation = manifest.typed().generation;
+    let (path, data) = self.encode_manifest(manifest)?;
     let staged = temporary(&self.store.root.join("tmp"), &data)?;
     let linked = fs::hard_link(staged.path(), &path);
     drop(staged);
     match linked {
-      Ok(()) => self.sync_generation(manifest.generation),
+      Ok(()) => self.sync_generation(generation),
       Err(error) if error.kind() == ErrorKind::AlreadyExists => Err(SysError::new(
         Errno::Estale,
-        format!(
-          "generation {} was committed by someone else",
-          manifest.generation
-        ),
+        format!("generation {generation} was committed by someone else"),
       )),
       Err(error) => Err(SysError::from_io(&path, &error)),
     }
@@ -1715,7 +1844,7 @@ impl DirManifests {
 
   fn confirm_existing(&self, generation: u64) -> SysResult<()> {
     let _slot = self.lock_slot()?;
-    if self.read(generation)?.is_none() {
+    if self.read_record(generation)?.is_none() {
       return Err(SysError::not_found(format!(
         "{}: generation {generation}",
         self.context
@@ -1726,19 +1855,18 @@ impl DirManifests {
 
   /// Rewrites an existing generation's file with `manifest`, through a
   /// rename, for a prune that moved effects into it.
-  fn replace(&self, manifest: &Manifest) -> SysResult<()> {
-    let path = self.generation_path(manifest.generation);
-    let data = encode_manifest(&path, manifest)?;
+  fn replace(&self, manifest: &Record<Manifest>) -> SysResult<()> {
+    let (path, data) = self.encode_manifest(manifest)?;
     let staged = temporary(&self.store.root.join("tmp"), &data)?;
     fs::rename(staged.path(), &path).map_err(|error| SysError::from_io(&path, &error))?;
     sync_dir(&self.generations_dir())
   }
 
-  /// Writes `text` to the file `name` in `dir`, which is created if needed,
+  /// Writes `data` to the file `name` in `dir`, which is created if needed,
   /// through a rename.
-  fn record(&self, dir: &Path, name: &str, text: &str) -> SysResult<()> {
+  fn record(&self, dir: &Path, name: &str, data: impl AsRef<[u8]>) -> SysResult<()> {
     self.store.create_dir(dir)?;
-    let staged = temporary(&self.store.root.join("tmp"), text.as_bytes())?;
+    let staged = temporary(&self.store.root.join("tmp"), data.as_ref())?;
     let path = dir.join(name);
     fs::rename(staged.path(), &path).map_err(|error| SysError::from_io(&path, &error))?;
     sync_dir(dir)
@@ -1836,7 +1964,7 @@ impl DirManifests {
         self.context
       )));
     }
-    self.record(&self.handles_dir(), name, &generation.to_string())?;
+    self.record(&self.handles_dir(), name, generation.to_string())?;
     Ok(name.to_owned())
   }
 
@@ -1912,10 +2040,12 @@ impl DirManifests {
   /// effect recorded twice, but never lose one. Prune a log from one
   /// process at a time: two at once can also record an effect twice.
   ///
-  /// It fails with `ENOSYS`, before it changes anything, if a generation it
-  /// would rewrite holds fields this version doesn't know, as one a newer
-  /// version wrote can: rewriting it would drop them. Prune with the newer
-  /// version instead.
+  /// A generation it rewrites keeps every field this version doesn't know,
+  /// in the generation and in each effect record it moves. It fails with
+  /// `ENOSYS`, before it changes anything, if a generation it would read or
+  /// rewrite, the draft or filesystem draft, or a live lease, is in a format
+  /// a newer version wrote, since it can't tell what that keeps or how to
+  /// change it. Prune with the newer version instead.
   pub fn prune(&self, retention: Retention) -> SysResult<Vec<u64>> {
     let _slot = self.lock_slot()?;
     let _handles = self.lock_handles()?;
@@ -1926,12 +2056,21 @@ impl DirManifests {
     }
     let mut pinned: BTreeSet<u64> = self.handles()?.into_values().collect();
     pinned.extend(self.origin()?);
-    pinned.extend(self.read_draft()?.and_then(|draft| draft.base));
-    pinned.extend(self.read_filesystem_draft()?.and_then(|draft| draft.base));
+    if let Some(slot) = self.writable_slot("pruning under")? {
+      pinned.extend(slot.draft.typed().base);
+    }
+    let path = self.filesystem_draft_path();
+    if let Some(data) = read_if_there(&path)? {
+      let draft =
+        record::read::<FsDraft>(&path, &data)?.writable(&path, "pruning under")?;
+      pinned.extend(draft.typed().base);
+    }
     pinned.extend(self.children()?.into_values());
-    let (leased, _) = self.store.leases()?;
+    let leased = self.store.leases()?;
+    leased.complete("pruning")?;
     pinned.extend(
       leased
+        .roots
         .generations
         .iter()
         .filter(|(context, _)| *context == self.context)
@@ -1942,10 +2081,11 @@ impl DirManifests {
       if pinned.contains(&generation) {
         continue;
       }
-      let Some(manifest) = self.read(generation)? else {
+      let Some(manifest) = self.writable(generation, "pruning")? else {
         continue;
       };
       if manifest
+        .typed()
         .outbox
         .iter()
         .any(|entry| !self.delivered_path(generation, entry.sequence).exists())
@@ -1961,21 +2101,9 @@ impl DirManifests {
     let changed = fold(&generations, &dropped, |generation| {
       match manifests.get(&generation) {
         Some(manifest) => Ok(Some(manifest.clone())),
-        None => self.read(generation),
+        None => self.writable(generation, "pruning"),
       }
     })?;
-    // A generation a newer version wrote can hold fields this one doesn't
-    // know, which rewriting it would drop.
-    for manifest in &changed {
-      let path = self.generation_path(manifest.generation);
-      let data = fs::read(&path).map_err(|error| SysError::from_io(&path, &error))?;
-      if !lossless(&parse_manifest(&path, &data)?, &data) {
-        return Err(SysError::unsupported(format!(
-          "{}: rewriting a generation with fields this version doesn't know",
-          path.display()
-        )));
-      }
-    }
     for manifest in &changed {
       self.replace(manifest)?;
     }
@@ -1986,7 +2114,10 @@ impl DirManifests {
     // Only now: a marker deleted while its generation is still linked would
     // deliver the entry again.
     for generation in &dropped {
-      for entry in manifests.get(generation).map_or(&[][..], |m| &m.outbox[..]) {
+      for entry in manifests
+        .get(generation)
+        .map_or(&[][..], |manifest| &manifest.typed().outbox[..])
+      {
         remove(&self.delivered_path(*generation, entry.sequence))?;
       }
     }
@@ -2003,8 +2134,10 @@ impl DirManifests {
   /// fork or any other: only [`promote`](Self::promote) sends them on.
   pub fn delete(&self) -> SysResult<()> {
     self.store.set_base(self.instance, None)?;
-    let (leased, _) = self.store.leases()?;
+    let leased = self.store.leases()?;
+    leased.complete("deleting a context")?;
     if let Some((_, generation)) = leased
+      .roots
       .generations
       .iter()
       .find(|(context, _)| *context == self.context)
@@ -2047,12 +2180,16 @@ impl DirManifests {
   fn commit_superseding(
     &self,
     previous: Option<u64>,
-    mut next: Manifest,
+    mut next: Record<Manifest>,
     own: Option<&str>,
-  ) -> SysResult<Manifest> {
+  ) -> SysResult<Record<Manifest>> {
     let _slot = self.lock_slot()?;
-    if let Some(draft) = self.read_draft()? {
-      next.effects.splice(0..0, superseded(&draft, previous, own));
+    if let Some(slot) = self.writable_slot("superseding")? {
+      let mut effects = superseded(&slot.draft, previous, own);
+      if !effects.is_empty() {
+        effects.extend(next.list("effects"));
+        next.set("effects", Value::Array(effects))?;
+      }
     }
     self.link_next(previous, &next)?;
     // One left behind by a failure here is refused as stale when it's
@@ -2062,10 +2199,10 @@ impl DirManifests {
     Ok(next)
   }
 
-  fn commit(&self, previous: Option<u64>, next: &Manifest) -> SysResult<()> {
+  fn commit(&self, previous: Option<u64>, next: Manifest) -> SysResult<()> {
     let _slot = self.lock_slot()?;
-    self.check_draft_discard()?;
-    self.link_next(previous, next)?;
+    self.check_draft_discard("superseding")?;
+    self.link_next(previous, &Record::new(next))?;
     // The new generation supersedes the draft. One left behind by a failure
     // here is refused as stale when it's swapped in, so this can't fail the
     // commit.
@@ -2075,9 +2212,9 @@ impl DirManifests {
   }
 
   /// Links `next` as the generation after `previous`, if that's the head.
-  fn link_next(&self, previous: Option<u64>, next: &Manifest) -> SysResult<()> {
+  fn link_next(&self, previous: Option<u64>, next: &Record<Manifest>) -> SysResult<()> {
     let current = self.list()?.last().copied();
-    check_next(current, previous, next)?;
+    check_next(current, previous, next.typed())?;
     self.link(next)
   }
 
@@ -2106,23 +2243,25 @@ impl DirManifests {
   }
 
   /// A new log named `context`, starting from this one's head with its outbox
-  /// cleared, that remembers it was forked from here. Fails with `EEXIST` if
-  /// the context already exists, and `EINVAL` if `context` isn't a name
-  /// [`DirStore::manifests`] takes.
+  /// cleared, that remembers it was forked from here. The fork's generation
+  /// keeps every field of the head this version doesn't know. Fails with
+  /// `EEXIST` if the context already exists, `EINVAL` if `context` isn't a
+  /// name [`DirStore::manifests`] takes, and `ENOSYS` if the head is in a
+  /// format a newer version wrote.
   pub fn fork(&self, context: &str) -> SysResult<Self> {
-    let head = self.current()?;
+    let head = self.writable_head("forking")?;
     self.seed(context, head)
   }
 
   /// A fork named `context`, starting from `generation` rather than the head.
   pub fn fork_at(&self, context: &str, generation: u64) -> SysResult<Self> {
-    let manifest = self.get(generation).wait()?.ok_or_else(|| {
+    let manifest = self.writable(generation, "forking")?.ok_or_else(|| {
       SysError::not_found(format!("{} generation {generation}", self.context))
     })?;
     self.seed(context, Some(manifest))
   }
 
-  fn seed(&self, context: &str, head: Option<Manifest>) -> SysResult<Self> {
+  fn seed(&self, context: &str, head: Option<Record<Manifest>>) -> SysResult<Self> {
     check_context(context)?;
     // Creating the directory is what claims the name: of two forks to one
     // name, in this process or two, only one creates it.
@@ -2143,17 +2282,17 @@ impl DirManifests {
       let origin = child.origin_path();
       let staged = temporary(
         &self.store.root.join("tmp"),
-        head.generation.to_string().as_bytes(),
+        head.typed().generation.to_string().as_bytes(),
       )?;
       fs::rename(staged.path(), &origin)
         .map_err(|error| SysError::from_io(&origin, &error))?;
     }
     sync_dir(&child.dir)?;
     if let Some(mut head) = head {
-      let origin = head.generation;
-      head.outbox.clear();
+      let origin = head.typed().generation;
+      head.update(|head| head.outbox.clear());
       child.link(&head)?;
-      self.record(&self.children_dir(), context, &origin.to_string())?;
+      self.record(&self.children_dir(), context, origin.to_string())?;
     }
     Ok(child)
   }
@@ -2171,6 +2310,11 @@ impl DirManifests {
   /// `child` was forked from this context, and with `ESTALE` if this log has
   /// moved on since the fork.
   ///
+  /// The new generation keeps every field this version doesn't know, of the
+  /// child's head and of each effect record and outbox entry it takes in. It
+  /// fails with `ENOSYS` if a generation of the child it reads, or the draft
+  /// it would supersede, is in a format a newer version wrote.
+  ///
   /// If a marker can't be written, the promotion has happened all the same:
   /// it returns the new generation, with why in
   /// [`Promotion::recovery`](crate::Promotion::recovery).
@@ -2186,8 +2330,8 @@ impl DirManifests {
       return Err(crate::store::foreign());
     }
     check_parent(&self.context, &child.context, child.parent()?.as_deref())?;
-    let head = child
-      .current()?
+    let mut manifest = child
+      .writable_head("promoting")?
       .ok_or_else(|| SysError::invalid("the fork has nothing to promote"))?;
     let origin = child.origin()?;
     let incarnation = child.incarnation_id()?;
@@ -2197,30 +2341,40 @@ impl DirManifests {
       if Some(generation) <= origin {
         continue;
       }
-      if let Some(manifest) = child.read(generation)? {
-        effects.extend(manifest.effects);
-        for entry in manifest.outbox {
+      if let Some(manifest) = child.writable(generation, "promoting")? {
+        effects.extend(manifest.list("effects"));
+        for (entry, raw) in manifest.typed().outbox.iter().zip(manifest.list("outbox")) {
           if !child.delivered_path(generation, entry.sequence).exists() {
-            carried.push((generation, entry));
+            carried.push((generation, entry.clone(), raw));
           }
         }
       }
     }
-    let manifest = Manifest {
-      generation: origin.map_or(1, |generation| generation + 1),
-      outbox: carry(&child.context, &incarnation, carried.iter().cloned()),
-      effects,
-      ..head
-    };
-    let generation = manifest.generation;
+    // Renumbered, each keeping the key it had in the fork, as `carry` makes
+    // them.
+    let outbox = carried
+      .iter()
+      .zip(1_u64..)
+      .map(|((generation, entry, raw), sequence)| {
+        let mut raw = raw.clone();
+        raw["sequence"] = sequence.into();
+        raw["key"] =
+          delivery_key(&child.context, &incarnation, *generation, entry).into();
+        raw
+      })
+      .collect();
+    let generation = origin.map_or(1, |generation| generation + 1);
+    manifest.update(|manifest| manifest.generation = generation);
+    manifest.set("outbox", Value::Array(outbox))?;
+    manifest.set("effects", Value::Array(effects))?;
     let manifest = match self.commit_superseding(origin, manifest, own) {
-      Ok(manifest) => manifest,
+      Ok(manifest) => manifest.into_typed(),
       Err(mut error) => {
         if let Some(outcome) = error.transaction.as_mut()
           && outcome.context() == self.context
           && outcome.generation() == generation
         {
-          outcome.extend(carried.iter().map(|(generation, entry)| RecoveryIssue {
+          outcome.extend(carried.iter().map(|(generation, entry, _)| RecoveryIssue {
             action: RecoveryAction::MarkChildOutbox {
               context: child.context.clone(), generation: *generation, sequence: entry.sequence,
             },
@@ -2234,7 +2388,7 @@ impl DirManifests {
         return Err(error);
       }
     };
-    let recovery = carried.iter().filter_map(|(generation, entry)| {
+    let recovery = carried.iter().filter_map(|(generation, entry, _)| {
       let error = child.mark(*generation, entry.sequence, "promoted\n").err()?;
       Some(RecoveryIssue {
         action: RecoveryAction::MarkChildOutbox {
@@ -2294,7 +2448,7 @@ impl Manifests for DirManifests {
   }
 
   fn swap(&self, previous: Option<u64>, next: Manifest) -> Op<()> {
-    self.commit(previous, &next).into()
+    self.commit(previous, next).into()
   }
 
   fn swap_superseding(
@@ -2304,7 +2458,8 @@ impl Manifests for DirManifests {
     own: Option<String>,
   ) -> Op<Manifest> {
     self
-      .commit_superseding(previous, next, own.as_deref())
+      .commit_superseding(previous, Record::new(next), own.as_deref())
+      .map(Record::into_typed)
       .into()
   }
 
@@ -2364,7 +2519,7 @@ impl Manifests for DirManifests {
   }
 
   fn save_draft(&self, draft: Draft) -> Op<()> {
-    self.save_draft_locked(&draft).into()
+    self.save_draft_locked(draft).into()
   }
 
   fn clear_draft(&self) -> Op<()> {
@@ -2380,7 +2535,7 @@ impl Manifests for DirManifests {
   }
 
   fn save_filesystem_draft(&self, draft: FsDraft) -> Op<()> {
-    self.write_filesystem_draft(&draft).into()
+    self.write_filesystem_draft(draft).into()
   }
 
   fn clear_filesystem_draft(&self) -> Op<()> {
@@ -2388,7 +2543,7 @@ impl Manifests for DirManifests {
   }
 
   fn save_reply(&self, draft: &str, reply: SavedReply) -> Op<bool> {
-    self.save_reply_locked(draft, reply).into()
+    self.save_reply_locked(draft, &reply).into()
   }
 
   fn take_draft(&self, id: &str) -> Op<Option<Draft>> {
@@ -2493,7 +2648,6 @@ impl crate::store::DurableStore for DirStore {
 mod tests {
   use super::*;
   use crate::EffectRecord;
-  use crate::manifest::delivery_key;
 
   /// Saves into `log` a draft with an `Immediate` effect and a staged
   /// outbox entry, as a sandbox that made a tool call and staged a fetch
@@ -2511,7 +2665,7 @@ mod tests {
         sequence: 2,
         tool: "fetch".into(),
         arguments: serde_json::json!({"method": "POST"}),
-        receipt: serde_json::Value::Null,
+        receipt: Value::Null,
         key: None,
       }],
       sequence: 2,
@@ -2732,7 +2886,7 @@ mod tests {
       generation: 1,
       ..Manifest::default()
     };
-    let error = manifests.commit(None, &manifest).unwrap_err();
+    let error = manifests.commit(None, manifest.clone()).unwrap_err();
     crate::testing::heal(&generations);
     assert_eq!(error.errno, Errno::Eio);
     assert!(error.message.contains("may not survive"), "{error:?}");
@@ -2764,16 +2918,16 @@ mod tests {
       kernel: None,
       trusted_wasm: Vec::new(),
     };
-    parent.commit(None, &generation(1, Vec::new())).unwrap();
+    parent.commit(None, generation(1, Vec::new())).unwrap();
     let child = parent.fork("try").unwrap();
     let entry = OutboxEntry {
       sequence: 1,
       tool: "messages.post".to_owned(),
-      arguments: serde_json::Value::Null,
-      receipt: serde_json::Value::Null,
+      arguments: Value::Null,
+      receipt: Value::Null,
       key: None,
     };
-    child.commit(Some(1), &generation(2, vec![entry])).unwrap();
+    child.commit(Some(1), generation(2, vec![entry])).unwrap();
 
     let delivered = child.dir.join("delivered");
     crate::testing::fail(&delivered);
@@ -2799,14 +2953,14 @@ mod tests {
       generation: 1,
       ..Manifest::default()
     };
-    parent.commit(None, &first).unwrap();
+    parent.commit(None, first.clone()).unwrap();
     let child = parent.fork("child").unwrap();
     let outbox: Vec<_> = (1..=2)
       .map(|sequence| OutboxEntry {
         sequence,
         tool: "publish".into(),
-        arguments: serde_json::Value::Null,
-        receipt: serde_json::Value::Null,
+        arguments: Value::Null,
+        receipt: Value::Null,
         key: None,
       })
       .collect();
@@ -2815,7 +2969,7 @@ mod tests {
       outbox,
       ..first
     };
-    child.commit(Some(1), &second).unwrap();
+    child.commit(Some(1), second.clone()).unwrap();
     let before = child.undelivered().wait().unwrap();
     let incarnation = child.incarnation_id().unwrap();
     let keys: Vec<_> = before
@@ -2889,7 +3043,7 @@ mod tests {
       generation: 1,
       ..Manifest::default()
     };
-    log.commit(None, &first).unwrap();
+    log.commit(None, first).unwrap();
     assert_eq!(log.list().unwrap(), [1]);
     assert_ne!(log.incarnation_id().unwrap(), "");
     assert_eq!(admin.manifests("alice").unwrap().list().unwrap(), [1]);
@@ -2913,9 +3067,9 @@ mod tests {
       arguments: None,
       count: 1,
     };
-    log.commit(None, &generation(1, vec![effect])).unwrap();
-    log.commit(Some(1), &generation(2, Vec::new())).unwrap();
-    log.commit(Some(2), &generation(3, Vec::new())).unwrap();
+    log.commit(None, generation(1, vec![effect])).unwrap();
+    log.commit(Some(1), generation(2, Vec::new())).unwrap();
+    log.commit(Some(2), generation(3, Vec::new())).unwrap();
     log
   }
 
@@ -2924,35 +3078,31 @@ mod tests {
   fn rewrite(
     log: &DirManifests,
     generation: u64,
-    change: impl FnOnce(&mut serde_json::Value),
+    change: impl FnOnce(&mut Value),
   ) -> PathBuf {
     let path = log.generation_path(generation);
-    let mut value: serde_json::Value =
-      serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let mut value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     change(&mut value);
     fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
     path
   }
 
   #[test]
-  fn a_prune_refuses_to_drop_fields_a_newer_version_wrote() {
+  fn a_prune_keeps_the_fields_a_newer_version_wrote_in_what_it_rewrites() {
     let dir = tempfile::tempdir().unwrap();
     let store = DirStore::open(dir.path()).unwrap();
     let log = three_generations(&store, "agent");
     let path = rewrite(&log, 2, |value| {
       value["futureAttestation"] = serde_json::json!({"signer": "host-7"});
     });
-    let before = fs::read(&path).unwrap();
 
-    let error = log.prune(Retention::last(2)).unwrap_err();
-    assert_eq!(error.errno, Errno::Enosys, "{error:?}");
-    assert_eq!(fs::read(&path).unwrap(), before);
-    assert_eq!(log.list().unwrap(), [1, 2, 3]);
-
-    // What this version wrote itself prunes as before.
-    let other = three_generations(&store, "other");
-    assert_eq!(other.prune(Retention::last(2)).unwrap(), [1]);
-    assert_eq!(other.read(2).unwrap().unwrap().effects.len(), 1);
+    assert_eq!(log.prune(Retention::last(2)).unwrap(), [1]);
+    let after: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+      after["futureAttestation"],
+      serde_json::json!({"signer": "host-7"})
+    );
+    assert_eq!(log.read(2).unwrap().unwrap().effects.len(), 1);
   }
 
   #[test]
@@ -2960,7 +3110,7 @@ mod tests {
     let dir = tempfile::tempdir().unwrap();
     let store = DirStore::open(dir.path()).unwrap();
     let log = three_generations(&store, "agent");
-    rewrite(&log, 2, |value| {
+    let path = rewrite(&log, 2, |value| {
       let mut effect = serde_json::to_value(EffectRecord {
         opcode: 1,
         name: "call".into(),
@@ -2976,17 +3126,39 @@ mod tests {
     assert_eq!(log.prune(Retention::last(2)).unwrap(), [1]);
     let effects = log.read(2).unwrap().unwrap().effects;
     assert_eq!(effects.len(), 2, "{effects:?}");
+    // The effect record's old `input` is gone from what's written.
+    let after: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert!(after["effects"][1].get("input").is_none(), "{after}");
+  }
 
-    // Bytes held as an array of numbers read, and are written as base64.
-    let write = pocket_abi::Request::Write {
-      fd: 3,
-      offset: None,
-      data: vec![1, 2, 255],
+  #[test]
+  fn bytes_an_earlier_version_wrote_as_numbers_read_as_base64_and_nothing_else_does() {
+    let read = |request: Value| {
+      let manifest = serde_json::json!({
+        "format": 2, "generation": 1, "mounts": [], "outbox": [], "effects": [],
+        "held": [{"pid": 1, "call": 1, "ticket": 1, "request": request}],
+      });
+      match record::from_value::<Manifest>(Path::new("m"), manifest).unwrap() {
+        Read::Current(record) => record,
+        Read::Newer(_) => unreachable!("format 2 is current"),
+      }
     };
-    let old = br#"{"op": "write", "fd": 3, "offset": null, "data": [1, 2, 255]}"#;
-    assert!(lossless(&write, old));
-    let unknown = br#"{"op": "write", "fd": 3, "data": [1, 2, 255], "later": 1}"#;
-    assert!(!lossless(&write, unknown));
+    let old = read(
+      serde_json::json!({"op": "write", "fd": 3, "offset": null, "data": [1, 2, 255]}),
+    );
+    assert!(old.unknown().is_empty(), "{:?}", old.unknown());
+    assert_eq!(
+      serde_json::from_slice::<Value>(&old.encode()).unwrap()["held"][0]["request"]["data"],
+      "AQL/"
+    );
+    let unknown =
+      read(serde_json::json!({"op": "write", "fd": 3, "data": [1, 2, 255], "later": 1}));
+    assert_eq!(unknown.unknown(), [serde_json::json!(1)]);
+    // An array of numbers anywhere else is what it was.
+    let elsewhere = read(
+      serde_json::json!({"op": "call", "name": "t", "arguments": [1, 2], "later": [3]}),
+    );
+    assert_eq!(elsewhere.unknown(), [serde_json::json!([3])]);
   }
 
   #[test]

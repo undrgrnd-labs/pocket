@@ -113,40 +113,41 @@ impl Reachable {
     Ok(())
   }
 
-  /// Marks every object that `data`, a JSON record this version can't read
-  /// in full, names anywhere in it by its id, a string
-  /// [`check_id`] takes, along with what each reaches as a tree record or a
-  /// page table. It reads nothing else of the record, so it keeps whatever
-  /// a newer format refers to by id, wherever it puts it. An id that names
-  /// no object here is skipped, and an object that doesn't read as either
-  /// kind is kept by itself. `describe` says where `data` came from, for an
-  /// error.
+  /// Marks every object that `values`, the parts of a JSON record this
+  /// version doesn't read, name anywhere in them by id, a string
+  /// [`check_id`] takes, as a value or as a key, along with what each
+  /// reaches as a tree record or a page table. It reads nothing else of the
+  /// record, so it keeps whatever a newer format refers to by id, wherever it
+  /// puts it.
+  ///
+  /// Any string can look like an id, including one a guest chose, so it
+  /// follows them as far as they go and no further: an id that names no
+  /// object here is skipped, an object that doesn't read as either kind is
+  /// kept by itself, and a page or file a tree record names that's missing
+  /// or doesn't read is skipped. Only failing to read the store fails it.
   pub fn named(
     &mut self,
     store: &dyn Stored,
-    data: &[u8],
-    describe: impl Fn() -> String,
+    values: &[serde_json::Value],
   ) -> SysResult<()> {
-    let value: serde_json::Value = serde_json::from_slice(data)
-      .map_err(|error| SysError::io(format!("{}: {error}", describe())))?;
     let mut ids = BTreeSet::new();
-    ids_in(&value, &mut ids);
+    for value in values {
+      ids_in(value, &mut ids);
+    }
     for id in ids {
       let Some(prefix) = store.prefix(&id, pocket_vfs::pages::MAGIC.len())? else {
         continue;
       };
+      self.objects.insert(id.clone());
       if PageTable::is_page_table(&prefix) {
-        self.image(store, &id, &describe)?;
-        continue;
-      }
-      // A tree record is JSON; anything else stands alone.
-      if prefix.first() == Some(&b'{')
-        && let Some(record) = store.object(&id)?
-        && let Ok(Some(_)) = MemoryStore::metadata_references(&record)
-      {
-        self.tree(store, &id, &describe)?;
-      } else {
-        self.objects.insert(id);
+        if self.images.insert(id.clone())
+          && let Some(record) = store.object(&id)?
+          && let Ok(pages) = PageTable::references(&record)
+        {
+          self.objects.extend(pages.into_iter().flatten());
+        }
+      } else if prefix.first() == Some(&b'{') {
+        self.walk(store, &id, None)?;
       }
     }
     Ok(())
@@ -165,6 +166,18 @@ impl Reachable {
       return Ok(());
     }
     let description = describe();
+    self.walk(store, id, Some(&description))
+  }
+
+  /// Marks the tree record `id` and what it refers to. With a description
+  /// of where it came from, a page that's missing or a record that doesn't
+  /// read fails; without one, it's skipped, and what was found is kept.
+  fn walk(
+    &mut self,
+    store: &dyn Stored,
+    id: &str,
+    strict: Option<&str>,
+  ) -> SysResult<()> {
     let mut pending = vec![(id.to_owned(), true)];
     while let Some((id, root)) = pending.pop() {
       if !self.trees.insert(id.clone()) {
@@ -173,11 +186,27 @@ impl Reachable {
       let record = match store.object(&id)? {
         Some(record) => record,
         None if root => continue,
-        None => return Err(SysError::not_found(format!("{description}: object {id}"))),
+        None => match strict {
+          Some(description) => {
+            return Err(SysError::not_found(format!("{description}: object {id}")));
+          }
+          None => continue,
+        },
       };
-      let (pages, files) = MemoryStore::metadata_references(&record)
-        .map_err(|error| SysError::io(format!("{description}: {error}")))?
-        .ok_or_else(|| SysError::io(format!("{description}: not a tree record")))?;
+      let references = match (MemoryStore::metadata_references(&record), strict) {
+        (Ok(Some(references)), _) => references,
+        (Ok(None), Some(description)) => {
+          return Err(SysError::io(format!("{description}: not a tree record")));
+        }
+        (Err(error), Some(description)) => {
+          return Err(SysError::io(format!("{description}: {error}")));
+        }
+        (_, None) => {
+          self.objects.insert(id);
+          continue;
+        }
+      };
+      let (pages, files) = references;
       self.objects.insert(id);
       self.objects.extend(files);
       pending.extend(pages.into_iter().map(|page| (page, false)));
@@ -187,7 +216,7 @@ impl Reachable {
 }
 
 /// Adds to `ids` every string in `value`, at any depth, that is an object
-/// id.
+/// id, whether it's a value or a key.
 fn ids_in(value: &serde_json::Value, ids: &mut BTreeSet<String>) {
   match value {
     serde_json::Value::String(text) if check_id(text).is_ok() => {
@@ -199,7 +228,10 @@ fn ids_in(value: &serde_json::Value, ids: &mut BTreeSet<String>) {
       }
     }
     serde_json::Value::Object(map) => {
-      for value in map.values() {
+      for (key, value) in map {
+        if check_id(key).is_ok() {
+          ids.insert(key.clone());
+        }
         ids_in(value, ids);
       }
     }

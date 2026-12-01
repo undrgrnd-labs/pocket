@@ -67,11 +67,12 @@ pub struct Collected {
   pub freed: u64,
   /// Leases whose processes had died, deleted.
   pub leases: u64,
-  /// The contexts, by name and in order, holding a record that a newer
-  /// version wrote and this one can't read in full: a format it doesn't
-  /// know, or fields it doesn't. The collection kept every object such a
-  /// record names by its id, and what those reach, rather than fail for
-  /// every context. Collect with the newer version to read them properly.
+  /// The contexts, by name and in order, holding a record this version
+  /// can't read in full: a format it doesn't know, fields it doesn't, or
+  /// JSON that doesn't read as the record it should be, as a newer version
+  /// may write. The collection kept every object such a record names by its
+  /// id, and what those reach, rather than fail for every context. Collect
+  /// with the newer version to read them properly.
   pub newer: Vec<String>,
 }
 

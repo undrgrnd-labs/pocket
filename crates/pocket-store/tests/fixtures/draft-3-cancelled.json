@@ -1,0 +1,40 @@
+{
+  "format": 3,
+  "id": "fixture-draft",
+  "cancelled": true,
+  "base": 1,
+  "mounts": [],
+  "images": [],
+  "held": [],
+  "outbox": [],
+  "sequence": 0,
+  "effects": [
+    {
+      "opcode": 2049,
+      "name": "call",
+      "effect": {
+        "class": "immediate",
+        "idempotent": false
+      },
+      "tool": "messages.post",
+      "arguments": {
+        "bytes": 12,
+        "sha256": "623d3cec5eddbe3fb71bc8124f609f59cffbcfdee408aba4074a6287e59368a3"
+      },
+      "count": 2
+    },
+    {
+      "opcode": 769,
+      "name": "fetch",
+      "effect": {
+        "class": "immediate",
+        "idempotent": true
+      }
+    }
+  ],
+  "calls": [],
+  "timers": [],
+  "replies": [],
+  "reads": [],
+  "kernel": null
+}

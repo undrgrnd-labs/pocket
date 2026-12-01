@@ -1071,7 +1071,14 @@ fn superseding_commit_preserves_an_unreadable_draft() {
       .swap_superseding(Some(1), manifest(2), None)
       .wait()
       .expect_err("must not supersede an unreadable draft");
-    assert_eq!(error, read_error);
+    if damage == "format" {
+      // A newer version wrote it: reading it fails, and superseding it,
+      // which would drop it, is refused.
+      assert_eq!(read_error.errno, Errno::Eio, "{read_error:?}");
+      assert_eq!(error.errno, Errno::Enosys, "{error:?}");
+    } else {
+      assert_eq!(error, read_error);
+    }
     assert_eq!(log.generations().unwrap(), [1]);
     assert_eq!(std::fs::read(&preserved).unwrap(), damaged);
     assert_eq!(
@@ -1700,7 +1707,7 @@ fn legacy_mount_records_restore_and_new_captures_write_format_two() {
 }
 
 #[test]
-fn current_formats_require_mount_bindings_before_publication_or_collection() {
+fn current_formats_require_mount_bindings_before_publication() {
   let dir = tempfile::tempdir().unwrap();
   let store = DirStore::open(dir.path()).unwrap();
   let manifests = store.manifests("bindings").unwrap();
@@ -1745,7 +1752,7 @@ fn current_formats_require_mount_bindings_before_publication_or_collection() {
   std::fs::write(draft_path, serde_json::to_vec(&draft).unwrap()).unwrap();
   assert_eq!(manifests.draft().wait().unwrap_err().errno, Errno::Eio);
 
-  let orphan = store.put(b"must survive".to_vec()).wait().unwrap();
+  let orphan = store.put(b"named by nothing".to_vec()).wait().unwrap();
   age(dir.path());
   edit_generation(dir.path(), "bindings", 1, |record| {
     record["mounts"].as_array_mut().unwrap()[0]
@@ -1754,11 +1761,13 @@ fn current_formats_require_mount_bindings_before_publication_or_collection() {
       .remove("recovery");
   });
   assert_eq!(manifests.head().wait().unwrap_err().errno, Errno::Eio);
-  assert_eq!(
-    store.collect_with_grace(HOUR).unwrap_err().errno,
-    Errno::Eio
-  );
-  assert!(object_exists(dir.path(), &orphan));
+  // A collection keeps what the generation it can't read names, and goes
+  // on.
+  let collected = store.collect_with_grace(HOUR).unwrap();
+  assert_eq!(collected.newer, ["bindings"]);
+  let tree = &saved.mounts[0].version.as_ref().unwrap().0;
+  assert!(object_exists(dir.path(), tree));
+  assert!(!object_exists(dir.path(), &orphan));
 }
 
 fn filesystem_draft(base: Option<u64>) -> FsDraft {

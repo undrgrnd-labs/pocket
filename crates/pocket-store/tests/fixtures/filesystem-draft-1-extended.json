@@ -1,0 +1,31 @@
+{
+  "format": 1,
+  "base": 1,
+  "mounts": [
+    {
+      "path": "/work",
+      "version": "2626e7e41a587604f62594ee4581c533fbd1d8e0be5b6edc9e9b7eea132a6b73",
+      "recovery": {
+        "id": "/work",
+        "provider": "memory",
+        "providerVersion": 1,
+        "caps": {
+          "reads": "snapshot",
+          "writes": {
+            "class": "staged",
+            "publish": "manifest"
+          },
+          "fork": "copyOnWrite",
+          "conflicts": "validateReads"
+        }
+      },
+      "snapshot": {
+        "of": "/work"
+      }
+    }
+  ],
+  "reads": [],
+  "attachments": [
+    "a3a1cdeb929c7e1d6e70aaaa4f5f96d985c7528c200c5a27ad96255182013260"
+  ]
+}

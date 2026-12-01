@@ -1,0 +1,143 @@
+{
+  "format": 2,
+  "generation": 1,
+  "mounts": [
+    {
+      "path": "/work",
+      "version": "2626e7e41a587604f62594ee4581c533fbd1d8e0be5b6edc9e9b7eea132a6b73",
+      "recovery": {
+        "id": "/work",
+        "provider": "memory",
+        "providerVersion": 1,
+        "caps": {
+          "reads": "snapshot",
+          "writes": {
+            "class": "staged",
+            "publish": "manifest"
+          },
+          "fork": "copyOnWrite",
+          "conflicts": "validateReads",
+          "quota": 1024
+        },
+        "region": "eu"
+      },
+      "snapshot": {
+        "of": "/work"
+      }
+    }
+  ],
+  "outbox": [
+    {
+      "sequence": 2,
+      "tool": "tickets.open",
+      "arguments": {
+        "title": "fixture"
+      },
+      "receipt": {
+        "id": 9
+      },
+      "deadline": 1800000000
+    }
+  ],
+  "held": [
+    {
+      "pid": 1,
+      "call": 7,
+      "ticket": 3,
+      "request": {
+        "op": "fetch",
+        "method": "POST",
+        "url": "https://example.com/hook",
+        "headers": [
+          [
+            "content-type",
+            "text/plain"
+          ]
+        ],
+        "body": {
+          "bytes": "aGk="
+        },
+        "response": "buffered",
+        "effect": null,
+        "priority": "high"
+      },
+      "approver": "ops"
+    },
+    {
+      "pid": 1,
+      "call": 8,
+      "ticket": 4,
+      "request": {
+        "op": "write",
+        "fd": 3,
+        "offset": null,
+        "data": "AP8=",
+        "sparse": true
+      }
+    }
+  ],
+  "images": [
+    {
+      "pid": 1,
+      "memory": "9bc365f2514351337f5a124f26bf21920fd03bb21c634fa94756d22a893a7cd5",
+      "compression": "zstd"
+    }
+  ],
+  "fences": [],
+  "effects": [
+    {
+      "opcode": 2049,
+      "name": "call",
+      "effect": {
+        "class": "immediate",
+        "idempotent": false,
+        "region": "eu"
+      },
+      "tool": "messages.post",
+      "arguments": {
+        "bytes": 12,
+        "sha256": "623d3cec5eddbe3fb71bc8124f609f59cffbcfdee408aba4074a6287e59368a3",
+        "redacted": false
+      },
+      "count": 2,
+      "cost": 3
+    },
+    {
+      "opcode": 769,
+      "name": "fetch",
+      "effect": {
+        "class": "immediate",
+        "idempotent": true
+      }
+    }
+  ],
+  "kernel": {
+    "version": 2,
+    "processes": [],
+    "files": [],
+    "pipes": [
+      {
+        "id": 1,
+        "bytes": "YnVmZmVyZWQ=",
+        "readers": 1,
+        "writers": 1,
+        "stdio": 1,
+        "byId": {
+          "5144334c96a28b883edc13fe5f61d36f0972773f014b70a849f44f849af79430": {
+            "pinned": true
+          }
+        }
+      }
+    ],
+    "orphans": [],
+    "limits": {
+      "files": 64
+    }
+  },
+  "trustedWasm": [
+    "d088bd7a2230ade2a1f8552f4c1568497e41a3f8f77f98ecfb6d8b05d2f3232c"
+  ],
+  "attachments": [
+    "a3a1cdeb929c7e1d6e70aaaa4f5f96d985c7528c200c5a27ad96255182013260"
+  ]
+}

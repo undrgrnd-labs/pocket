@@ -109,12 +109,11 @@ pub trait Txn: FileSystem {
   /// How the two sides combine is the mount's
   /// [`Conflicts`](pocket_abi::Conflicts) policy. A mount that can't
   /// combine them fails with `ESTALE`, and the commit fails with it.
-  /// [`Memory`](crate::Memory) applies each node written since the
-  /// base onto the head, merging directories entry by entry, and putting
-  /// back a directory written in that the head removed, and under
-  /// `ValidateReads` or `Merge` first fails if anything that was read or
-  /// written has changed since. The default can't rebase and fails with
-  /// `ENOSYS`.
+  /// [`Memory`](crate::Memory) replays the operations the working tree
+  /// made since the base onto the head, each checking that the head still
+  /// has what it saw, and under `ValidateReads` or `Merge` first fails if
+  /// anything that was read or written has changed since. The default can't
+  /// rebase and fails with `ENOSYS`.
   fn rebase(&self, staged: &Staged, onto: &Version) -> Op<Version> {
     Op::err(SysError::unsupported(format!(
       "this mount cannot rebase {} onto {onto}",

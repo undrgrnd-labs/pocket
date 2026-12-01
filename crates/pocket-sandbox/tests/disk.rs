@@ -927,8 +927,24 @@ fn a_live_working_trees_base_survives_pruning_and_collection() {
     [1]
   );
   collector.collect_with_grace(NOW).expect("collect");
-  assert!(!object_exists(dir.path(), &one));
   assert_eq!(read(&seed, "/notes.txt").expect("head"), "four");
+  // Generation 4 is saved as the changes made since generation 1, so it
+  // still needs generation 1's tree, and its file, until a later version
+  // saves the whole tree again; then nothing does.
+  assert!(object_exists(dir.path(), &one));
+  for index in 0..64 {
+    write(&seed, "/notes.txt", &format!("later {index}"));
+    seed.commit().expect("commit");
+    log
+      .prune(pocket_sandbox::Retention::last(1))
+      .expect("prune");
+    age(dir.path());
+    collector.collect_with_grace(NOW).expect("collect");
+    if !object_exists(dir.path(), &one) {
+      break;
+    }
+  }
+  assert!(!object_exists(dir.path(), &one));
 }
 
 fn effect(name: &str) -> pocket_sandbox::EffectRecord {

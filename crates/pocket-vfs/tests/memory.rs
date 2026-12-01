@@ -1084,7 +1084,7 @@ fn large_tree_metadata_loads_only_the_pages_it_uses() {
 }
 
 #[test]
-fn a_small_edit_reuses_unmodified_metadata_pages() {
+fn small_edits_save_segments_and_checkpoints_reuse_unmodified_pages() {
   let objects = MemoryObjects::default();
   let source = MemoryStore::durable(MountCaps::VERSIONED, objects.clone()).open();
   for index in 0..256 {
@@ -1104,8 +1104,6 @@ fn a_small_edit_reuses_unmodified_metadata_pages() {
     .checkout(Some(&before))
     .unwrap();
   let node = fs.lookup(fs.root(), "file-200").wait().unwrap();
-  fs.write(node, 0, b"changed".to_vec()).wait().unwrap();
-  let after = fs.stage().wait().unwrap().unwrap().next;
   let pages = |version: &pocket_vfs::Version| {
     MemoryStore::metadata_references(&objects.get(&version.0).wait().unwrap())
       .unwrap()
@@ -1113,11 +1111,26 @@ fn a_small_edit_reuses_unmodified_metadata_pages() {
       .0
   };
   let old = pages(&before);
-  let new = pages(&after);
   assert!(old.len() >= 4);
+
+  // Each small edit saves only its changes, which need the version before;
+  // every so often one saves the whole tree again, writing only the page
+  // that changed.
+  let mut parent = before.clone();
+  let checkpoint = loop {
+    fs.write(node, 0, b"changed".to_vec()).wait().unwrap();
+    let staged = fs.stage().wait().unwrap().unwrap();
+    fs.adopt(&staged, &staged.next).wait().unwrap();
+    let new = pages(&staged.next);
+    if new != std::collections::BTreeSet::from([parent.0.clone()]) {
+      break staged.next;
+    }
+    parent = staged.next;
+  };
+  let new = pages(&checkpoint);
   assert_eq!(old.intersection(&new).count(), old.len() - 1);
   let restored = MemoryStore::durable(MountCaps::VERSIONED, objects)
-    .checkout(Some(&after))
+    .checkout(Some(&parent))
     .unwrap();
   assert_eq!(restored.read(node, 0, 7).wait().unwrap(), b"changed");
 }
@@ -1238,7 +1251,9 @@ fn metadata_collection_distinguishes_pages_from_file_payloads() {
       .unwrap()
       .unwrap();
   assert!(!pages.is_empty());
-  assert!(files.is_empty());
+  // The index refers to the contents the steps that made the files set:
+  // the one payload they share.
+  assert_eq!(files.len(), 1);
   let mut payloads = std::collections::BTreeSet::new();
   for page in pages {
     let (children, files) =
@@ -1516,12 +1531,25 @@ fn dropped_pages_leave_the_metadata_cache_count() {
       .unwrap();
   }
   let first = source.stage().wait().unwrap().unwrap();
-  source.adopt(&first, &first.next).wait().unwrap();
-  source
-    .create(source.root(), "extra", Kind::File, 0o600, true)
+  // A version of a tree of its own, which shares no pages with the first.
+  let other = MemoryStore::durable(MountCaps::VERSIONED, objects.clone()).open();
+  for index in 0..100 {
+    other
+      .create(
+        other.root(),
+        &format!("other-{index}"),
+        Kind::File,
+        0o600,
+        true,
+      )
+      .wait()
+      .unwrap();
+  }
+  other
+    .create(other.root(), "extra", Kind::File, 0o600, true)
     .wait()
     .unwrap();
-  let second = source.stage().wait().unwrap().unwrap().next;
+  let second = other.stage().wait().unwrap().unwrap().next;
   let store = MemoryStore::durable(MountCaps::VERSIONED, objects).with_cache(1);
   let fs = store.checkout(Some(&first.next)).unwrap();
   fs.lookup(fs.root(), "99").wait().unwrap();
@@ -1559,7 +1587,9 @@ fn trees_at_the_page_boundary_round_trip() {
         .unwrap()
         .unwrap();
     assert_eq!(pages.is_empty(), files < 64, "{files} files");
-    assert_eq!(payloads.len(), if files < 64 { files } else { 0 });
+    // Each file's contents, named by its node record or by the step that
+    // set them.
+    assert_eq!(payloads.len(), files);
     let fs = MemoryStore::durable(MountCaps::VERSIONED, objects.clone())
       .checkout(Some(&version))
       .unwrap();
@@ -2087,4 +2117,113 @@ fn a_directory_put_back_yields_to_a_new_one_under_its_name() {
     let error = ours.rebase(&staged, &head).wait().unwrap_err();
     assert_eq!(error.errno, Errno::Estale, "{conflicts:?}: {error}");
   }
+}
+
+#[test]
+fn a_directory_put_back_keeps_a_directory_made_before_it_and_moved_into_it() {
+  for conflicts in WRITES_WIN {
+    let store = MemoryStore::new(MountCaps {
+      conflicts,
+      ..MountCaps::VERSIONED
+    });
+    let fs = store.open();
+    let root = fs.root();
+    // `b` is made before `a`, so it has the lower id, and then moved into
+    // `a`.
+    let b = fs
+      .create(root, "b", Kind::Directory, 0o755, true)
+      .wait()
+      .unwrap();
+    let a = fs
+      .create(root, "a", Kind::Directory, 0o755, true)
+      .wait()
+      .unwrap();
+    fs.rename((root, "b"), (a, "b"), pocket_abi::RenameMode::Replace)
+      .wait()
+      .unwrap();
+    let base = fs.stage().wait().unwrap().unwrap().next;
+
+    let ours = store.checkout(Some(&base)).unwrap();
+    let theirs = store.checkout(Some(&base)).unwrap();
+    // We write in both; they remove `/a` whole and commit first.
+    put_in(&ours, b, "new", "in b");
+    put_in(&ours, a, "x", "in a");
+    theirs
+      .unlink(root, "a", pocket_abi::RemoveKind::Recursive)
+      .wait()
+      .unwrap();
+    let head = theirs.stage().wait().unwrap().unwrap().next;
+    let staged = ours.stage().wait().unwrap().unwrap();
+    let version = ours
+      .rebase(&staged, &head)
+      .wait()
+      .unwrap_or_else(|error| panic!("{conflicts:?}: {error}"));
+
+    let merged = store.checkout(Some(&version)).unwrap();
+    assert_eq!(merged.lookup(root, "a").wait().unwrap(), a, "{conflicts:?}");
+    assert_eq!(merged.lookup(a, "b").wait().unwrap(), b, "{conflicts:?}");
+    assert_eq!(names(&merged, a), ["b", "x"], "{conflicts:?}");
+    assert_eq!(names(&merged, b), ["new"], "{conflicts:?}");
+    assert_eq!(merged.getattr(a).wait().unwrap().nlink, 3, "{conflicts:?}");
+    store.check(Some(&version)).unwrap();
+  }
+}
+
+#[test]
+fn crossing_file_moves_never_link_a_file_twice() {
+  for conflicts in [
+    Conflicts::LastWriterWins,
+    Conflicts::Leases,
+    Conflicts::Private,
+    Conflicts::ValidateReads,
+  ] {
+    let store = MemoryStore::new(MountCaps {
+      conflicts,
+      ..MountCaps::VERSIONED
+    });
+    let fs = store.open();
+    let root = fs.root();
+    let [x, y, z] = ["x", "y", "z"].map(|name| {
+      fs.create(root, name, Kind::Directory, 0o755, true)
+        .wait()
+        .unwrap()
+    });
+    put_in(&fs, x, "f", "moved");
+    let base = fs.stage().wait().unwrap().unwrap().next;
+
+    let ours = store.checkout(Some(&base)).unwrap();
+    let theirs = store.checkout(Some(&base)).unwrap();
+    // We move x/f to y/f; they move it to z/f and commit first.
+    let mode = pocket_abi::RenameMode::Replace;
+    ours.rename((x, "f"), (y, "f"), mode).wait().unwrap();
+    theirs.rename((x, "f"), (z, "f"), mode).wait().unwrap();
+    let head = theirs.stage().wait().unwrap().unwrap().next;
+    let staged = ours.stage().wait().unwrap().unwrap();
+    match ours.rebase(&staged, &head).wait() {
+      Err(error) => assert_eq!(error.errno, Errno::Estale, "{conflicts:?}: {error}"),
+      Ok(version) => {
+        let merged = store.checkout(Some(&version)).unwrap();
+        let linked: Vec<_> = [y, z]
+          .into_iter()
+          .filter_map(|dir| merged.lookup(dir, "f").wait().ok())
+          .collect();
+        assert_eq!(linked.len(), 1, "{conflicts:?}: f is linked {linked:?}");
+        assert_eq!(
+          merged.getattr(linked[0]).wait().unwrap().nlink,
+          1,
+          "{conflicts:?}"
+        );
+        store.check(Some(&version)).unwrap();
+      }
+    }
+  }
+}
+
+/// Writes `text` to a new file `name` in directory `dir`.
+fn put_in(fs: &Memory, dir: u64, name: &str, text: &str) {
+  let node = fs
+    .create(dir, name, Kind::File, 0o644, true)
+    .wait()
+    .unwrap();
+  fs.write(node, 0, text.as_bytes().to_vec()).wait().unwrap();
 }

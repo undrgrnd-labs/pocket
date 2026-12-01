@@ -181,6 +181,9 @@ pub(super) struct PageLink {
 pub(super) struct Index {
   pub format: u32,
   pub pages: Vec<PageLink>,
+  /// For a checkpoint, the version's history.
+  #[serde(flatten, default)]
+  pub history: super::log::History<super::log::Attrs>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -1,4 +1,10 @@
+mod log;
 mod metadata;
+
+use log::{
+  CHECKPOINT_DEPTH, History, Log, Mode, SEGMENT_FORMAT, Segment, SegmentRecord, Step,
+  Touched, check_tree, checkpoint_due,
+};
 
 use metadata::{
   Index, MetadataCache, MetadataPage, NodeLink, NodeRef, PAGE_NODES, PageLink,
@@ -434,10 +440,6 @@ fn entry(tree: &Tree, dir: NodeId, name: &str) -> SysResult<Option<NodeId>> {
   Ok(get(tree, dir)?.and_then(|node| node.entries.get(name).copied()))
 }
 
-fn is_directory(tree: &Tree, id: NodeId) -> SysResult<bool> {
-  Ok(get(tree, id)?.is_some_and(|node| node.kind == Kind::Directory))
-}
-
 fn changed_names<'a>(base: &'a Node, next: &'a Node) -> BTreeSet<&'a str> {
   base
     .entries
@@ -558,88 +560,6 @@ fn validate(
   Ok(())
 }
 
-fn merge_directory(before: &Node, current: &Node, after: &Node) -> Node {
-  let mut merged = current.clone();
-  for name in changed_names(before, after) {
-    match after.entries.get(name) {
-      Some(id) => merged.entries.insert(name.to_owned(), *id),
-      None => merged.entries.remove(name),
-    };
-  }
-  if after.mode != before.mode {
-    merged.mode = after.mode;
-  }
-  if after.parent != before.parent {
-    merged.parent.clone_from(&after.parent);
-  }
-  merged.modified = merged.modified.max(after.modified);
-  merged.changed = merged.changed.max(after.changed);
-  merged.revision = after.revision;
-  merged
-}
-
-/// Drops the nodes of a merged `tree` that nothing links to any more: the
-/// files and directories one side removed, and what only they linked to.
-///
-/// Each side's tree is a tree, but combining their moves can make something
-/// else of it: a directory linked from two places, when both sides moved it,
-/// or directories that hold each other and nothing reaches, when one side
-/// moved `a` into `b` and the other `b` into `a`, or a directory only a
-/// removed one holds, when one side moved it into a directory the other
-/// removed and the merge didn't put that back ([`reattach`]). Sweeping the
-/// last would silently delete directories neither side removed, and
-/// everything in them, so the merge fails with `ESTALE` instead, as it does
-/// for any of these, whatever the conflict rule.
-fn sweep(tree: &mut Tree) -> SysResult<()> {
-  let mut reachable = BTreeSet::from([ROOT]);
-  let mut pending = vec![ROOT];
-  while let Some(id) = pending.pop() {
-    let Some(node) = get(tree, id)? else {
-      continue;
-    };
-    for child in node.entries.values() {
-      if reachable.insert(*child) {
-        pending.push(*child);
-      } else if is_directory(tree, *child)? {
-        return Err(conflict(format!(
-          "the merge would link directory {child} from more than one place"
-        )));
-      }
-    }
-  }
-  for id in tree.keys() {
-    if !reachable.contains(id) && is_directory(tree, *id)? {
-      return Err(conflict(format!(
-        "the merge would leave directory {id} unreachable from the root"
-      )));
-    }
-  }
-  tree.retain(|id, _| reachable.contains(id));
-  Ok(())
-}
-
-fn count_links(tree: &mut Tree, directories: &BTreeSet<NodeId>) -> SysResult<()> {
-  for id in directories {
-    let Some(node) = get(tree, *id)? else {
-      continue;
-    };
-    if node.kind != Kind::Directory {
-      continue;
-    }
-    let mut subdirectories = 0;
-    for child in node.entries.values() {
-      subdirectories += usize::from(is_directory(tree, *child)?);
-    }
-    let nlink = 2 + u32::try_from(subdirectories).unwrap_or(u32::MAX - 2);
-    if node.nlink != nlink
-      && let Some(node) = tree.get_mut(id)
-    {
-      node.make_mut()?.nlink = nlink;
-    }
-  }
-  Ok(())
-}
-
 /// The trees of the versions a store has loaded or published, by version.
 ///
 /// A durable store's cache is bounded: past `capacity` it evicts the least
@@ -662,6 +582,7 @@ struct Versions {
 #[derive(Debug)]
 struct Cached {
   tree: Arc<StoredTree>,
+  segment: Arc<Segment>,
   used: u64,
   bytes: u64,
 }
@@ -674,7 +595,14 @@ impl Versions {
     Some(Arc::clone(&cached.tree))
   }
 
-  fn insert(&mut self, version: Version, tree: Arc<StoredTree>) {
+  fn segment(&self, version: &Version) -> Option<Arc<Segment>> {
+    self
+      .trees
+      .get(version)
+      .map(|cached| Arc::clone(&cached.segment))
+  }
+
+  fn insert(&mut self, version: Version, tree: Arc<StoredTree>, segment: Arc<Segment>) {
     self.clock += 1;
     let bytes = tree.charge.bytes();
     self.bytes += bytes;
@@ -682,6 +610,7 @@ impl Versions {
       version,
       Cached {
         tree,
+        segment,
         used: self.clock,
         bytes,
       },
@@ -777,15 +706,23 @@ struct NodesView<'a> {
   #[serde(skip_serializing_if = "Option::is_none")]
   metadata_page: Option<u32>,
   nodes: Vec<NodeView<'a>>,
+  #[serde(flatten)]
+  history: Option<&'a History<log::Attrs>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 struct TreeRecord {
   format: u32,
   nodes: Vec<NodeRecord>,
+  /// For a checkpoint, the version's history.
+  #[serde(flatten, default)]
+  history: History<log::Attrs>,
 }
 
 const TREE_FORMAT: u32 = 1;
+
+/// How many segments back [`MemoryStore::chain`] looks for a base.
+const CHAIN: usize = 256;
 const BLOCK: u64 = 1 << 20;
 const BLOCKS: u64 = 1 << 33;
 
@@ -835,13 +772,19 @@ impl std::fmt::Debug for Store {
 /// [`MountCaps::conflicts`] policy says. Cloning it gives another handle on
 /// the same store.
 ///
+/// Every version is the version it was made on plus the operations that
+/// made it, a segment of the log described in the [`log`] module, and a
+/// rebase replays those operations onto another commit.
+///
 /// A store made with [`new`](Self::new) keeps every version in memory
 /// forever, and names a version by a sequence number. One made with
-/// [`durable`](Self::durable) saves each version to an [`Objects`] store as a
-/// tree record plus the contents of each file, names it by the record's id,
-/// and keeps only [a few](Self::TREES) trees in memory, along with the file
-/// contents that were loaded, reloading what it dropped when it's needed
-/// again. That is the mount of a durable machine.
+/// [`durable`](Self::durable) saves each version to an [`Objects`] store,
+/// with the contents of each file, and names it by its record's id: a
+/// segment record, holding the operations, or every so often a tree
+/// record, holding the whole tree as well. It keeps only [a few](Self::TREES)
+/// trees in memory, along with the file contents that were loaded, and
+/// loads a version it dropped from the nearest tree record, replaying the
+/// segments since. That is the mount of a durable machine.
 #[derive(Debug, Clone)]
 pub struct MemoryStore {
   store: Arc<Store>,
@@ -913,11 +856,12 @@ impl MemoryStore {
     }
   }
 
-  /// The object ids a durable version's tree record refers to, one per
-  /// distinct file contents, without loading any of them. `record` is the
-  /// object a durable [`Version`] names. A store collecting garbage marks
-  /// these alongside the record itself. Fails with `EIO` if `record` isn't a
-  /// tree record this version of the format understands.
+  /// The object ids a durable version's record refers to, without loading
+  /// any of them: its metadata pages, or for a segment the version it was
+  /// made on, and one per distinct file contents. `record` is the object a
+  /// durable [`Version`] names. A store collecting garbage marks these
+  /// alongside the record itself. Fails with `EIO` if `record` isn't a
+  /// version record this version of the format understands.
   pub fn references(record: &[u8]) -> SysResult<BTreeSet<String>> {
     let Some((mut pages, files)) = Self::metadata_references(record)? else {
       return Err(SysError::io("not a tree or metadata page record"));
@@ -926,7 +870,8 @@ impl MemoryStore {
     Ok(pages)
   }
 
-  /// Splits a metadata record into child pages and file objects.
+  /// Splits a metadata record into the records it needs to load, child
+  /// pages or the version a segment was made on, and file objects.
   pub fn metadata_references(
     record: &[u8],
   ) -> SysResult<Option<(BTreeSet<String>, BTreeSet<String>)>> {
@@ -995,15 +940,24 @@ impl MemoryStore {
         Some(1) => {
           let record: TreeRecord = serde_json::from_value(value)
             .map_err(|error| SysError::io(error.to_string()))?;
-          (BTreeSet::new(), record.nodes)
+          let mut nodes = record.nodes;
+          nodes.extend(record.history.nodes());
+          (BTreeSet::new(), nodes)
         }
         Some(2) => {
           let index: Index = serde_json::from_value(value)
             .map_err(|error| SysError::io(error.to_string()))?;
           (
             index.pages.into_iter().map(|page| page.object).collect(),
-            Vec::new(),
+            index.history.nodes(),
           )
+        }
+        // A segment needs its parent's tree to load.
+        Some(format) if format == u64::from(SEGMENT_FORMAT) => {
+          let record: SegmentRecord<log::Attrs> = serde_json::from_value(value)
+            .map_err(|error| SysError::io(error.to_string()))?;
+          let parent = record.history.parent.iter().map(|parent| parent.0.clone());
+          (parent.collect(), record.history.nodes())
         }
         Some(format) => {
           return Err(SysError::io(format!(
@@ -1159,6 +1113,8 @@ impl MemoryStore {
         dirty: lock(&self.store.dirty)
           .reserve(0)
           .expect("empty reservation"),
+        log: Log::new(namespace.reserve(0).expect("empty reservation")),
+        replaying: false,
       }),
     }
   }
@@ -1222,18 +1178,81 @@ impl MemoryStore {
     // Loading reads the objects, so it's done without the store's lock, which
     // every mount sharing the store takes. Two threads can load the same
     // version, and then the second to finish uses the first's tree.
-    let (tree, revision) = self.load(objects.as_ref(), version)?;
+    let (tree, segment) = self.load(objects.as_ref(), version)?;
     let mut versions = self.lock();
-    versions.sequence = versions.sequence.max(revision);
+    versions.sequence = versions.sequence.max(segment.sequence);
     if let Some(cached) = versions.get(version) {
       return Ok(cached);
     }
     let tree = Arc::new(tree);
-    versions.insert(version.clone(), Arc::clone(&tree));
+    versions.insert(version.clone(), Arc::clone(&tree), segment);
     Ok(tree)
   }
 
-  fn publish(&self, build: impl FnOnce(u64) -> SysResult<Tree>) -> SysResult<Version> {
+  /// The segment of `version`: its parent and the steps from the parent's
+  /// tree to its own. It doesn't load the tree.
+  fn segment(&self, version: &Version) -> SysResult<Arc<Segment>> {
+    if let Some(segment) = self.lock().segment(version) {
+      return Ok(segment);
+    }
+    let Some(objects) = &self.store.objects else {
+      return Err(SysError::not_found(format!("version {version}")));
+    };
+    let bytes = objects.get(&version.0).wait()?;
+    let (history, depth, chain) = if let Some(record) = segment_record(version, &bytes)? {
+      (record.history, record.depth, record.chain)
+    } else {
+      if !metadata::is_format_one(&bytes) {
+        metadata::check_size(bytes.len(), metadata::INDEX_BYTES)?;
+      }
+      let mut value: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|error| corrupt(version, error))?;
+      if let Some(record) = value.as_object_mut() {
+        record.retain(|key, _| matches!(key.as_str(), "parent" | "sequence" | "steps"));
+      }
+      let history =
+        serde_json::from_value(value).map_err(|error| corrupt(version, error))?;
+      (history, 0, 0)
+    };
+    history
+      .decode(depth, chain, 0, &self.store.files)
+      .map(Arc::new)
+      .map_err(|error| corrupt(version, error))
+  }
+
+  /// The steps from `base`'s tree to `version`'s, through each segment
+  /// between them, or `None` if `version` doesn't descend from `base` within
+  /// [`CHAIN`] segments, or a segment between them has no steps or can't be
+  /// loaded.
+  fn chain(&self, base: Option<&Version>, version: &Version) -> Option<Vec<Step>> {
+    let mut segments = Vec::new();
+    let mut current = Some(version.clone());
+    for _ in 0..CHAIN {
+      if current.as_ref() == base {
+        return Some(
+          segments
+            .iter()
+            .rev()
+            .flat_map(|segment: &Arc<Segment>| segment.steps.iter().flatten().cloned())
+            .collect(),
+        );
+      }
+      let segment = self.segment(current.as_ref()?).ok()?;
+      segment.steps.as_ref()?;
+      current.clone_from(&segment.parent);
+      segments.push(segment);
+    }
+    None
+  }
+
+  /// Saves a new version: `build` makes its tree and segment, given its
+  /// sequence number. A durable store decides whether the segment is a
+  /// checkpoint, saves it, and loads it back, checking that it loads as it
+  /// was built.
+  fn publish(
+    &self,
+    build: impl FnOnce(u64) -> SysResult<(Tree, Segment)>,
+  ) -> SysResult<Version> {
     let limit = lock(&self.store.persistence).clone();
     let _permit = limit.enter();
     let sequence = {
@@ -1244,22 +1263,47 @@ impl MemoryStore {
       versions.sequence
     };
     // Saving writes to the objects, so it's done without the store's lock.
-    let tree = build(sequence)?;
-    let version = match &self.store.objects {
-      None => Version(sequence.to_string()),
-      Some(objects) => self.save(objects.as_ref(), &tree)?,
-    };
-    let tree = if let Some(objects) = &self.store.objects {
-      self.load(objects.as_ref(), &version)?.0
-    } else {
+    let (tree, mut segment) = build(sequence)?;
+    let Some(objects) = &self.store.objects else {
+      let version = Version(sequence.to_string());
       let charge = self.index_reservation(index_bytes(&tree))?;
-      StoredTree {
-        nodes: tree,
-        charge,
-      }
+      self.lock().insert(
+        version.clone(),
+        Arc::new(StoredTree {
+          nodes: tree,
+          charge,
+        }),
+        Arc::new(segment),
+      );
+      return Ok(version);
     };
-    self.lock().insert(version.clone(), Arc::new(tree));
+    let checkpoint = self.place(&mut segment, &tree)?;
+    let version = self.save(objects.as_ref(), &tree, segment, checkpoint)?;
+    let (loaded, segment) = self.load(objects.as_ref(), &version)?;
+    same_tree(&tree, &loaded, sequence).map_err(|error| corrupt(&version, error))?;
+    self
+      .lock()
+      .insert(version.clone(), Arc::new(loaded), segment);
     Ok(version)
+  }
+
+  /// Sets `segment`'s distance from a checkpoint, and returns whether it
+  /// should be one: it has no parent or no steps, it is [`CHECKPOINT_DEPTH`]
+  /// segments from the last, or replaying the steps since would cost more
+  /// than loading `tree`.
+  fn place(&self, segment: &mut Segment, tree: &Tree) -> SysResult<bool> {
+    let (Some(parent), Some(bytes)) = (&segment.parent, segment.step_bytes()) else {
+      return Ok(true);
+    };
+    let parent = self.segment(parent)?;
+    let depth = parent.depth + 1;
+    let chain = parent.chain.saturating_add(bytes);
+    if depth >= CHECKPOINT_DEPTH || checkpoint_due(chain, tree.len()) {
+      return Ok(true);
+    }
+    segment.depth = depth;
+    segment.chain = chain;
+    Ok(false)
   }
 
   fn contents(&self) -> MutexGuard<'_, HashMap<usize, (Weak<Node>, String)>> {
@@ -1283,13 +1327,14 @@ impl MemoryStore {
     contents.insert(Arc::as_ptr(node) as usize, (Arc::downgrade(node), data));
   }
 
-  fn record<'a>(
+  /// The object holding `node`'s contents, saving them if they aren't yet,
+  /// or `None` if it isn't a file.
+  fn data_id(
     &self,
     objects: &dyn Objects,
-    id: NodeId,
-    node: &'a Arc<Node>,
-  ) -> SysResult<NodeView<'a>> {
-    let data = match (&node.data, node.kind) {
+    node: &Arc<Node>,
+  ) -> SysResult<Option<String>> {
+    Ok(match (&node.data, node.kind) {
       (_, kind) if kind != Kind::File => None,
       (Data::Stored { id, .. }, _) => Some(id.clone()),
       (Data::Bytes(_), _) if let Some(data) = self.known(node) => Some(data),
@@ -1298,7 +1343,30 @@ impl MemoryStore {
         self.remember(node, data.clone());
         Some(data)
       }
-    };
+    })
+  }
+
+  fn attrs(&self, objects: &dyn Objects, node: &Arc<Node>) -> SysResult<log::Attrs> {
+    Ok(log::Attrs {
+      kind: node.kind,
+      mode: node.mode,
+      data: self.data_id(objects, node)?,
+      size: (node.kind == Kind::File).then(|| node.data.len()),
+      target: node.target.clone(),
+      modified: node.modified,
+      changed: node.changed,
+      accessed: node.accessed,
+      addressed: node.addressed,
+    })
+  }
+
+  fn record<'a>(
+    &self,
+    objects: &dyn Objects,
+    id: NodeId,
+    node: &'a Arc<Node>,
+  ) -> SysResult<NodeView<'a>> {
+    let data = self.data_id(objects, node)?;
     Ok(NodeView {
       id,
       kind: node.kind,
@@ -1317,7 +1385,74 @@ impl MemoryStore {
     })
   }
 
-  fn save(&self, objects: &dyn Objects, tree: &Tree) -> SysResult<Version> {
+  /// Saves `segment`, the version whose tree is `tree`, and returns the
+  /// version: a tree record holding the segment's history too, for a
+  /// `checkpoint`, and otherwise a segment record. A segment whose steps
+  /// are too large for a record is saved as a checkpoint without them.
+  fn save(
+    &self,
+    objects: &dyn Objects,
+    tree: &Tree,
+    segment: Segment,
+    checkpoint: bool,
+  ) -> SysResult<Version> {
+    let steps = segment
+      .steps
+      .map(|steps| {
+        steps
+          .into_iter()
+          .map(|step| step.map(|_, node| self.attrs(objects, &node)))
+          .collect::<SysResult<Vec<_>>>()
+      })
+      .transpose()?;
+    let parent = segment.parent;
+    let sequence = Some(segment.sequence);
+    let bare = || History {
+      parent: parent.clone(),
+      sequence,
+      steps: None,
+    };
+    let too_large = |error: &SysError| error.errno == Errno::Efbig;
+    let had_steps = steps.is_some();
+    if !checkpoint {
+      let record = SegmentRecord {
+        format: SEGMENT_FORMAT,
+        depth: segment.depth,
+        chain: segment.chain,
+        history: History {
+          parent: parent.clone(),
+          sequence,
+          steps,
+        },
+      };
+      return match metadata::encode(&record, metadata::INDEX_BYTES, &self.store.metadata)
+      {
+        Ok((bytes, _reservation)) => Ok(Version(objects.put(bytes).wait()?)),
+        Err(error) if too_large(&error) => self.save_tree(objects, tree, bare()),
+        Err(error) => Err(error),
+      };
+    }
+    let history = History {
+      parent: parent.clone(),
+      sequence,
+      steps,
+    };
+    match self.save_tree(objects, tree, history) {
+      Err(error) if too_large(&error) && had_steps => {
+        self.save_tree(objects, tree, bare())
+      }
+      saved => saved,
+    }
+  }
+
+  /// Saves `tree` whole, as a tree record holding `history`, and returns
+  /// the record's id.
+  fn save_tree(
+    &self,
+    objects: &dyn Objects,
+    tree: &Tree,
+    history: History<log::Attrs>,
+  ) -> SysResult<Version> {
     let (record, _reservation) = if tree.len() <= PAGE_NODES {
       let mut loaded = tree
         .iter()
@@ -1333,6 +1468,7 @@ impl MemoryStore {
           format: Some(TREE_FORMAT),
           metadata_page: None,
           nodes,
+          history: Some(&history),
         },
         metadata::PAGE_BYTES,
         &self.store.metadata,
@@ -1368,6 +1504,7 @@ impl MemoryStore {
               format: None,
               metadata_page: Some(1),
               nodes,
+              history: None,
             },
             metadata::PAGE_BYTES,
             &self.store.metadata,
@@ -1388,7 +1525,11 @@ impl MemoryStore {
         pages.push(PageLink { object, nodes });
       }
       metadata::encode(
-        &Index { format: 2, pages },
+        &Index {
+          format: 2,
+          pages,
+          history,
+        },
         metadata::INDEX_BYTES,
         &self.store.metadata,
       )?
@@ -1407,13 +1548,51 @@ impl MemoryStore {
     budget.reserve(bytes)
   }
 
+  /// Loads `version`: its tree record, or its segment and the tree it
+  /// makes, from the checkpoint it holds or by replaying its steps onto its
+  /// parent's tree.
   fn load(
     &self,
     objects: &dyn Objects,
     version: &Version,
-  ) -> SysResult<(StoredTree, u64)> {
+  ) -> SysResult<(StoredTree, Arc<Segment>)> {
     let bytes = objects.get(&version.0).wait()?;
-    if !metadata::is_format_one(&bytes) {
+    let Some(record) = segment_record(version, &bytes)? else {
+      let (tree, segment) = self.load_tree(version, &bytes)?;
+      return Ok((tree, Arc::new(segment)));
+    };
+    let segment = record
+      .history
+      .decode(record.depth, record.chain, 0, &self.store.files)
+      .map_err(|error| corrupt(version, error))?;
+    let parent = self.tree(segment.parent.as_ref())?;
+    let steps = segment
+      .steps
+      .as_ref()
+      .ok_or_else(|| corrupt(version, "a segment has no steps"))?;
+    let mut work = Work::scratch(parent.nodes.clone());
+    work
+      .replay(steps, Mode::Exact, None)
+      .map_err(|error| corrupt(version, error))?;
+    let nodes = work.snapshot(segment.sequence)?;
+    let charge = self.index_reservation(index_bytes(&nodes))?;
+    if let Some(highest) = nodes.keys().max() {
+      self
+        .store
+        .ids
+        .fetch_max(highest.saturating_add(1), Ordering::Relaxed);
+    }
+    Ok((StoredTree { nodes, charge }, Arc::new(segment)))
+  }
+
+  /// Loads the tree record `bytes`, the object `version` names, and the
+  /// history it holds.
+  fn load_tree(
+    &self,
+    version: &Version,
+    bytes: &[u8],
+  ) -> SysResult<(StoredTree, Segment)> {
+    if !metadata::is_format_one(bytes) {
       metadata::check_size(bytes.len(), metadata::INDEX_BYTES)?;
     }
     let mut charge = self.index_reservation(
@@ -1422,11 +1601,11 @@ impl MemoryStore {
         .saturating_add(NODE_BYTES),
     )?;
     let value: serde_json::Value =
-      serde_json::from_slice(&bytes).map_err(|error| corrupt(version, error))?;
+      serde_json::from_slice(bytes).map_err(|error| corrupt(version, error))?;
     let mut tree = Tree::new();
     let mut highest = ROOT;
     let mut revision = 0;
-    match value.get("format").and_then(serde_json::Value::as_u64) {
+    let history = match value.get("format").and_then(serde_json::Value::as_u64) {
       Some(1) => {
         let record: TreeRecord =
           serde_json::from_value(value).map_err(|error| corrupt(version, error))?;
@@ -1440,6 +1619,7 @@ impl MemoryStore {
             return Err(corrupt(version, "duplicate node"));
           }
         }
+        record.history
       }
       Some(2) => {
         let index: Index =
@@ -1471,9 +1651,10 @@ impl MemoryStore {
             }
           }
         }
+        index.history
       }
       _ => return Err(corrupt(version, "unsupported tree format")),
-    }
+    };
     if !tree.contains_key(&ROOT) {
       return Err(corrupt(version, "the tree has no root"));
     }
@@ -1482,12 +1663,15 @@ impl MemoryStore {
       .ids
       .fetch_max(highest.saturating_add(1), Ordering::Relaxed);
     charge.resize(index_bytes(&tree))?;
+    let segment = history
+      .decode(0, 0, revision, &self.store.files)
+      .map_err(|error| corrupt(version, error))?;
     Ok((
       StoredTree {
         nodes: tree,
         charge,
       },
-      revision,
+      segment,
     ))
   }
 
@@ -1512,14 +1696,14 @@ impl MemoryStore {
     Ok((after, changed))
   }
 
+  /// Replays the steps of `staged.next` onto `onto` under the store's
+  /// conflict rule, as the [`log`] module's table says, and saves the
+  /// result as a version whose parent is `onto`.
   fn rebase(&self, staged: &Staged, onto: &Version) -> SysResult<Version> {
     if staged.base.as_ref() == Some(onto) {
       return Ok(staged.next.clone());
     }
-    let base = self.tree(staged.base.as_ref())?;
-    let head = self.tree(Some(onto))?;
-    let next = self.tree(Some(&staged.next))?;
-    match self.store.caps.conflicts {
+    let mode = match self.store.caps.conflicts {
       Conflicts::FirstCommitWins => {
         return Err(conflict(format!(
           "the branch moved from {} to {onto}",
@@ -1531,184 +1715,103 @@ impl MemoryStore {
       }
       // Memory stores whole files, so it can't merge their contents: the
       // closest it comes is refusing a commit whose reads went stale.
-      Conflicts::ValidateReads | Conflicts::Merge => {
-        validate(staged, [&base, &head, &next], self.store.objects.as_deref())?;
-      }
-      Conflicts::Private | Conflicts::LastWriterWins | Conflicts::Leases => {}
-    }
-
-    self.publish(|sequence| merge(&base, &head, &next, &staged.writes, Some(sequence)))
-  }
-}
-
-/// `head` with the changes from `base` to `next` made to the nodes in
-/// `writes` on top of it: `next`'s version of each, with the entries of a
-/// directory both sides changed combined. It fails with `ESTALE`, under any
-/// conflict rule, if combining the two sides' moves wouldn't leave a tree:
-/// see [`sweep`].
-///
-/// With `restore`, a directory in `writes` that the head removed comes back
-/// where `next` has it, as [`reattach`] describes, and every node that
-/// changes for it gets revision `restore`. Without it, nothing reaches such
-/// a directory, so the merge fails with `ESTALE`.
-fn merge(
-  base: &Tree,
-  head: &Tree,
-  next: &Tree,
-  writes: &BTreeSet<NodeId>,
-  restore: Option<u64>,
-) -> SysResult<Tree> {
-  let mut merged = head.clone();
-  let mut directories = BTreeSet::new();
-  for id in writes {
-    match (get(base, *id)?, get(head, *id)?, get(next, *id)?) {
-      (_, _, None) => {
-        merged.remove(id);
-      }
-      (Some(before), Some(current), Some(after))
-        if before.kind == Kind::Directory && after.kind == Kind::Directory =>
-      {
-        merged.insert(
-          *id,
-          Arc::new(merge_directory(&before, &current, &after)).into(),
-        );
-        directories.insert(*id);
-      }
-      (_, _, Some(after)) => {
-        if after.kind == Kind::Directory {
-          directories.insert(*id);
-        }
-        merged.insert(*id, after.into());
-      }
-    }
-  }
-  if let Some(revision) = restore {
-    reattach(
-      base,
-      head,
-      next,
-      writes,
-      revision,
-      &mut merged,
-      &mut directories,
-    )?;
-  }
-  count_links(&mut merged, &directories)?;
-  sweep(&mut merged)?;
-  Ok(merged)
-}
-
-/// Puts back into `merged` each directory in `writes` that was in `base`
-/// and the head removed: the commit wrote in it, so under a rule that lets
-/// the commit's writes win, they land, rather than failing the rebase with
-/// `ESTALE` on every retry because nothing reaches them.
-///
-/// The directory goes back under the name `next` gives it, in its parent
-/// there. That parent comes back too if the head removed it, as do its own,
-/// up to one the head still has, each holding only what's put back in it.
-/// A directory put back keeps only the entries the commit changed, and only
-/// those that lead to a node in `merged`: whatever else was in it went with
-/// the head's removal. So a file the commit only rewrote goes with it, as a
-/// file the head unlinked does. It fails with `ESTALE` if the head has
-/// something else under that name, or something other than a directory
-/// where `next` has the parent. Every node it changes gets `revision`, and
-/// every directory is added to `directories`, so its links are counted
-/// again.
-fn reattach(
-  base: &Tree,
-  head: &Tree,
-  next: &Tree,
-  writes: &BTreeSet<NodeId>,
-  revision: u64,
-  merged: &mut Tree,
-  directories: &mut BTreeSet<NodeId>,
-) -> SysResult<()> {
-  for id in writes {
-    if head.contains_key(id) {
-      continue;
-    }
-    let (Some(before), Some(after)) = (get(base, *id)?, get(merged, *id)?) else {
-      continue;
+      Conflicts::ValidateReads | Conflicts::Merge => Mode::Strict,
+      Conflicts::Private | Conflicts::LastWriterWins | Conflicts::Leases => Mode::Lenient,
     };
-    if after.kind != Kind::Directory {
+    let base = self.tree(staged.base.as_ref())?;
+    let head = self.tree(Some(onto))?;
+    if mode == Mode::Strict {
+      let next = self.tree(Some(&staged.next))?;
+      validate(staged, [&base, &head, &next], self.store.objects.as_deref())?;
+    }
+    if staged.base.as_ref() == Some(&staged.next) {
+      return Ok(onto.clone());
+    }
+    let segment = self.segment(&staged.next)?;
+    if segment.parent != staged.base {
+      return Err(conflict(format!(
+        "version {} isn't a change to the version it was staged on",
+        staged.next
+      )));
+    }
+    let steps = segment.steps.as_ref().ok_or_else(|| {
+      conflict(format!(
+        "version {} made too many changes to carry them onto {onto}",
+        staged.next
+      ))
+    })?;
+    self.publish(|sequence| {
+      let mut work = Work::scratch(head.nodes.clone());
+      work.replay(steps, mode, Some(&base))?;
+      work.check_written()?;
+      let built = work.seal(sequence, Some(onto.clone()))?;
+      if cfg!(debug_assertions) {
+        check_tree(&built.0)?;
+      }
+      Ok(built)
+    })
+  }
+
+  /// Checks that `version`'s tree is a tree: every directory reached from
+  /// the root exactly once and knowing where, every entry naming a node,
+  /// every node reached, and every link count right. It loads every node
+  /// of the tree. Fails with `EIO` saying what is wrong, or with what
+  /// loading the tree fails with.
+  pub fn check(&self, version: Option<&Version>) -> SysResult<()> {
+    check_tree(&self.tree(version)?.nodes)
+  }
+}
+
+/// `bytes`, the record of `version`, as a segment record, or `None` if it's
+/// a tree record: a checkpoint, or a version saved before versions had
+/// history.
+fn segment_record(
+  version: &Version,
+  bytes: &[u8],
+) -> SysResult<Option<SegmentRecord<log::Attrs>>> {
+  if !bytes.starts_with(format!(r#"{{"format":{SEGMENT_FORMAT},"#).as_bytes()) {
+    return Ok(None);
+  }
+  metadata::check_size(bytes.len(), metadata::INDEX_BYTES)?;
+  serde_json::from_slice(bytes)
+    .map(Some)
+    .map_err(|error| corrupt(version, error))
+}
+
+/// Checks that `loaded`, a version as it loaded from its record, is
+/// `built`, the version as it was saved: the same nodes, with the same
+/// revisions, and every node written in it, revision `sequence`, the same.
+fn same_tree(built: &Tree, loaded: &Tree, sequence: u64) -> SysResult<()> {
+  if built.len() != loaded.len() {
+    return Err(SysError::io("it loads with different nodes"));
+  }
+  for (id, node) in built {
+    let other = loaded
+      .get(id)
+      .ok_or_else(|| SysError::io(format!("it loads without node {id}")))?;
+    if node.revision() != other.revision() {
+      return Err(SysError::io(format!("node {id} loads at another revision")));
+    }
+    if node.revision() != sequence {
       continue;
     }
-    let mut node = (*after).clone();
-    node.metadata_charge = None;
-    node.entries.retain(|name, child| {
-      before.entries.get(name) != Some(child) && merged.contains_key(child)
-    });
-    node.revision = revision;
-    merged.insert(*id, Arc::new(node).into());
-    directories.insert(*id);
-    link_back(next, *id, revision, merged, directories)?;
+    let (node, other) = (node.load()?, other.load()?);
+    let same = node.kind == other.kind
+      && node.mode == other.mode
+      && node.nlink == other.nlink
+      && node.entries == other.entries
+      && node.target == other.target
+      && node.parent == other.parent
+      && node.modified == other.modified
+      && node.changed == other.changed
+      && node.accessed == other.accessed
+      && node.addressed == other.addressed
+      && node.data.len() == other.data.len();
+    if !same {
+      return Err(SysError::io(format!("node {id} loads differently")));
+    }
   }
   Ok(())
-}
-
-/// Links `id`, a directory of `merged`, into its parent in `merged` under
-/// the name it has there, putting the parent back first, as `next` has it,
-/// if `merged` lacks it: see [`reattach`].
-fn link_back(
-  next: &Tree,
-  mut id: NodeId,
-  revision: u64,
-  merged: &mut Tree,
-  directories: &mut BTreeSet<NodeId>,
-) -> SysResult<()> {
-  let mut seen = BTreeSet::from([id]);
-  loop {
-    let Some((parent, name)) = get(merged, id)?.and_then(|node| node.parent.clone())
-    else {
-      return Ok(());
-    };
-    // Directories that hold each other: `sweep` reports them.
-    if !seen.insert(parent) {
-      return Ok(());
-    }
-    match get(merged, parent)? {
-      Some(directory) if directory.kind == Kind::Directory => {
-        match directory.entries.get(&name) {
-          Some(linked) if *linked == id => {}
-          Some(_) => {
-            return Err(conflict(format!(
-              "{name} in directory {parent} was replaced by the other side, \
-               which removed what this side wrote there"
-            )));
-          }
-          None => {
-            if let Some(directory) = merged.get_mut(&parent) {
-              let directory = directory.make_mut()?;
-              directory.entries.insert(name, id);
-              directory.revision = revision;
-            }
-            directories.insert(parent);
-          }
-        }
-        return Ok(());
-      }
-      Some(_) => {
-        return Err(conflict(format!(
-          "directory {parent}, which held {name}, was replaced by the other side"
-        )));
-      }
-      None => {
-        let Some(original) = get(next, parent)? else {
-          return Ok(());
-        };
-        if original.kind != Kind::Directory {
-          return Ok(());
-        }
-        let mut restored = (*original).clone();
-        restored.metadata_charge = None;
-        restored.entries = BTreeMap::from([(name, id)]);
-        restored.revision = revision;
-        merged.insert(parent, Arc::new(restored).into());
-        directories.insert(parent);
-        id = parent;
-      }
-    }
-  }
 }
 
 /// The clock a working tree stamps times with: the system's until a sandbox
@@ -1740,6 +1843,21 @@ struct Since {
   stage: Option<Version>,
   writes: BTreeSet<NodeId>,
   reads: ReadSet,
+  /// Where in the log the stage was taken.
+  from: usize,
+  touched: HashMap<NodeId, Touched>,
+}
+
+impl Since {
+  fn new(from: usize) -> Self {
+    Self {
+      stage: None,
+      writes: BTreeSet::new(),
+      reads: ReadSet::default(),
+      from,
+      touched: HashMap::new(),
+    }
+  }
 }
 
 #[derive(Debug)]
@@ -1775,6 +1893,11 @@ struct Work {
   metadata: MemoryReservation,
   metadata_bytes: u64,
   read_metadata: MemoryReservation,
+  /// The steps taken since the base: see the [`log`] module.
+  log: Log,
+  /// Whether this tree only replays steps, keeping every node it unlinks
+  /// until it's done: see [`Work::scratch`].
+  replaying: bool,
 }
 
 impl Work {
@@ -1860,6 +1983,15 @@ impl Work {
 
   fn node(&self, id: NodeId) -> SysResult<Arc<Node>> {
     get(&self.tree, id)?.ok_or_else(|| stale(id))
+  }
+
+  /// Notes which of `id`'s attributes were set: see [`Touched`].
+  fn touch(&mut self, id: NodeId, touched: Touched) {
+    self.log.touch(id, touched);
+    if let Some(since) = &mut self.since {
+      let entry = since.touched.entry(id).or_default();
+      *entry = entry.union(touched);
+    }
   }
 
   /// Notes that `id` was written.
@@ -1979,7 +2111,18 @@ impl Work {
     Ok(id)
   }
 
+  /// Drops one link to `id`, or every link to a directory. A node whose
+  /// last link this drops, and whose attributes this tree set, has them
+  /// logged first: the other side may have linked it elsewhere, and a
+  /// replay sets them there.
   fn release(&mut self, id: NodeId, now: Timestamp) -> SysResult<()> {
+    let touched = self.log.touched(id);
+    if touched != Touched::default() {
+      let node = self.node(id)?;
+      if node.kind == Kind::Directory || node.nlink <= 1 {
+        self.log.push(Step::Set { id, touched, node });
+      }
+    }
     let node = self.node_mut(id)?;
     if node.kind == Kind::Directory {
       node.nlink = 0;
@@ -1996,6 +2139,9 @@ impl Work {
   }
 
   fn collect(&mut self, id: NodeId) {
+    if self.replaying {
+      return;
+    }
     let open = self.opens.get(&id).copied().unwrap_or_default() > 0;
     if !open && self.tree.get(&id).is_some_and(|node| node.nlink() == 0) {
       if let Some(node) = self.tree.remove(&id) {
@@ -2034,6 +2180,120 @@ impl Work {
         }
       }
     }
+    Ok(())
+  }
+
+  /// Makes node `id`, of kind `kind`, as `name` in `dir`, or returns what
+  /// is there already unless `exclusive`.
+  fn make(
+    &mut self,
+    dir: NodeId,
+    name: &str,
+    id: NodeId,
+    kind: Kind,
+    mode: u32,
+    exclusive: bool,
+  ) -> SysResult<NodeId> {
+    if let Some(existing) = self.child(dir, name)? {
+      if exclusive {
+        return Err(SysError::exists(name));
+      }
+      return Ok(existing);
+    }
+    self.reserve_metadata(INDEX_NODE_BYTES + NODE_BYTES + 64 + name.len() as u64 * 2)?;
+    let now = self.tick();
+    let mut node = Node::new(kind, mode, now);
+    node.addressed = self.node(dir)?.addressed;
+    self.allocate(id, node);
+    self.attach(dir, name, id, now)?;
+    self.touch(id, Touched::ALL);
+    self.log.push(Step::Create {
+      dir,
+      name: name.to_owned(),
+      id,
+      kind,
+      mode,
+    });
+    Ok(id)
+  }
+
+  /// Makes symlink `id` to `target` as `name` in `dir`.
+  fn make_symlink(
+    &mut self,
+    dir: NodeId,
+    name: &str,
+    id: NodeId,
+    target: &str,
+  ) -> SysResult<NodeId> {
+    if self.child(dir, name)?.is_some() {
+      return Err(SysError::exists(name));
+    }
+    self.reserve_metadata(
+      INDEX_NODE_BYTES + NODE_BYTES + 64 + name.len() as u64 + target.len() as u64,
+    )?;
+    let now = self.tick();
+    let mut node = Node::new(Kind::Symlink, mode::SYMLINK, now);
+    target.clone_into(&mut node.target);
+    self.allocate(id, node);
+    self.attach(dir, name, id, now)?;
+    self.touch(id, Touched::ALL);
+    self.log.push(Step::Symlink {
+      dir,
+      name: name.to_owned(),
+      id,
+      target: target.to_owned(),
+    });
+    Ok(id)
+  }
+
+  /// Links `node`, which isn't a directory, as `name` in `dir`.
+  fn link(&mut self, node: NodeId, dir: NodeId, name: &str) -> SysResult<()> {
+    if self.node(node)?.kind == Kind::Directory {
+      return Err(SysError::is_directory("hard links to directories"));
+    }
+    if self.child(dir, name)?.is_some() {
+      return Err(SysError::exists(name));
+    }
+    self.reserve_metadata(64 + name.len() as u64)?;
+    let now = self.tick();
+    self.attach(dir, name, node, now)?;
+    let target = self.node_mut(node)?;
+    target.nlink += 1;
+    target.changed = now;
+    self.log.push(Step::Link {
+      node,
+      dir,
+      name: name.to_owned(),
+    });
+    Ok(())
+  }
+
+  /// Removes `name` from `dir`, as `kind` allows.
+  fn unlink(&mut self, dir: NodeId, name: &str, kind: RemoveKind) -> SysResult<()> {
+    let id = self
+      .child(dir, name)?
+      .ok_or_else(|| SysError::not_found(name))?;
+    let node = self.node(id)?;
+    match (kind, node.kind == Kind::Directory) {
+      (RemoveKind::File, true) => return Err(SysError::is_directory(name)),
+      (RemoveKind::EmptyDir, false) => return Err(SysError::not_directory(name)),
+      (RemoveKind::EmptyDir, true) if !node.entries.is_empty() => {
+        return Err(SysError::not_empty(name));
+      }
+      _ => {}
+    }
+    let now = self.tick();
+    self.detach(dir, name, now)?;
+    if kind == RemoveKind::Recursive && self.node(id)?.kind == Kind::Directory {
+      self.remove_tree(id, now)?;
+    }
+    self.release(id, now)?;
+    self.log.push(Step::Unlink {
+      dir,
+      name: name.to_owned(),
+      node: id,
+      kind,
+    });
     Ok(())
   }
 
@@ -2107,6 +2367,15 @@ impl Work {
         self.attach(from_dir, from_name, target, now)?;
         self.node_mut(source)?.changed = now;
         self.node_mut(target)?.changed = now;
+        self.log.push(Step::Rename {
+          from: from_dir,
+          from_name: from_name.to_owned(),
+          node: source,
+          to: to_dir,
+          to_name: to_name.to_owned(),
+          replaced: Some(target),
+          mode,
+        });
         Ok(())
       }
       (_, target) => {
@@ -2126,6 +2395,15 @@ impl Work {
         self.detach(from_dir, from_name, now)?;
         self.attach(to_dir, to_name, source, now)?;
         self.node_mut(source)?.changed = now;
+        self.log.push(Step::Rename {
+          from: from_dir,
+          from_name: from_name.to_owned(),
+          node: source,
+          to: to_dir,
+          to_name: to_name.to_owned(),
+          replaced: target,
+          mode,
+        });
         Ok(())
       }
     }
@@ -2143,6 +2421,34 @@ impl Work {
     Ok(tree)
   }
 
+  /// The version this tree makes, with sequence number `sequence`, as
+  /// [`snapshot`](Self::snapshot) makes it, and its segment: the steps
+  /// since the base, `parent`, followed by the attributes of every node
+  /// written, or no steps if the log no longer reaches the base.
+  fn seal(
+    &mut self,
+    sequence: u64,
+    parent: Option<Version>,
+  ) -> SysResult<(Tree, Segment)> {
+    let tree = self.snapshot(sequence)?;
+    let steps = match self.log.all() {
+      Some(steps) => {
+        let mut steps = steps.to_vec();
+        steps.extend(self.sets(&tree, &self.writes)?);
+        Some(steps)
+      }
+      None => None,
+    };
+    let segment = Segment {
+      parent,
+      sequence,
+      depth: 0,
+      chain: 0,
+      steps,
+    };
+    Ok((tree, segment))
+  }
+
   fn capture(&mut self, tree: Option<&Tree>) -> Captured {
     self.saving = Some(Saving {
       retained: tree
@@ -2157,11 +2463,7 @@ impl Work {
       base: self.base.clone(),
       reads: self.reads.clone(),
       writes: self.writes.clone(),
-      previous: self.since.replace(Since {
-        stage: None,
-        writes: BTreeSet::new(),
-        reads: ReadSet::default(),
-      }),
+      previous: self.since.replace(Since::new(self.log.end())),
     }
   }
 
@@ -2201,6 +2503,10 @@ impl Work {
           previous.writes.extend(since.writes);
           previous.reads.nodes.extend(since.reads.nodes);
           previous.reads.names.extend(since.reads.names);
+          for (id, touched) in since.touched {
+            let entry = previous.touched.entry(id).or_default();
+            *entry = entry.union(touched);
+          }
           self.since = Some(previous);
         }
         self
@@ -2255,6 +2561,7 @@ impl Work {
     self.writes.clear();
     self.since = None;
     self.saving = None;
+    self.log.replace(Some(Vec::new()), HashMap::new());
     Ok(())
   }
 }
@@ -2339,47 +2646,77 @@ impl Memory {
     lock(&self.work)
   }
 
-  /// `ours`, a tree that holds `staged.next` with `writes` and `reads` made
-  /// on top of it, moved onto `version`, a rebase of `staged` onto another
-  /// commit: `version`'s tree with `writes` made to it as a rebase would
-  /// make them. It fails, as a rebase would, if this store's conflict rule
-  /// finds that the changes from `staged.next` to `version` touch what
-  /// `writes` and `reads` did, and if a tree won't load.
+  /// The working tree `work`, which holds `staged.next` with `since` made
+  /// on top of it, the steps of which start at position `from` of its log,
+  /// if it can tell, moved onto `version`, a rebase of `staged` onto another
+  /// commit: `version`'s tree with the steps since the stage replayed onto
+  /// it, every one finding what it saw, and the nodes that changed and the
+  /// steps taken. It fails, as a rebase would, if this store's conflict rule
+  /// finds that the other commit's changes, from `staged.base` to the head
+  /// `version` was replayed onto, touch what `since` did, if the steps since
+  /// the stage are gone, and if a tree won't load.
   fn onto(
     &self,
     staged: &Staged,
     version: &Version,
-    ours: &Tree,
-    writes: &BTreeSet<NodeId>,
-    reads: &ReadSet,
-  ) -> SysResult<Tree> {
+    work: &Work,
+    since: &Since,
+    from: Option<usize>,
+  ) -> SysResult<(Tree, BTreeSet<NodeId>, Log)> {
     let head = self.store.tree(Some(version))?;
-    if writes.is_empty() && reads.is_empty() {
-      return Ok(head.nodes.clone());
+    let fresh = || {
+      Log::new(
+        MemoryBudget::new(u64::MAX)
+          .reserve(0)
+          .expect("empty reservation"),
+      )
+    };
+    if since.writes.is_empty() && since.reads.is_empty() {
+      return Ok((head.nodes.clone(), BTreeSet::new(), fresh()));
     }
-    let base = self.store.tree(Some(&staged.next))?;
-    let mut ours = ours.clone();
+    let mut ours = work.tree.clone();
     ours.retain(|id, node| *id == ROOT || node.nlink() > 0);
     if matches!(
       self.store.caps().conflicts,
       Conflicts::ValidateReads | Conflicts::Merge
     ) {
-      let since = Staged {
-        base: Some(staged.next.clone()),
-        next: staged.next.clone(),
-        reads: reads.clone(),
-        writes: writes.clone(),
+      // A replay gives every node it touches the new version's revision,
+      // ours included, so the other side's changes are those from the base
+      // to the head the commit was replayed onto.
+      let theirs = self.store.segment(version)?.parent.clone();
+      let (before, after) = match theirs {
+        Some(theirs) if theirs != staged.next => (
+          self.store.tree(staged.base.as_ref())?,
+          self.store.tree(Some(&theirs))?,
+        ),
+        _ => (self.store.tree(Some(&staged.next))?, Arc::clone(&head)),
       };
-      validate(&since, [&base, &head, &ours], self.objects().as_deref())?;
+      let check = Staged {
+        base: staged.base.clone(),
+        next: staged.next.clone(),
+        reads: since.reads.clone(),
+        writes: since.writes.clone(),
+      };
+      validate(&check, [&before, &after, &ours], self.objects().as_deref())?;
     }
-    Ok(if writes.is_empty() {
-      head.nodes.clone()
-    } else {
-      // Nothing is put back here: if the head removed what was written
-      // since the stage, the working tree keeps its base and the next
-      // rebase puts it back.
-      merge(&base, &head, &ours, writes, None)?
-    })
+    if since.writes.is_empty() {
+      return Ok((head.nodes.clone(), BTreeSet::new(), fresh()));
+    }
+    let steps = work
+      .log
+      .since(from.unwrap_or(usize::MAX))
+      .ok_or_else(|| conflict("the changes since the stage were too many to keep"))?;
+    let mut replay = Work::scratch(head.nodes.clone());
+    for (id, touched) in &since.touched {
+      replay.touch(*id, *touched);
+    }
+    replay.replay(steps, Mode::Strict, None)?;
+    let sets = replay.sets(&ours, &since.writes)?;
+    replay.replay(&sets, Mode::Strict, None)?;
+    replay.check_written()?;
+    let writes = replay.writes.clone();
+    let log = std::mem::replace(&mut replay.log, fresh());
+    Ok((replay.finish(), writes, log))
   }
 
   /// The store file contents load from, if this is durable.
@@ -2484,22 +2821,7 @@ impl FileSystem for Memory {
       Ok(id) => id,
       Err(error) => return Op::err(error),
     };
-    self.with(|work| {
-      if let Some(existing) = work.child(dir, name)? {
-        if exclusive {
-          return Err(SysError::exists(name));
-        }
-        return Ok(existing);
-      }
-      work
-        .reserve_metadata(INDEX_NODE_BYTES + NODE_BYTES + 64 + name.len() as u64 * 2)?;
-      let now = work.tick();
-      let mut node = Node::new(kind, mode, now);
-      node.addressed = work.node(dir)?.addressed;
-      work.allocate(id, node);
-      work.attach(dir, name, id, now)?;
-      Ok(id)
-    })
+    self.with(|work| work.make(dir, name, id, kind, mode, exclusive))
   }
 
   fn symlink(&self, dir: NodeId, name: &str, target: &str) -> Op<NodeId> {
@@ -2507,20 +2829,7 @@ impl FileSystem for Memory {
       Ok(id) => id,
       Err(error) => return Op::err(error),
     };
-    self.with(|work| {
-      if work.child(dir, name)?.is_some() {
-        return Err(SysError::exists(name));
-      }
-      work.reserve_metadata(
-        INDEX_NODE_BYTES + NODE_BYTES + 64 + name.len() as u64 + target.len() as u64,
-      )?;
-      let now = work.tick();
-      let mut node = Node::new(Kind::Symlink, mode::SYMLINK, now);
-      target.clone_into(&mut node.target);
-      work.allocate(id, node);
-      work.attach(dir, name, id, now)?;
-      Ok(id)
-    })
+    self.with(|work| work.make_symlink(dir, name, id, target).map(|_| id))
   }
 
   fn readlink(&self, node: NodeId) -> Op<String> {
@@ -2534,21 +2843,7 @@ impl FileSystem for Memory {
   }
 
   fn link(&self, node: NodeId, dir: NodeId, name: &str) -> Op<()> {
-    self.with(|work| {
-      if work.node(node)?.kind == Kind::Directory {
-        return Err(SysError::is_directory("hard links to directories"));
-      }
-      if work.child(dir, name)?.is_some() {
-        return Err(SysError::exists(name));
-      }
-      work.reserve_metadata(64 + name.len() as u64)?;
-      let now = work.tick();
-      work.attach(dir, name, node, now)?;
-      let target = work.node_mut(node)?;
-      target.nlink += 1;
-      target.changed = now;
-      Ok(())
-    })
+    self.with(|work| work.link(node, dir, name))
   }
 
   fn read(&self, node: NodeId, offset: u64, len: u32) -> Op<Vec<u8>> {
@@ -2569,7 +2864,8 @@ impl FileSystem for Memory {
     })
   }
 
-  fn write(&self, node: NodeId, offset: u64, data: Vec<u8>) -> Op<u64> {
+  fn write(&self, id: NodeId, offset: u64, data: Vec<u8>) -> Op<u64> {
+    let node = id;
     let objects = self.objects();
     self.with(|work| {
       let now = work.tick();
@@ -2590,11 +2886,13 @@ impl FileSystem for Memory {
       node.changed = now;
       let after = node.data.held();
       work.resized(before, after);
+      work.touch(id, Touched::DATA);
       Ok(data.len() as u64)
     })
   }
 
-  fn append(&self, node: NodeId, data: Vec<u8>) -> Op<u64> {
+  fn append(&self, id: NodeId, data: Vec<u8>) -> Op<u64> {
+    let node = id;
     let objects = self.objects();
     self.with(|work| {
       let now = work.tick();
@@ -2619,11 +2917,13 @@ impl FileSystem for Memory {
       node.changed = now;
       let after = node.data.held();
       work.resized(before, after);
+      work.touch(id, Touched::DATA);
       Ok(start)
     })
   }
 
-  fn setattr(&self, node: NodeId, attr: Attr) -> Op<()> {
+  fn setattr(&self, id: NodeId, attr: Attr) -> Op<()> {
+    let node = id;
     let objects = self.objects();
     self.with(|work| {
       let now = work.tick();
@@ -2658,6 +2958,14 @@ impl FileSystem for Memory {
         .map_or(now, |changed| resolve(changed, now, node.changed));
       let after = node.data.held();
       work.resized(before, after);
+      work.touch(
+        id,
+        Touched {
+          mode: attr.mode.is_some(),
+          data: attr.size.is_some(),
+          times: attr.atime.is_some() || attr.mtime.is_some() || attr.changed.is_some(),
+        },
+      );
       Ok(())
     })
   }
@@ -2691,26 +2999,7 @@ impl FileSystem for Memory {
   }
 
   fn unlink(&self, dir: NodeId, name: &str, kind: RemoveKind) -> Op<()> {
-    self.with(|work| {
-      let id = work
-        .child(dir, name)?
-        .ok_or_else(|| SysError::not_found(name))?;
-      let node = work.node(id)?;
-      match (kind, node.kind == Kind::Directory) {
-        (RemoveKind::File, true) => return Err(SysError::is_directory(name)),
-        (RemoveKind::EmptyDir, false) => return Err(SysError::not_directory(name)),
-        (RemoveKind::EmptyDir, true) if !node.entries.is_empty() => {
-          return Err(SysError::not_empty(name));
-        }
-        _ => {}
-      }
-      let now = work.tick();
-      work.detach(dir, name, now)?;
-      if kind == RemoveKind::Recursive && work.node(id)?.kind == Kind::Directory {
-        work.remove_tree(id, now)?;
-      }
-      work.release(id, now)
-    })
+    self.with(|work| work.unlink(dir, name, kind))
   }
 
   fn open(&self, node: NodeId) -> Op<()> {
@@ -2814,9 +3103,10 @@ impl Txn for Memory {
         self.store.publish(|sequence| {
           let mut work = self.lock();
           work.reserve_metadata(0)?;
-          let tree = work.snapshot(sequence)?;
+          let parent = work.base.clone();
+          let (tree, segment) = work.seal(sequence, parent)?;
           captured = Some(work.capture(Some(&tree)));
-          Ok(tree)
+          Ok((tree, segment))
         })
       },
       Ok,
@@ -2863,19 +3153,27 @@ impl Txn for Memory {
     // Without the changes since this stage, which a later stage may have
     // taken over, keep everything written and read since the base: it only
     // makes the next stage publish some nodes that didn't change, and the
-    // next rebase check reads it already checked.
-    let (writes, reads) = match work.since.take() {
+    // next rebase check reads it already checked. The steps since this
+    // stage can't be told apart then, so the log is dropped.
+    let (since, from) = match work.since.take() {
       Some(since) if since.stage.as_ref() == Some(&staged.next) => {
-        (since.writes, since.reads)
+        let from = Some(since.from);
+        (since, from)
       }
-      _ => (work.writes.clone(), work.reads.clone()),
+      _ => {
+        let mut since = Since::new(0);
+        since.writes.clone_from(&work.writes);
+        since.reads.clone_from(&work.reads);
+        since.touched.clone_from(work.log.all_touched());
+        (since, None)
+      }
     };
     if *version == staged.next {
       if self.store.is_durable()
         && let Ok(saved) = self.store.tree(Some(version))
       {
         for (id, node) in saved.iter() {
-          if !writes.contains(id) {
+          if !since.writes.contains(id) {
             work.tree.insert(*id, node.clone());
           }
         }
@@ -2887,19 +3185,29 @@ impl Txn for Memory {
           .expect("adopting only releases dirty bytes");
       }
       work.base = Some(version.clone());
-      work.writes = writes;
-      return work.keep_reads(reads).into();
+      work.writes = since.writes;
+      work.log.keep_since(from, since.touched);
+      return work.keep_reads(since.reads).into();
     }
-    if let Ok(tree) = self.onto(staged, version, &work.tree, &writes, &reads) {
+    if let Ok((tree, written, log)) = self.onto(staged, version, &work, &since, from) {
       if let Err(error) = work.replace(tree, Some(version.clone()), true) {
         return Op::err(error);
       }
-      work.writes = writes;
-      return work.keep_reads(reads).into();
+      work.writes = since.writes;
+      work.writes.extend(written);
+      let steps = log.all().map(<[Step]>::to_vec);
+      let mut touched = since.touched;
+      for (id, more) in log.all_touched() {
+        let entry = touched.entry(*id).or_default();
+        *entry = entry.union(*more);
+      }
+      work.log.replace(steps, touched);
+      return work.keep_reads(since.reads).into();
     }
     work.base = Some(staged.next.clone());
-    work.writes = writes;
-    work.keep_reads(reads).into()
+    work.writes = since.writes;
+    work.log.keep_since(from, since.touched);
+    work.keep_reads(since.reads).into()
   }
 
   fn checkout(&self, version: Option<&Version>) -> Op<()> {
@@ -2950,6 +3258,7 @@ impl Txn for Memory {
       Ok(idle) => idle,
       Err(error) => return Op::err(error),
     };
+    let steps = self.store.chain(base, version);
     self
       .store
       .difference(base, version)
@@ -2957,6 +3266,7 @@ impl Txn for Memory {
         let mut work = self.lock();
         work.replace(tree.nodes.clone(), base.cloned(), false)?;
         work.writes = changed;
+        work.log.replace(steps, HashMap::new());
         Ok(())
       })
       .into()

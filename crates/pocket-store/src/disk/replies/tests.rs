@@ -5,9 +5,10 @@ use std::time::Duration;
 
 use pocket_abi::{Errno, SysError};
 
-use super::{decode, encode};
+use super::{decode, encode_reply};
+use crate::disk::read_dir;
+use crate::disk::record::{self, Record};
 use crate::disk::tests::effect_draft;
-use crate::disk::{parse_draft, read_dir};
 use crate::{DirManifests, DirStore, Draft, Manifests, SavedReply};
 
 fn reply_draft(log: &DirManifests) -> Draft {
@@ -192,7 +193,7 @@ fn failed_append_preserves_acknowledged_replies() {
 }
 
 #[test]
-fn corrupt_reply_blocks_restore_take_and_collection_without_changes() {
+fn corrupt_reply_blocks_restore_and_take_and_changes_nothing() {
   let dir = tempfile::tempdir().unwrap();
   let store = DirStore::open(dir.path()).unwrap();
   let log = store.manifests("replies").unwrap();
@@ -214,13 +215,8 @@ fn corrupt_reply_blocks_restore_take_and_collection_without_changes() {
       log.take_draft(&draft.id).wait().unwrap_err().errno,
       Errno::Eio
     );
-    assert!(
-      store
-        .collect()
-        .unwrap_err()
-        .message
-        .contains("saved reply digest")
-    );
+    // Replies name no objects, so a collection doesn't read them.
+    store.collect().unwrap();
     assert_eq!(fs::read(&path).unwrap(), data);
     assert!(log.draft_path().exists());
   }
@@ -288,7 +284,7 @@ fn draft_read_waits_for_reply_directory_replacement() {
     Err(std::sync::mpsc::RecvTimeoutError::Timeout)
   );
   draft.replies.push(saved_bytes(2, 200));
-  log.write_draft(&draft).unwrap();
+  log.write_draft(&Record::new(draft.clone())).unwrap();
   drop(slot);
   assert_eq!(
     receive
@@ -394,7 +390,8 @@ fn new_reply_storage_fails_closed_for_old_readers_and_unknown_versions() {
       .unwrap()
   );
   let data = fs::read(log.draft_path()).unwrap();
-  assert!(parse_draft(&log.draft_path(), &data).is_err());
+  // A version that predates stored replies reads the slot as a draft.
+  assert!(record::read::<Draft>(&log.draft_path(), &data).is_err());
   fs::write(log.draft_path(), br#"{"storageFormat":2}"#).unwrap();
   assert!(
     log
@@ -433,7 +430,7 @@ fn reply_frames_reject_truncation_unknown_versions_and_invalid_lengths() {
     call: 1,
     result: Ok(pocket_abi::Reply::Bytes(vec![0, 255, 127])),
   };
-  let encoded = encode(&reply).unwrap();
+  let encoded = encode_reply(&reply, None).unwrap();
   assert_eq!(decode(&encoded).unwrap(), reply);
   for end in 0..encoded.len() {
     assert!(decode(&encoded[..end]).is_err(), "accepted {end} bytes");

@@ -720,24 +720,69 @@ fn is_name(name: &str, letter: impl Fn(u8) -> bool) -> bool {
     })
 }
 
+/// A record of effects that a run of the same effect counts as one: see
+/// [`EffectRecord::absorb`].
+pub(crate) trait Absorb {
+  /// Adds `next` to this record's count if it records the same effect, and
+  /// returns whether it did.
+  fn absorb(&mut self, next: &Self) -> bool;
+}
+
+impl Absorb for EffectRecord {
+  fn absorb(&mut self, next: &Self) -> bool {
+    EffectRecord::absorb(self, next)
+  }
+}
+
+/// A generation whose effects a prune can [`fold`] into it.
+pub(crate) trait Folded: Sized {
+  type Effect: Absorb;
+
+  /// Its effects, oldest first, leaving none.
+  fn take_effects(&mut self) -> Vec<Self::Effect>;
+
+  fn set_effects(&mut self, effects: Vec<Self::Effect>) -> SysResult<()>;
+}
+
+impl Folded for Manifest {
+  type Effect = EffectRecord;
+
+  fn take_effects(&mut self) -> Vec<EffectRecord> {
+    std::mem::take(&mut self.effects)
+  }
+
+  fn set_effects(&mut self, effects: Vec<EffectRecord>) -> SysResult<()> {
+    self.effects = effects;
+    Ok(())
+  }
+}
+
+/// Appends `record` to `log`, oldest first, absorbed into the last record if
+/// that records the same effect.
+fn append<E: Absorb>(log: &mut Vec<E>, record: E) {
+  if !log.last_mut().is_some_and(|last| last.absorb(&record)) {
+    log.push(record);
+  }
+}
+
 /// Folds the effects of each manifest in `dropped` into the next one kept,
 /// for a prune, a run of records of the same effect becoming one (see
 /// [`EffectRecord::absorb`]). `generations` is every generation, oldest first, and `load`
 /// reads one. Returns the kept manifests whose effects changed, which the
 /// caller must save before it deletes anything.
-pub(crate) fn fold(
+pub(crate) fn fold<M: Folded>(
   generations: &[u64],
   dropped: &[u64],
-  mut load: impl FnMut(u64) -> SysResult<Option<Manifest>>,
-) -> SysResult<Vec<Manifest>> {
+  mut load: impl FnMut(u64) -> SysResult<Option<M>>,
+) -> SysResult<Vec<M>> {
   let dropped: BTreeSet<u64> = dropped.iter().copied().collect();
-  let mut carried: Vec<EffectRecord> = Vec::new();
+  let mut carried: Vec<M::Effect> = Vec::new();
   let mut changed = Vec::new();
   for &generation in generations {
     if dropped.contains(&generation) {
-      if let Some(manifest) = load(generation)? {
-        for record in manifest.effects {
-          EffectRecord::append(&mut carried, record);
+      if let Some(mut manifest) = load(generation)? {
+        for record in manifest.take_effects() {
+          append(&mut carried, record);
         }
       }
       continue;
@@ -751,10 +796,10 @@ pub(crate) fn fold(
         format!("generation {generation} vanished during the prune"),
       ));
     };
-    for record in std::mem::take(&mut manifest.effects) {
-      EffectRecord::append(&mut carried, record);
+    for record in manifest.take_effects() {
+      append(&mut carried, record);
     }
-    manifest.effects = std::mem::take(&mut carried);
+    manifest.set_effects(std::mem::take(&mut carried))?;
     changed.push(manifest);
   }
   Ok(changed)

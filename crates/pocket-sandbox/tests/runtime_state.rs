@@ -221,6 +221,7 @@ fn exited_children_parentage_and_pid_allocation_survive_recovery() {
   let files = MemoryStore::new(MountCaps::VERSIONED);
   let log = MemoryManifests::new("processes");
   let source = Sandbox::builder()
+    .exec("/")
     .root(files.open())
     .manifests(log.clone())
     .launcher(Exits)
@@ -254,6 +255,7 @@ fn exited_children_parentage_and_pid_allocation_survive_recovery() {
   drop(source);
 
   let restricted = Sandbox::builder()
+    .exec("/")
     .root(files.open())
     .manifests(log.clone())
     .limits(Limits {
@@ -268,6 +270,7 @@ fn exited_children_parentage_and_pid_allocation_survive_recovery() {
   );
 
   let restored = Sandbox::builder()
+    .exec("/")
     .root(files.open())
     .manifests(log)
     .launcher(Exits)
@@ -484,7 +487,11 @@ fn legacy_kernel_state_remains_readable_and_invalid_runtime_is_rejected() {
 #[test]
 fn exhausted_process_ids_fail_without_wrapping_or_replacing_an_entry() {
   let files = MemoryStore::new(MountCaps::VERSIONED);
-  let source = Sandbox::builder().root(files.open()).build().unwrap();
+  let source = Sandbox::builder()
+    .exec("/")
+    .root(files.open())
+    .build()
+    .unwrap();
   source
     .request(Request::WriteFile {
       path: "/child".into(),
@@ -513,6 +520,7 @@ fn exhausted_process_ids_fail_without_wrapping_or_replacing_an_entry() {
   let log = MemoryManifests::new("exhausted");
   log.swap(None, manifest).wait().unwrap();
   let restored = Sandbox::builder()
+    .exec("/")
     .root(files.open())
     .manifests(log)
     .launcher(Exits)
@@ -694,6 +702,7 @@ fn a_restore_never_reissues_a_pid_this_sandbox_gave_out() {
   let files = MemoryStore::new(MountCaps::VERSIONED);
   let log = MemoryManifests::new("pids");
   let source = Sandbox::builder()
+    .exec("/")
     .root(files.open())
     .manifests(log.clone())
     .build()
@@ -717,6 +726,7 @@ fn a_restore_never_reissues_a_pid_this_sandbox_gave_out() {
   drop(source);
 
   let restored = Sandbox::builder()
+    .exec("/")
     .root(files.open())
     .manifests(log)
     .launcher(Exits)

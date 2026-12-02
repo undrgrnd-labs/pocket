@@ -30,6 +30,8 @@ pub struct Loc {
 struct Mounted {
   parts: Vec<String>,
   identity: Option<String>,
+  /// Whether processes may exec files from this mount.
+  exec: bool,
   fs: Arc<dyn Txn>,
   covered: Mutex<Covered>,
 }
@@ -53,6 +55,7 @@ impl Mounted {
     Self {
       parts,
       identity: None,
+      exec: false,
       fs,
       covered: Mutex::new(Covered::default()),
     }
@@ -198,6 +201,30 @@ impl Vfs {
       .ok_or_else(|| SysError::invalid(format!("{path} isn't mounted here")))?;
     mount.identity = Some(identity);
     Ok(())
+  }
+
+  /// Lets processes exec files from the mount at `path`; every mount is
+  /// `noexec` until then. Fails with `EINVAL` if nothing is mounted there.
+  pub fn allow_exec(&mut self, path: &str) -> SysResult<()> {
+    check_path_length(path.len())?;
+    let parts = split(path);
+    if !path.starts_with('/') || parts.iter().any(|part| part == "..") {
+      return Err(SysError::invalid(format!(
+        "{path}: mount paths must be absolute and normal"
+      )));
+    }
+    let mount = self
+      .mounts
+      .iter_mut()
+      .find(|mount| mount.parts == parts)
+      .ok_or_else(|| SysError::invalid(format!("{path} isn't mounted here")))?;
+    mount.exec = true;
+    Ok(())
+  }
+
+  /// Whether processes may exec the file at `loc`.
+  pub fn executable(&self, loc: Loc) -> bool {
+    self.mounts[loc.mount].exec
   }
 
   pub(crate) fn recovery(&self, path: &str) -> Option<MountRecovery> {

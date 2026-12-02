@@ -40,7 +40,7 @@ fn install(sandbox: &Sandbox, path: &str, data: &[u8], mode: u32) {
 /// `/guest`, both executable, built as `configure` says.
 fn sandbox(configure: impl FnOnce(Builder) -> Builder) -> (Sandbox, Counting) {
   let launches = Counting::default();
-  let sandbox = configure(Sandbox::builder().launcher(launches.clone()))
+  let sandbox = configure(Sandbox::builder().exec("/").launcher(launches.clone()))
     .build()
     .expect("sandbox");
   install(&sandbox, "/host", HOST, 0o755);
@@ -120,6 +120,7 @@ fn trust_granted_after_the_build_lasts_with_the_log() {
   let launches = Counting::default();
   let build = || {
     Sandbox::builder()
+      .exec("/")
       .root(root.open())
       .manifests(log.clone())
       .launcher(launches.clone())

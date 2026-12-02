@@ -275,6 +275,7 @@ impl Wake for CaptureOnExit {
 fn with_child() -> (Sandbox, HeldChild, Pid) {
   let launcher = HeldChild::default();
   let sandbox = Sandbox::builder()
+    .exec("/")
     .launcher(launcher.clone())
     .allow_guest_wasm()
     .build()

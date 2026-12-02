@@ -239,11 +239,13 @@ fn abandoned_programs_close_locking_descriptors_without_unlocking_children() {
   let fs = Arc::new(Memory::transient());
   let child = HeldChild::default();
   let first = Sandbox::builder()
+    .exec("/")
     .mount_shared("/data", fs.clone())
     .launcher(child.clone())
     .build()
     .unwrap();
   let second = Sandbox::builder()
+    .exec("/")
     .mount_shared("/data", fs)
     .build()
     .unwrap();

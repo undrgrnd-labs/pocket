@@ -50,6 +50,7 @@ impl Launcher for Guests {
 
 fn sandbox(guests: &Guests) -> Sandbox {
   Sandbox::builder()
+    .exec("/")
     .launcher(guests.clone())
     .build()
     .expect("sandbox")

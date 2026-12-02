@@ -545,6 +545,7 @@ fn spawn(sandbox: &Sandbox, name: &str) -> SysResult<Pid> {
 fn a_sandbox_refuses_children_past_its_process_limit() {
   let guests = Guests::default();
   let sandbox = Sandbox::builder()
+    .exec("/")
     .launcher(guests.clone())
     .limits(Limits {
       // The root and two children.
@@ -841,6 +842,7 @@ fn a_child_that_exits_with_a_call_in_flight_does_not_keep_the_sandbox() {
   let fs: Arc<dyn pocket_vfs::Txn> = Arc::new(pocket_vfs::Memory::new());
   let mount = Arc::downgrade(&fs);
   let sandbox = Sandbox::builder()
+    .exec("/")
     .mount_shared("/data", fs)
     .launcher(ExitsReading)
     .build()

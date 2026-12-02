@@ -40,7 +40,6 @@ const LARGE: usize = 128 << 10;
 
 /// How big the block at `pointer`, which was asked for `requested` bytes,
 /// really is.
-#[cfg_attr(target_os = "linux", allow(unused_variables))]
 fn block(pointer: *mut u8, requested: usize) -> isize {
   #[cfg(target_os = "macos")]
   // SAFETY: `pointer` is a live block from the system allocator, and
@@ -54,8 +53,28 @@ fn block(pointer: *mut u8, requested: usize) -> isize {
   };
   #[cfg(target_os = "linux")]
   // SAFETY: `pointer` is a live block from the system allocator.
-  let size = unsafe { malloc_usable_size(pointer.cast()) };
+  let size = glibc(unsafe { malloc_usable_size(pointer.cast()) }, requested);
   size.cast_signed()
+}
+
+/// glibc's smallest chunk. A chunk it reuses, or grows or shrinks in
+/// place, keeps any remainder smaller than this rather than splitting it
+/// off, so a block can be up to 16 bytes bigger than the request needs,
+/// depending on what was freed before rather than on the request.
+#[cfg(target_os = "linux")]
+const MINSIZE: usize = 32;
+
+/// What glibc's block of `usable` bytes, asked for `requested`, counts as:
+/// what a fresh chunk for the request gives, unless the block is bigger
+/// by a whole chunk or more, which glibc would have split off.
+#[cfg(target_os = "linux")]
+fn glibc(usable: usize, requested: usize) -> usize {
+  let fresh = (requested + 8).next_multiple_of(16).max(MINSIZE) - 8;
+  if usable >= fresh && usable - fresh < MINSIZE {
+    fresh
+  } else {
+    usable
+  }
 }
 
 thread_local! {

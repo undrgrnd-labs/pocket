@@ -4,6 +4,7 @@
 //! under it.
 
 use pocket_abi::{AttrTarget, DirEntry, Errno, Kind, Reply, Request};
+use pocket_contracts::VmBytes;
 use pocket_sandbox::Sandbox;
 use pocket_vfs::{FileSystem, HostDir, Memory};
 
@@ -14,7 +15,9 @@ fn marked() -> Memory {
     .create(fs.root(), "key", Kind::File, 0o644, true)
     .wait()
     .expect("key");
-  fs.write(key, 0, b"mount".to_vec()).wait().expect("write");
+  fs.write(key, 0, VmBytes::unbudgeted(b"mount".to_vec()))
+    .wait()
+    .expect("write");
   fs
 }
 

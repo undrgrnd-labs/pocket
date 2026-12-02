@@ -16,12 +16,14 @@ use crate::{Budget, Charge};
 
 /// The bytes a value's own heap allocations take, measured from what they
 /// hold room for (a `String`'s or a `Vec`'s capacity, not its length), and
-/// counting each element's allocations in turn. The value's inline size,
-/// `size_of`, isn't included: whatever holds the value counts that.
+/// counting each element's allocations in turn. Each allocation counts as
+/// [`allocated`] says the allocator rounds it, so many small ones aren't
+/// undercounted. The value's inline size, `size_of`, isn't included:
+/// whatever holds the value counts that.
 ///
-/// A `serde_json` object is a `BTreeMap`, whose nodes aren't visible from
-/// outside, so it counts each entry at half again its key's and value's
-/// inline size, for the room a node keeps spare.
+/// A `BTreeMap`, which a `serde_json` object is, keeps its entries in nodes
+/// that aren't visible from outside, so it counts the most nodes its
+/// entries could take: see [`map_nodes`].
 pub trait HeapSize {
   fn heap_size(&self) -> usize;
 }
@@ -48,6 +50,52 @@ pub type VmBytes = VmBuffer<Vec<u8>>;
 
 fn measure<T: HeapSize>(value: &T) -> usize {
   size_of::<T>().saturating_add(value.heap_size())
+}
+
+/// What an allocation of `requested` bytes takes from the allocator, at
+/// least: the size rounded up to a size class, with room for a header. It
+/// errs high for the allocators pocket runs on. Up to 32 KiB, classes come
+/// four to each power of two, at least 16 bytes apart, with an 8-byte
+/// header, and none smaller than 32 bytes, which covers both the macOS
+/// allocator's classes and glibc's 16-byte steps. Past that, sizes are
+/// rounded to 16 KiB with 64 bytes of header, which covers the macOS
+/// allocator's 16 KiB steps and glibc's mapped chunks of 4 KiB pages.
+pub fn allocated(requested: usize) -> usize {
+  const SMALL: usize = 32 << 10;
+  const PAGE: usize = 16 << 10;
+  if requested == 0 {
+    return 0;
+  }
+  if requested <= SMALL {
+    let size = requested + 8;
+    let step = (size.next_power_of_two() / 8).max(16);
+    return size.div_ceil(step).saturating_mul(step).max(32);
+  }
+  requested
+    .saturating_add(64)
+    .div_ceil(PAGE)
+    .saturating_mul(PAGE)
+}
+
+/// What the nodes of a `BTreeMap` from `K` to `V` with `entries` entries
+/// take, at most. Every node but the root holds at least 5 of the 11 entries
+/// a node has room for, so there are at most `(entries - 1) / 5 + 1` nodes,
+/// and each is counted at the size of an internal node, which adds 12 edges
+/// to a leaf's parent link, two counts and arrays of keys and values.
+pub fn map_nodes<K, V>(entries: usize) -> usize {
+  const CAPACITY: usize = 11;
+  if entries == 0 {
+    return 0;
+  }
+  let leaf = (size_of::<usize>() + 4 + CAPACITY * (size_of::<K>() + size_of::<V>()))
+    .next_multiple_of(
+      align_of::<K>()
+        .max(align_of::<V>())
+        .max(align_of::<usize>()),
+    );
+  let node = leaf + (CAPACITY + 1) * size_of::<usize>();
+  let nodes = (entries - 1) / 5 + 1;
+  nodes.saturating_mul(allocated(node))
 }
 
 impl<T: HeapSize> VmBuffer<T> {
@@ -115,10 +163,73 @@ impl<T: HeapSize> VmBuffer<T> {
     Self::kept(budget, self.value)
   }
 
-  /// The value, which the budget no longer counts: for handing it on to
-  /// what holds it under a budget of its own, or to the guest.
-  pub fn into_inner(self) -> T {
+  /// Moves the charge to `budget`: it takes the bytes there first, and only
+  /// then gives them back where they were, so the bytes are never
+  /// uncounted. Refused with `EAGAIN` if `budget` has no room, which leaves
+  /// this as it was.
+  pub fn recharge(&mut self, budget: &Budget) -> SysResult<()> {
+    let charge = budget.take(self.charge.size())?;
+    self.charge = charge;
+    Ok(())
+  }
+
+  /// Takes a part out of the value with `take`, and the part's share of the
+  /// charge with it: the part is charged what it measures, and this keeps
+  /// what's left. Nothing is taken from the budget anew, so this can't be
+  /// refused; if the two together measure more than this held, the
+  /// difference is counted whatever the limit, since the bytes are here.
+  pub fn split_off<U: HeapSize>(
+    &mut self,
+    take: impl FnOnce(&mut T) -> U,
+  ) -> VmBuffer<U> {
+    let part = take(&mut self.value);
+    let size = measure(&part);
+    let charge = self.charge.split(size);
+    self.charge.set(measure(&self.value));
+    VmBuffer::reserved(charge, part)
+  }
+
+  /// Puts `other` into this value with `merge`, and its charge with it:
+  /// this is charged what it measures afterwards, whatever the limit, before
+  /// `other`'s charge is given back, so the bytes are never uncounted.
+  pub fn absorb<U: HeapSize>(
+    &mut self,
+    other: VmBuffer<U>,
+    merge: impl FnOnce(&mut T, U),
+  ) {
+    let VmBuffer { value, charge } = other;
+    self.update(|own| merge(own, value));
+    drop(charge);
+  }
+
+  /// The value, which its budget no longer counts once this returns.
+  ///
+  /// Every value a guest or the network gave the host stays charged for as
+  /// long as the host holds it, so this is for the few places the bytes
+  /// leave the host's keeping, or go on under a count of their own. Each
+  /// use says which, where it's called.
+  pub fn uncharged(self) -> T {
     self.value
+  }
+
+  /// The value, without its charge, inside this crate.
+  #[cfg(test)]
+  pub(crate) fn into_inner(self) -> T {
+    self.value
+  }
+
+  /// Charges `more` bytes first, or refuses with `EAGAIN` and changes
+  /// nothing, then makes the change with `change` and charges what the
+  /// value takes after it, whatever the limit. For a change that allocates
+  /// about `more` bytes, which would otherwise be held before they were
+  /// charged.
+  pub fn grow_with<R>(
+    &mut self,
+    more: usize,
+    change: impl FnOnce(&mut T) -> R,
+  ) -> SysResult<R> {
+    self.charge.grow(more)?;
+    Ok(self.update(change))
   }
 
   /// Appends `bytes` to the bytes `select` picks out of the value,
@@ -133,7 +244,7 @@ impl<T: HeapSize> VmBuffer<T> {
     let needed = target.len().saturating_add(bytes.len());
     if needed > target.capacity() {
       let capacity = needed.max(target.capacity().saturating_mul(2));
-      let more = capacity - target.capacity();
+      let more = allocated(capacity).saturating_sub(allocated(target.capacity()));
       self.charge.grow(more)?;
       let target = select(&mut self.value);
       if let Err(error) = target.try_reserve_exact(capacity - target.len()) {
@@ -144,6 +255,14 @@ impl<T: HeapSize> VmBuffer<T> {
     select(&mut self.value).extend_from_slice(bytes);
     self.charge.set(measure(&self.value));
     Ok(())
+  }
+}
+
+impl<T: HeapSize> VmBuffer<Option<T>> {
+  /// The value inside, with this charge, or `None`.
+  pub fn transpose(self) -> Option<VmBuffer<T>> {
+    let Self { value, charge } = self;
+    value.map(|value| VmBuffer::reserved(charge, value))
   }
 }
 
@@ -216,7 +335,7 @@ no_heap!(
 
 impl HeapSize for String {
   fn heap_size(&self) -> usize {
-    self.capacity()
+    allocated(self.capacity())
   }
 }
 
@@ -230,7 +349,7 @@ impl HeapSize for Cow<'_, str> {
   fn heap_size(&self) -> usize {
     match self {
       Cow::Borrowed(_) => 0,
-      Cow::Owned(text) => text.capacity(),
+      Cow::Owned(text) => allocated(text.capacity()),
     }
   }
 }
@@ -238,7 +357,7 @@ impl HeapSize for Cow<'_, str> {
 impl<T: HeapSize> HeapSize for Vec<T> {
   fn heap_size(&self) -> usize {
     self.iter().map(HeapSize::heap_size).fold(
-      self.capacity().saturating_mul(size_of::<T>()),
+      allocated(self.capacity().saturating_mul(size_of::<T>())),
       usize::saturating_add,
     )
   }
@@ -261,7 +380,7 @@ impl<T: HeapSize> HeapSize for Option<T> {
 
 impl<T: HeapSize> HeapSize for Box<T> {
   fn heap_size(&self) -> usize {
-    size_of::<T>().saturating_add((**self).heap_size())
+    allocated(size_of::<T>()).saturating_add((**self).heap_size())
   }
 }
 
@@ -282,22 +401,17 @@ impl<T: HeapSize, E: HeapSize> HeapSize for Result<T, E> {
 
 impl<K: HeapSize, V: HeapSize> HeapSize for BTreeMap<K, V> {
   fn heap_size(&self) -> usize {
-    map_entries::<K, V>(self.len()).saturating_add(
-      self
-        .iter()
-        .map(|(key, value)| key.heap_size() + value.heap_size())
-        .sum(),
-    )
+    self
+      .iter()
+      .map(|(key, value)| key.heap_size().saturating_add(value.heap_size()))
+      .fold(map_nodes::<K, V>(self.len()), usize::saturating_add)
   }
 }
 
-/// What `entries` entries of a `BTreeMap` from `K` to `V` take in its
-/// nodes, with the half again a node keeps spare.
-fn map_entries<K, V>(entries: usize) -> usize {
-  entries
-    .saturating_mul(size_of::<K>() + size_of::<V>())
-    .saturating_mul(3)
-    / 2
+impl HeapSize for pocket_abi::Json {
+  fn heap_size(&self) -> usize {
+    allocated(self.len())
+  }
 }
 
 impl HeapSize for Value {
@@ -309,17 +423,17 @@ impl HeapSize for Value {
     while let Some(value) = stack.pop() {
       bytes = bytes.saturating_add(match value {
         Value::Null | Value::Bool(_) | Value::Number(_) => 0,
-        Value::String(text) => text.capacity(),
+        Value::String(text) => allocated(text.capacity()),
         Value::Array(items) => {
           stack.extend(items);
-          items.capacity().saturating_mul(size_of::<Value>())
+          allocated(items.capacity().saturating_mul(size_of::<Value>()))
         }
         Value::Object(map) => {
           stack.extend(map.values());
-          map.keys().map(String::capacity).fold(
-            map_entries::<String, Value>(map.len()),
-            usize::saturating_add,
-          )
+          map
+            .keys()
+            .map(HeapSize::heap_size)
+            .fold(map_nodes::<String, Value>(map.len()), usize::saturating_add)
         }
       });
     }
@@ -329,12 +443,43 @@ impl HeapSize for Value {
 
 impl HeapSize for SysError {
   fn heap_size(&self) -> usize {
-    self.message.capacity().saturating_add(
-      self
-        .transaction
-        .as_ref()
-        .map_or(0, |outcome| size_of_val(&**outcome)),
-    )
+    self.message.heap_size() + self.transaction.heap_size()
+  }
+}
+
+impl HeapSize for pocket_abi::TransactionOutcome {
+  fn heap_size(&self) -> usize {
+    match self {
+      Self::Uncertain {
+        context, recovery, ..
+      }
+      | Self::Linked {
+        context, recovery, ..
+      }
+      | Self::Committed {
+        context, recovery, ..
+      } => context.heap_size() + recovery.heap_size(),
+    }
+  }
+}
+
+impl HeapSize for pocket_abi::RecoveryIssue {
+  fn heap_size(&self) -> usize {
+    self.action.heap_size() + self.error.heap_size()
+  }
+}
+
+impl HeapSize for pocket_abi::RecoveryAction {
+  fn heap_size(&self) -> usize {
+    match self {
+      Self::AdoptMount { path } | Self::CheckoutMount { path } => path.heap_size(),
+      Self::MarkChildOutbox { context, .. } => context.heap_size(),
+      Self::ReopenStore
+      | Self::SyncGeneration
+      | Self::ProtectBase
+      | Self::Checkout
+      | Self::Flush => 0,
+    }
   }
 }
 
@@ -513,7 +658,8 @@ mod tests {
     let mut bytes = Vec::with_capacity(1000);
     bytes.push(1_u8);
     let buffer = VmBuffer::new(&budget, bytes).unwrap();
-    assert_eq!(budget.used(), size_of::<Vec<u8>>() + 1000);
+    assert_eq!(budget.used(), size_of::<Vec<u8>>() + allocated(1000));
+    assert!(allocated(1000) >= 1000);
     assert_eq!(buffer.size(), budget.used());
     drop(buffer);
     assert_eq!(budget.used(), 0);
@@ -545,7 +691,10 @@ mod tests {
     let mut bytes = VmBuffer::empty(&budget);
     bytes.extend_from_slice(&[0; 400]).unwrap();
     assert!(bytes.capacity() >= 400);
-    assert_eq!(bytes.size(), size_of::<Vec<u8>>() + bytes.capacity());
+    assert_eq!(
+      bytes.size(),
+      size_of::<Vec<u8>>() + allocated(bytes.capacity())
+    );
     let error = bytes.extend_from_slice(&[0; 600]).unwrap_err();
     assert_eq!(error.errno, Errno::Eagain);
     assert_eq!(bytes.len(), 400, "nothing is added");
@@ -564,6 +713,46 @@ mod tests {
     assert_eq!(second.used(), moved.size());
     assert_eq!(moved.into_inner().as_deref(), Some("text"));
     assert_eq!(second.used(), 0);
+  }
+
+  #[test]
+  fn allocations_are_rounded_up_to_a_size_class_with_room_for_a_header() {
+    assert_eq!(allocated(0), 0);
+    assert_eq!(allocated(1), 32);
+    assert_eq!(allocated(513), 640);
+    assert_eq!(allocated(32 << 10), 40 << 10);
+    assert_eq!(allocated((32 << 10) + 1), 48 << 10);
+    assert_eq!(allocated(1 << 20), (1 << 20) + (16 << 10));
+    for requested in 1..100_000 {
+      assert!(allocated(requested) >= requested + 8);
+    }
+  }
+
+  #[test]
+  fn a_part_split_off_takes_its_share_of_the_charge_with_it() {
+    let budget = Budget::new("process", 1 << 20);
+    let mut pair = VmBuffer::new(&budget, (vec![0_u8; 1000], "x".repeat(100))).unwrap();
+    let bytes = pair.split_off(|pair| std::mem::take(&mut pair.0));
+    assert_eq!(bytes.size(), size_of::<Vec<u8>>() + allocated(1000));
+    assert_eq!(pair.size(), size_of::<(Vec<u8>, String)>() + allocated(100));
+    assert_eq!(budget.used(), pair.size() + bytes.size());
+    drop(pair);
+    assert_eq!(budget.used(), bytes.size());
+  }
+
+  #[test]
+  fn a_recharge_takes_the_new_budget_before_giving_back_the_old() {
+    let first = Budget::new("first", 1 << 20);
+    let second = Budget::new("second", 100);
+    let _full = second.take(100).unwrap();
+    let mut bytes = VmBuffer::new(&first, vec![0_u8; 500]).unwrap();
+    let error = bytes.recharge(&second).unwrap_err();
+    assert_eq!(error.errno, Errno::Eagain);
+    assert!(bytes.charged_to(&first));
+    let third = Budget::new("third", 1 << 20);
+    bytes.recharge(&third).unwrap();
+    assert_eq!(first.used(), 0);
+    assert_eq!(third.used(), bytes.size());
   }
 
   #[test]

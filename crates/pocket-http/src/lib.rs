@@ -53,9 +53,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use pocket_abi::{Errno, SysError, SysResult};
 use pocket_contracts::{Budget, Op};
-use pocket_contracts::{FetchRequest, FetchResponse, Network, VmBuffer, method_effect};
+use pocket_contracts::{
+  FetchRequest, FetchResponse, HeapSize, Network, VmBuffer, allocated, method_effect,
+};
 use reqwest::{Method, Url};
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::Semaphore;
@@ -520,7 +523,8 @@ impl Builder {
     self
   }
 
-  /// A larger response body fails with `EFBIG`. Defaults to 32 MiB.
+  /// A larger response, its headers' names and values and its body
+  /// together, fails with `EFBIG`. Defaults to 32 MiB.
   pub fn max_response_bytes(mut self, bytes: usize) -> Self {
     self.max_response_bytes = bytes;
     self
@@ -732,25 +736,59 @@ impl<T> Drop for AbortOnDrop<T> {
 /// The bookkeeping for one request that got past the checks: counted in
 /// flight from the start, and finished exactly once, by [`finish`](Self::finish)
 /// or, if the task is aborted first, by drop, which reports `ECANCELED`.
+///
+/// The request's body is taken out while it's in flight, still charged, and
+/// shared by every attempt rather than copied for each; it goes back into
+/// the request before the observers see it.
 struct Flight {
   layer: Arc<Layer>,
   request: VmBuffer<FetchRequest>,
+  body: Option<VmBuffer<Shared>>,
   began: Instant,
   attempts: u32,
   finished: bool,
 }
 
+/// A request body every attempt sends without copying it: each takes a
+/// reference to the one allocation, which is charged for its capacity and
+/// for the count `Bytes` keeps beside it once it's shared.
+struct Shared {
+  bytes: Bytes,
+  capacity: usize,
+}
+
+impl HeapSize for Shared {
+  fn heap_size(&self) -> usize {
+    allocated(self.capacity) + allocated(3 * size_of::<usize>())
+  }
+}
+
 impl Flight {
-  fn begin(layer: Arc<Layer>, request: VmBuffer<FetchRequest>) -> Self {
+  fn begin(layer: Arc<Layer>, mut request: VmBuffer<FetchRequest>) -> Self {
     layer.add(|c| &c.requests, 1);
     layer.add(|c| &c.in_flight, 1);
+    let body = request
+      .split_off(|request| std::mem::take(&mut request.body))
+      .map(|body| Shared {
+        capacity: body.capacity(),
+        bytes: Bytes::from(body),
+      });
     Self {
       layer,
       request,
+      body: Some(body),
       began: Instant::now(),
       attempts: 0,
       finished: false,
     }
+  }
+
+  /// The body every attempt sends.
+  fn body(&self) -> Bytes {
+    self
+      .body
+      .as_ref()
+      .map_or_else(Bytes::new, |body| body.bytes.clone())
   }
 
   /// Counts the outcome, tells the observers and hands the outcome back.
@@ -759,6 +797,13 @@ impl Flight {
     outcome: SysResult<VmBuffer<FetchResponse>>,
   ) -> SysResult<VmBuffer<FetchResponse>> {
     self.finished = true;
+    if let Some(body) = self.body.take() {
+      // The attempts' references are gone, so this takes the allocation
+      // back without copying it.
+      self.request.absorb(body, |request, body| {
+        request.body = Vec::from(body.bytes);
+      });
+    }
     let layer = &self.layer;
     let latency = self.began.elapsed();
     layer.add(
@@ -814,7 +859,8 @@ impl Network for Http {
   /// - `ETIMEDOUT`: an attempt ran past [`Builder::timeout`];
   /// - `ECONNRESET`: the connection dropped, or the body failed to arrive or
   ///   decode, after the request was sent;
-  /// - `EFBIG`: the response body is over [`Builder::max_response_bytes`];
+  /// - `EFBIG`: the response's headers and body are over
+  ///   [`Builder::max_response_bytes`];
   /// - `EIO`: anything else, including a failed TLS handshake or an invalid
   ///   certificate; the message carries the cause.
   ///
@@ -839,10 +885,11 @@ impl Network for Http {
     };
     let mut flight = Flight::begin(layer, request);
     let mut task = AbortOnDrop(inner.handle.clone().spawn(async move {
+      let body = flight.body();
       let outcome = inner
         .exchange(
           &flight.layer,
-          &flight.request,
+          (&flight.request, body),
           &mut flight.attempts,
           target,
           &budget,
@@ -902,7 +949,7 @@ impl Inner {
   async fn exchange(
     &self,
     layer: &Layer,
-    request: &FetchRequest,
+    (request, body): (&FetchRequest, Bytes),
     attempts: &mut u32,
     target: Target,
     budget: &Budget,
@@ -923,9 +970,14 @@ impl Inner {
     let mut delay = self.backoff;
     loop {
       *attempts += 1;
-      layer.add(|c| &c.bytes_sent, request.body.len() as u64);
+      layer.add(|c| &c.bytes_sent, body.len() as u64);
       let result = self
-        .attempt(request, &target.url, target.method.clone(), budget)
+        .attempt(
+          (request, body.clone()),
+          &target.url,
+          target.method.clone(),
+          budget,
+        )
         .await;
       let retry = *attempts <= self.retries
         && match &result {
@@ -957,10 +1009,64 @@ impl Inner {
     }
   }
 
+  /// The response's status and headers, read into a buffer charged to
+  /// `budget`, and how many bytes of the response's cap the headers take.
+  /// They're charged before they're copied out of the response.
+  fn headers(
+    &self,
+    response: &reqwest::Response,
+    budget: &Budget,
+    over: &impl Fn(SysError) -> SysError,
+    too_big: &impl Fn() -> SysError,
+  ) -> SysResult<(VmBuffer<FetchResponse>, usize)> {
+    let header_bytes: usize = response
+      .headers()
+      .iter()
+      .map(|(name, value)| name.as_str().len() + value.len())
+      .sum();
+    if header_bytes > self.max_response_bytes {
+      return Err(too_big());
+    }
+    let header_room = allocated(response.headers().len() * size_of::<(String, String)>())
+      + response
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+          // A value that isn't UTF-8 can grow by two bytes for each byte
+          // replaced.
+          allocated(name.as_str().len()) + allocated(value.len() * 3)
+        })
+        .sum::<usize>();
+    let mut read = VmBuffer::new(
+      budget,
+      FetchResponse {
+        status: response.status().as_u16(),
+        headers: Vec::new(),
+        body: Vec::new(),
+      },
+    )
+    .map_err(over)?;
+    read
+      .grow_with(header_room, |read| {
+        read.headers = response
+          .headers()
+          .iter()
+          .map(|(name, value)| {
+            (
+              name.as_str().to_owned(),
+              String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
+          })
+          .collect();
+      })
+      .map_err(over)?;
+    Ok((read, header_bytes))
+  }
+
   /// Sends once. Returns the response and any `Retry-After` it carried.
   async fn attempt(
     &self,
-    request: &FetchRequest,
+    (request, body): (&FetchRequest, Bytes),
     url: &Url,
     method: Method,
     budget: &Budget,
@@ -994,51 +1100,35 @@ impl Inner {
       }
     }
     let mut response = builder
-      .body(request.body.clone())
+      .body(body)
       .send()
       .await
       .map_err(|error| transport(url, &error))?;
-    let status = response.status().as_u16();
     // What this attempt reads is held in a buffer charged to the process's
     // budget, which goes back as the response, so the bytes stay counted
     // until the sandbox takes them as the reply.
     let over =
       |error: SysError| SysError::new(error.errno, format!("{url}: {}", error.message));
-    let headers: Vec<(String, String)> = response
-      .headers()
-      .iter()
-      .map(|(name, value)| {
-        (
-          name.as_str().to_owned(),
-          String::from_utf8_lossy(value.as_bytes()).into_owned(),
-        )
-      })
-      .collect();
+    let too_big = || {
+      SysError::new(
+        Errno::Efbig,
+        format!("{url}: response is over {} bytes", self.max_response_bytes),
+      )
+    };
     let retry_after = response
       .headers()
       .get(reqwest::header::RETRY_AFTER)
       .and_then(|value| value.to_str().ok())
       .and_then(|value| value.trim().parse::<u64>().ok())
       .map(Duration::from_secs);
-    let mut read = VmBuffer::new(
-      budget,
-      FetchResponse {
-        status,
-        headers,
-        body: Vec::new(),
-      },
-    )
-    .map_err(over)?;
+    let (mut read, header_bytes) = self.headers(&response, budget, &over, &too_big)?;
     while let Some(chunk) = response
       .chunk()
       .await
       .map_err(|error| transport(url, &error))?
     {
-      if read.body.len() + chunk.len() > self.max_response_bytes {
-        return Err(SysError::new(
-          Errno::Efbig,
-          format!("{url}: response is over {} bytes", self.max_response_bytes),
-        ));
+      if header_bytes + read.body.len() + chunk.len() > self.max_response_bytes {
+        return Err(too_big());
       }
       read
         .extend_within(|response| &mut response.body, &chunk)

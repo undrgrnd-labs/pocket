@@ -29,7 +29,7 @@ impl Network for Recorder {
       .requests
       .lock()
       .expect("lock")
-      .push(request.into_inner());
+      .push(request.uncharged());
     Op::ok(FetchResponse::unbudgeted(
       200,
       vec![
@@ -70,9 +70,10 @@ impl Host for Tools {
     &self,
     _caller: &Caller,
     name: &str,
-    arguments: Value,
+    arguments: VmBuffer<pocket_abi::Json>,
     effect: Effect,
   ) -> Op<Value> {
+    let arguments = arguments.to_value().expect("arguments are JSON");
     Op::ok(
       json!({ "tool": name, "arguments": arguments, "staged": effect == Effect::Staged }),
     )
@@ -93,7 +94,7 @@ fn fetch(method: &str, effect: Option<Effect>) -> Request {
 fn call(name: &str, effect: Option<Effect>) -> Request {
   Request::Call {
     name: name.to_owned(),
-    arguments: json!({ "title": "flaky test" }),
+    arguments: json!({ "title": "flaky test" }).into(),
     effect,
   }
 }
@@ -208,7 +209,9 @@ fn staged_host_calls_land_in_the_outbox() {
     .request(call("tickets.create", Some(Effect::Staged)))
     .expect("staged")
     .json()
-    .expect("json");
+    .expect("json")
+    .to_value()
+    .expect("JSON");
   assert_eq!(receipt["staged"], true);
 
   let outbox = sandbox.outbox();

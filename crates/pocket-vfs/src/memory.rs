@@ -20,6 +20,7 @@ use pocket_abi::{
   Conflicts, DirEntry, Errno, Kind, Metadata, MountCaps, OWNER, RemoveKind, RenameMode,
   SysError, SysResult, TimeSet, Timestamp, lock, mode,
 };
+use pocket_contracts::{VmBuffer, VmBytes};
 
 use serde::{Deserialize, Serialize};
 
@@ -337,6 +338,26 @@ struct Node {
 }
 
 impl Node {
+  /// A copy of this node's attributes, with no contents, entries or place
+  /// in the tree.
+  fn attributes(&self) -> Self {
+    Self {
+      metadata_charge: None,
+      kind: self.kind,
+      mode: self.mode,
+      nlink: self.nlink,
+      data: Data::default(),
+      entries: BTreeMap::new(),
+      target: self.target.clone(),
+      parent: None,
+      modified: self.modified,
+      changed: self.changed,
+      accessed: self.accessed,
+      revision: self.revision,
+      addressed: self.addressed,
+    }
+  }
+
   fn metadata_bytes(&self) -> u64 {
     NODE_BYTES
       + self.target.len() as u64
@@ -1337,6 +1358,8 @@ impl MemoryStore {
     Ok(match (&node.data, node.kind) {
       (_, kind) if kind != Kind::File => None,
       (Data::Stored { id, .. }, _) => Some(id.clone()),
+      // An empty file reads back empty without an object.
+      (Data::Bytes(bytes), _) if bytes.is_empty() => None,
       (Data::Bytes(_), _) if let Some(data) = self.known(node) => Some(data),
       (Data::Bytes(bytes), _) => {
         let data = objects.put(bytes.as_ref().clone()).wait()?;
@@ -2114,12 +2137,24 @@ impl Work {
   /// Drops one link to `id`, or every link to a directory. A node whose
   /// last link this drops, and whose attributes this tree set, has them
   /// logged first: the other side may have linked it elsewhere, and a
-  /// replay sets them there.
+  /// replay sets them there. Its contents are logged only if a replay could
+  /// need them (see [`Log::keeps_contents`]), and the log counts them then;
+  /// otherwise the log holds a copy of the node without them, so a file
+  /// this tree made and removed keeps no bytes alive, and a stage writes
+  /// none of it.
   fn release(&mut self, id: NodeId, now: Timestamp) -> SysResult<()> {
-    let touched = self.log.touched(id);
+    let mut touched = self.log.touched(id);
+    if !self.log.keeps_contents(id) {
+      touched.data = false;
+    }
     if touched != Touched::default() {
       let node = self.node(id)?;
       if node.kind == Kind::Directory || node.nlink <= 1 {
+        let node = if touched.data {
+          node
+        } else {
+          Arc::new(node.attributes())
+        };
         self.log.push(Step::Set { id, touched, node });
       }
     }
@@ -2864,7 +2899,9 @@ impl FileSystem for Memory {
     })
   }
 
-  fn write(&self, id: NodeId, offset: u64, data: Vec<u8>) -> Op<u64> {
+  // The bytes are copied into the file, which the dirty budget counts, and
+  // `data`'s charge is given back as it drops.
+  fn write(&self, id: NodeId, offset: u64, data: VmBytes) -> Op<u64> {
     let node = id;
     let objects = self.objects();
     self.with(|work| {
@@ -2891,7 +2928,7 @@ impl FileSystem for Memory {
     })
   }
 
-  fn append(&self, id: NodeId, data: Vec<u8>) -> Op<u64> {
+  fn append(&self, id: NodeId, data: VmBytes) -> Op<u64> {
     let node = id;
     let objects = self.objects();
     self.with(|work| {
@@ -3023,7 +3060,7 @@ impl FileSystem for Memory {
     &self,
     _node: NodeId,
     name: &str,
-    value: Option<&serde_json::Value>,
+    value: Option<&pocket_abi::Json>,
   ) -> SysResult<pocket_abi::Effect> {
     if name != ADDRESSED {
       return Err(SysError::unsupported(format!("the control {name:?}")));
@@ -3046,15 +3083,15 @@ impl FileSystem for Memory {
     &self,
     node: NodeId,
     name: &str,
-    value: Option<serde_json::Value>,
+    value: Option<VmBuffer<pocket_abi::Json>>,
   ) -> Op<serde_json::Value> {
     if name != ADDRESSED {
       return Op::err(SysError::unsupported(format!("the control {name:?}")));
     }
     self.with(|work| {
-      match value {
+      match value.as_deref().map(|value| value.parse::<bool>().ok()) {
         None => {}
-        Some(serde_json::Value::Bool(true)) => {
+        Some(Some(true)) => {
           if work.node(node)?.kind != Kind::Directory {
             return Err(SysError::not_directory(node));
           }

@@ -125,7 +125,7 @@ impl Host for Poster {
     &self,
     _caller: &Caller,
     _name: &str,
-    _arguments: Value,
+    _arguments: pocket_contracts::VmBuffer<pocket_abi::Json>,
     _effect: Effect,
   ) -> Op<Value> {
     let n = self.calls.fetch_add(1, Ordering::SeqCst);
@@ -139,7 +139,7 @@ impl Host for Poster {
 fn message() -> Request {
   Request::Call {
     name: "msg.post".into(),
-    arguments: json!({ "text": "hi" }),
+    arguments: json!({ "text": "hi" }).into(),
     effect: None,
   }
 }
@@ -206,7 +206,7 @@ fn a_staged_call_released_before_a_draft_is_staged_once() {
   drop(first);
 
   let (second, result) = swap_in_and_take(&store, &manifests, &poster, &draft);
-  assert_eq!(result.unwrap(), Reply::Json(json!({ "receipt": 0 })));
+  assert_eq!(result.unwrap(), Reply::Json(json!({ "receipt": 0 }).into()));
   assert_eq!(second.outbox().len(), 1, "one call, one outbox entry");
   assert_eq!(poster.calls.load(Ordering::SeqCst), 1);
 }
@@ -237,7 +237,7 @@ fn a_staged_call_issued_again_and_answered_before_a_second_draft_is_staged_once(
   drop(second);
 
   let (third, result) = swap_in_and_take(&store, &manifests, &poster, &again);
-  assert_eq!(result.unwrap(), Reply::Json(json!({ "receipt": 1 })));
+  assert_eq!(result.unwrap(), Reply::Json(json!({ "receipt": 1 }).into()));
   assert_eq!(third.outbox().len(), 1, "one call, one outbox entry");
   assert_eq!(poster.calls.load(Ordering::SeqCst), 2);
 }

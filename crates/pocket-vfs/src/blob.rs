@@ -7,10 +7,11 @@ use pocket_abi::{
   MountFeatures, OWNER, RemoveKind, RenameMode, SysError, SysResult, TimeSet, Timestamp,
   Writes, lock, mode,
 };
+use pocket_contracts::VmBytes;
 
 use crate::Op;
 use crate::budget::{MemoryBudget, MemoryReservation};
-use crate::fs::{Attr, FileSystem, NodeId, Page, span, stale};
+use crate::fs::{Attr, FileSystem, NodeId, Page, Replaced, span, stale};
 use crate::txn::Txn;
 
 /// A flat key-value object store that [`BlobFs`] maps a tree onto.
@@ -1157,7 +1158,9 @@ impl FileSystem for BlobFs {
     self.inner.read(path, offset, len)
   }
 
-  fn write(&self, node: NodeId, offset: u64, data: Vec<u8>) -> Op<u64> {
+  // `change` holds `data`, charged, until the object has been read and the
+  // bytes copied in.
+  fn write(&self, node: NodeId, offset: u64, data: VmBytes) -> Op<u64> {
     let path = match self.path(node) {
       Ok(path) => path,
       Err(error) => return Op::err(error),
@@ -1180,7 +1183,7 @@ impl FileSystem for BlobFs {
 
   // Like write, this reads the whole object, changes it and puts it back, so
   // it's only as atomic as the put: two at once on one path can still lose one.
-  fn append(&self, node: NodeId, data: Vec<u8>) -> Op<u64> {
+  fn append(&self, node: NodeId, data: VmBytes) -> Op<u64> {
     let path = match self.path(node) {
       Ok(path) => path,
       Err(error) => return Op::err(error),
@@ -1386,13 +1389,7 @@ impl FileSystem for BlobFs {
     })
   }
 
-  fn replace(
-    &self,
-    dir: NodeId,
-    name: &str,
-    data: &[u8],
-    mode: u32,
-  ) -> Op<Option<NodeId>> {
+  fn replace(&self, dir: NodeId, name: &str, data: VmBytes, mode: u32) -> Op<Replaced> {
     let key = match self.path(dir) {
       Ok(dir) => join(&dir, name),
       Err(error) => return Op::err(error),
@@ -1406,15 +1403,15 @@ impl FileSystem for BlobFs {
       Err(error) => return Op::err(error),
     };
     let state = Arc::clone(&self.inner.state);
-    self
-      .inner
-      .put(key.clone(), data.to_vec(), held)
-      .map(move |id| {
-        if let Some(file) = lock(&state).files.get_mut(&key) {
-          file.mode = mode & mode::PERMS;
-        }
-        Ok(Some(id))
-      })
+    // `held` counts these bytes against the mount's own budget from here
+    // on, as it does every object the mount holds.
+    let data = data.uncharged();
+    self.inner.put(key.clone(), data, held).map(move |id| {
+      if let Some(file) = lock(&state).files.get_mut(&key) {
+        file.mode = mode & mode::PERMS;
+      }
+      Ok(Replaced::Done(id))
+    })
   }
 }
 

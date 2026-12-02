@@ -1,3 +1,4 @@
+use pocket_contracts::VmBytes;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -69,9 +70,13 @@ fn a_write_after_reads_is_seen_by_later_reads() {
   let node = fs.lookup(fs.root(), "object").wait().unwrap();
 
   assert_eq!(fs.read(node, 0, 4).wait().unwrap(), pattern(1000)[..4]);
-  fs.write(node, 2, vec![9, 9, 9]).wait().unwrap();
+  fs.write(node, 2, VmBytes::unbudgeted(vec![9, 9, 9]))
+    .wait()
+    .unwrap();
   assert_eq!(fs.read(node, 0, 6).wait().unwrap(), [0, 1, 9, 9, 9, 5]);
-  fs.append(node, vec![7]).wait().unwrap();
+  fs.append(node, VmBytes::unbudgeted(vec![7]))
+    .wait()
+    .unwrap();
   assert_eq!(fs.read(node, 1000, 10).wait().unwrap(), [7]);
   assert_eq!(store.0.lock().unwrap()["object"].len(), 1001);
 }

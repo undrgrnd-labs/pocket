@@ -1,7 +1,9 @@
 use std::fmt;
 use std::sync::Arc;
 
-use pocket_abi::{Effect, Pid, Reply, Request, SysError, SysResult, ToolDescriptor};
+use pocket_abi::{
+  Effect, Json, Pid, Reply, Request, SysError, SysResult, ToolDescriptor,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -35,11 +37,17 @@ pub trait Host: Send + Sync {
   /// in the outbox, and [`publish`](Self::publish) performs the action once
   /// a commit has made the entry durable. Under `Effect::Immediate` the call
   /// does the action now.
+  ///
+  /// `arguments` are the guest's JSON text, as it sent them, charged to the
+  /// calling process's budget for as long as the host holds them: a host
+  /// that keeps them past the call should keep them in this
+  /// [`VmBuffer`](crate::VmBuffer), and parse them, with
+  /// [`Json::parse`](pocket_abi::Json::parse), only as far as it needs.
   fn call(
     &self,
     caller: &Caller,
     name: &str,
-    arguments: Value,
+    arguments: crate::VmBuffer<Json>,
     effect: Effect,
   ) -> Op<Value>;
 
@@ -130,9 +138,9 @@ pub struct OutboxEntry {
   pub tool: String,
   /// The call's arguments. For a fetch, an object with `method`, `url`,
   /// `headers` and `body`.
-  pub arguments: Value,
+  pub arguments: Json,
   /// What the host returned when the call was staged; `null` for a fetch.
-  pub receipt: Value,
+  pub receipt: Json,
   /// The delivery key the entry keeps wherever it goes: set when a
   /// promotion carries it out of the fork that staged it, to the key the
   /// fork delivered it under, or would have, so a retry from the new log

@@ -30,9 +30,10 @@ impl Host for Messages {
     &self,
     _caller: &Caller,
     _name: &str,
-    arguments: Value,
+    arguments: VmBuffer<pocket_abi::Json>,
     _effect: Effect,
   ) -> Op<Value> {
+    let arguments = arguments.to_value().expect("arguments are JSON");
     Op::ok(json!({ "posted": arguments }))
   }
 }
@@ -388,7 +389,7 @@ pub fn cancellation_draft(log: Arc<dyn crate::Manifests>) -> crate::Draft {
   sandbox
     .request(Request::Call {
       name: "messages.post".into(),
-      arguments: json!({"message": "already sent"}),
+      arguments: json!({"message": "already sent"}).into(),
       effect: None,
     })
     .unwrap();

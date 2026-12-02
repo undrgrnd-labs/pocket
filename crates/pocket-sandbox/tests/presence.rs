@@ -27,7 +27,7 @@ impl Host for Poster {
     &self,
     _caller: &Caller,
     _name: &str,
-    _arguments: Value,
+    _arguments: pocket_contracts::VmBuffer<pocket_abi::Json>,
     _effect: Effect,
   ) -> Op<Value> {
     let n = self.0.fetch_add(1, Ordering::SeqCst);
@@ -38,7 +38,7 @@ impl Host for Poster {
 fn message() -> Request {
   Request::Call {
     name: "msg.post".into(),
-    arguments: json!({ "text": "hi" }),
+    arguments: json!({ "text": "hi" }).into(),
     effect: None,
   }
 }
@@ -245,7 +245,7 @@ impl Host for Lender {
     &self,
     caller: &Caller,
     _name: &str,
-    _arguments: Value,
+    _arguments: pocket_contracts::VmBuffer<pocket_abi::Json>,
     _effect: Effect,
   ) -> Op<Value> {
     let _ = self.0.send(caller.clone());
@@ -270,7 +270,7 @@ fn a_tool_calls_writes_racing_a_draft_are_each_in_the_draft_or_refused() {
     let first = build();
     let call = Request::Call {
       name: "lend".into(),
-      arguments: json!({}),
+      arguments: json!({}).into(),
       effect: None,
     };
     assert!(first.root().submit(7, call).is_none());

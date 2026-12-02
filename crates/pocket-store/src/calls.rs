@@ -8,10 +8,9 @@
 
 use std::borrow::Cow;
 
-use pocket_abi::{CallId, Effect, Pid, Request, Timestamp};
+use pocket_abi::{CallId, Effect, Json, Pid, Request, Timestamp};
 use pocket_contracts::HeapSize;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 /// A call the sandbox issued on a process's behalf, kept from the moment the
 /// process submits it until its reply is delivered: while it's held for
@@ -208,7 +207,8 @@ impl EffectRecord {
 
 /// What an [`EffectRecord`] keeps of a tool call's arguments: how long they
 /// are as JSON text and that text's SHA-256, so a host that logs the calls
-/// it serves can tell which one the record means.
+/// it serves can tell which one the record means. The text is the
+/// arguments' [`Json`] text, as the host receives it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Arguments {
@@ -220,12 +220,12 @@ pub struct Arguments {
 
 impl Arguments {
   /// The digest of `arguments`.
-  pub fn of(arguments: &Value) -> Self {
+  pub fn of(arguments: &Json) -> Self {
     use sha2::{Digest, Sha256};
     use std::fmt::Write;
-    let text = serde_json::to_vec(arguments).expect("a JSON value encodes");
+    let text = arguments.text();
     let sha256 =
-      Sha256::digest(&text)
+      Sha256::digest(text)
         .iter()
         .fold(String::with_capacity(64), |mut hex, byte| {
           let _ = write!(hex, "{byte:02x}");
@@ -282,7 +282,7 @@ mod tests {
   fn a_record_keeps_a_digest_of_the_arguments_and_absorbs_repeats() {
     let call = |text: &str| Request::Call {
       name: "notes.post".to_owned(),
-      arguments: serde_json::json!({ "text": text }),
+      arguments: serde_json::json!({ "text": text }).into(),
       effect: None,
     };
     let effect = Effect::Immediate { idempotent: false };

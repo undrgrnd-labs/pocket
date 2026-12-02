@@ -14,9 +14,10 @@ impl Host for Tools {
     &self,
     _caller: &Caller,
     _name: &str,
-    arguments: Value,
+    arguments: pocket_contracts::VmBuffer<pocket_abi::Json>,
     _effect: Effect,
   ) -> Op<Value> {
+    let arguments = arguments.to_value().expect("arguments are JSON");
     Op::ok(arguments)
   }
 }

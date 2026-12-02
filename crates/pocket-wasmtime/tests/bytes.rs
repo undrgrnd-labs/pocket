@@ -59,7 +59,7 @@ impl Network for Echo {
     request: VmBuffer<FetchRequest>,
     _budget: Budget,
   ) -> Op<VmBuffer<FetchResponse>> {
-    lock(&self.0).push(request.into_inner().body);
+    lock(&self.0).push(request.uncharged().body);
     later(FetchResponse::unbudgeted(200, Vec::new(), every_byte()))
   }
 }

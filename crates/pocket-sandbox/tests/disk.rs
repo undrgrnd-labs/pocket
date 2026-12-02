@@ -255,8 +255,8 @@ fn delivery_progress_survives_reopening() {
   let entry = OutboxEntry {
     sequence: 1,
     tool: "messages.post".to_owned(),
-    arguments: json!({ "text": "hi" }),
-    receipt: json!({ "queued": true }),
+    arguments: json!({ "text": "hi" }).into(),
+    receipt: json!({ "queued": true }).into(),
     key: None,
   };
   swap(
@@ -985,8 +985,8 @@ fn a_generation_that_would_not_read_back_is_refused_and_the_store_still_collects
   let entry = OutboxEntry {
     sequence: 1,
     tool: "notes.post".to_owned(),
-    arguments: nested(126),
-    receipt: json!(null),
+    arguments: nested(126).into(),
+    receipt: json!(null).into(),
     key: None,
   };
   let deep = Manifest {
@@ -1021,8 +1021,8 @@ fn a_draft_or_reply_that_would_not_read_back_is_refused_and_the_slot_keeps_what_
   deep.outbox.push(OutboxEntry {
     sequence: 1,
     tool: "notes.post".to_owned(),
-    arguments: nested(126),
-    receipt: json!(null),
+    arguments: nested(126).into(),
+    receipt: json!(null).into(),
     key: None,
   });
   let error = log.save_draft(deep).wait().expect_err("unreadable");
@@ -1032,7 +1032,7 @@ fn a_draft_or_reply_that_would_not_read_back_is_refused_and_the_slot_keeps_what_
   let reply = SavedReply {
     pid: 1,
     call: 7,
-    result: Ok(Reply::Json(nested(126))),
+    result: Ok(Reply::Json(nested(126).into())),
   };
   let error = log
     .save_reply(&draft.id, reply)
@@ -1180,8 +1180,8 @@ fn pruning_keeps_what_is_pinned_and_moves_effects_forward() {
   let entry = |sequence| OutboxEntry {
     sequence,
     tool: "messages.post".to_owned(),
-    arguments: json!({}),
-    receipt: json!(null),
+    arguments: json!({}).into(),
+    receipt: json!(null).into(),
     key: None,
   };
   let mut child = None;
@@ -1531,8 +1531,8 @@ fn entry(sequence: u64, text: &str) -> OutboxEntry {
   OutboxEntry {
     sequence,
     tool: "messages.post".to_owned(),
-    arguments: json!({ "text": text }),
-    receipt: json!({ "queued": true }),
+    arguments: json!({ "text": text }).into(),
+    receipt: json!({ "queued": true }).into(),
     key: None,
   }
 }

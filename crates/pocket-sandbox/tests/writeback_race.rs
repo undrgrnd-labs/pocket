@@ -88,7 +88,7 @@ impl FileSystem for Gated {
   fn setattr(&self, node: NodeId, attr: Attr) -> Op<()> {
     self.fs.setattr(node, attr)
   }
-  fn write(&self, node: NodeId, offset: u64, data: Vec<u8>) -> Op<u64> {
+  fn write(&self, node: NodeId, offset: u64, data: pocket_contracts::VmBytes) -> Op<u64> {
     let fs = Arc::clone(&self.fs);
     let hold = self.write.clone();
     Op::later(async move {

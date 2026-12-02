@@ -3,7 +3,7 @@ use super::{
   DEFAULT_PATH, Inner, MAX_FDS, Process, SCRIPT_DEPTH, STDIN, Slot, State, Target,
   WASM_MAGIC,
 };
-use crate::pipe::pipe;
+use crate::pipe::{Waiter, pipe};
 use crate::process::{Executable, Image, Launched, too_many};
 use crate::vfs::Loc;
 use pocket_abi::{
@@ -369,9 +369,15 @@ impl Inner {
   }
 
   pub(super) async fn reap(&self, pid: Option<Pid>, no_hang: bool) -> SysResult<Reply> {
-    let waited =
-      poll_fn(|context| lock(&self.world.table).reap(self.pid, pid, no_hang, context))
-        .await?;
+    let mut reaper = Reaper {
+      table: &self.world.table,
+      parent: self.pid,
+      key: None,
+    };
+    let waited = poll_fn(|context| {
+      lock(&self.world.table).reap(self.pid, pid, no_hang, &mut reaper.key, context)
+    })
+    .await?;
     Ok(Reply::Waited(waited))
   }
 
@@ -385,14 +391,26 @@ impl Inner {
       .map(|(fd, interest)| Ok((*fd, *interest, self.target(*fd)?)))
       .collect::<SysResult<Vec<_>>>()?;
     let clock = self.world.clock.function();
+    // One place in a pipe's wait list for each interest in a pipe, which
+    // the poll gives up when it's done or dropped.
+    let mut waiters: Vec<Option<Waiter<'_>>> = targets
+      .iter()
+      .map(|(_, _, target)| match target {
+        Target::Pipe(end) => Some(end.waiter()),
+        _ => None,
+      })
+      .collect();
     poll_fn(|context| {
       let ready: Vec<(Fd, Interest)> = targets
         .iter()
-        .filter(|(_, interest, target)| match target {
-          Target::Pipe(end) => end.ready(*interest, context),
-          _ => true,
+        .zip(&mut waiters)
+        .filter_map(|((fd, interest, target), waiter)| {
+          let ready = match (target, waiter) {
+            (Target::Pipe(end), Some(waiter)) => end.ready(*interest, waiter, context),
+            _ => true,
+          };
+          ready.then_some((*fd, *interest))
         })
-        .map(|(fd, interest, _)| (*fd, *interest))
         .collect();
       if !ready.is_empty() {
         return Poll::Ready(Ok(Reply::Ready(ready)));
@@ -408,6 +426,22 @@ impl Inner {
       Poll::Pending
     })
     .await
+  }
+}
+
+/// A parent's place among the waiters for its children to exit, given up
+/// when it's dropped.
+struct Reaper<'a> {
+  table: &'a Mutex<crate::process::Table>,
+  parent: Pid,
+  key: Option<u64>,
+}
+
+impl Drop for Reaper<'_> {
+  fn drop(&mut self) {
+    if let Some(key) = self.key {
+      lock(self.table).stop_waiting(self.parent, key);
+    }
   }
 }
 

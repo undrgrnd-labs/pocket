@@ -29,9 +29,10 @@ impl Host for Slack {
     &self,
     _caller: &Caller,
     name: &str,
-    arguments: Value,
+    arguments: pocket_sandbox::VmBuffer<pocket_abi::Json>,
     _effect: Effect,
   ) -> Op<Value> {
+    let arguments = arguments.to_value().expect("arguments are JSON");
     if name == "threads.read" {
       return Op::ok(json!({ "messages": ["can someone summarize the incident?"] }));
     }

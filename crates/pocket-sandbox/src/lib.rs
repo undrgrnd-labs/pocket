@@ -70,6 +70,7 @@ mod sandbox;
 #[cfg(feature = "testing")]
 pub mod testing;
 mod vfs;
+mod wait;
 
 pub use clock::ManualClock;
 pub use cutoff::Cutoff;

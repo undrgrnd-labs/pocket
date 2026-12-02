@@ -8,7 +8,7 @@ use pocket_abi::{
   Whence, lock,
 };
 use pocket_contracts::{VmBuffer, VmBytes};
-use pocket_vfs::{Attr, FILE_READ_CHUNK};
+use pocket_vfs::{Attr, FILE_READ_CHUNK, Replaced};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -220,11 +220,13 @@ impl Inner {
     }
   }
 
+  /// Writes all of `data` at `offset`. The mount holds `data`, charged, until
+  /// it has written it.
   pub(super) async fn write_all(
     &self,
     loc: Loc,
     offset: u64,
-    data: Vec<u8>,
+    data: VmBytes,
   ) -> SysResult<u64> {
     let length = data.len() as u64;
     let written = self.world.vfs.fs(loc).write(loc.node, offset, data).await?;
@@ -237,7 +239,7 @@ impl Inner {
   }
 
   /// Appends all of `data` in one step, returning the offset it starts at.
-  pub(super) async fn append(&self, loc: Loc, data: Vec<u8>) -> SysResult<u64> {
+  pub(super) async fn append(&self, loc: Loc, data: VmBytes) -> SysResult<u64> {
     self.world.vfs.fs(loc).append(loc.node, data).await
   }
 
@@ -328,7 +330,7 @@ impl Inner {
     &self,
     base: Loc,
     path: &str,
-    data: Vec<u8>,
+    data: VmBytes,
     mode: u32,
   ) -> SysResult<Loc> {
     let walk = self.world.vfs.walk(base, path, true).await?;
@@ -347,9 +349,10 @@ impl Inner {
     };
 
     let fs = self.world.vfs.fs(dir);
-    if fs.replace(dir.node, &name, &data, mode).await?.is_some() {
-      return Ok(dir);
-    }
+    let data = match fs.replace(dir.node, &name, data, mode).await? {
+      Replaced::Done(_) => return Ok(dir),
+      Replaced::Declined(data) => data,
+    };
     let temporary = format!(".{name}.tick-{}", self.unique()?);
     let node = fs
       .create(dir.node, &temporary, Kind::File, mode, true)
@@ -542,7 +545,9 @@ impl Inner {
     let fs = self.world.vfs.fs(source);
     let mut offset = 0;
     while !chunk.is_empty() {
-      offset += self.write_all(destination, offset, chunk).await?;
+      // Counted against the process while the destination writes it.
+      let held = lock(&self.pending).calls.kept(chunk);
+      offset += self.write_all(destination, offset, held).await?;
       chunk = fs.read(source.node, offset, FILE_READ_CHUNK).await?;
     }
     Ok(())
@@ -722,8 +727,6 @@ impl Inner {
       Target::Pipe(_) => return Err(SysError::bad_fd(fd)),
     };
     self.world.vfs.writable(loc, &fd.to_string())?;
-    // The mount keeps what's written under a budget of its own.
-    let data = data.into_inner();
     let (position, written) = if flags.append {
       let length = data.len() as u64;
       (self.append(loc, data).await?, length)

@@ -16,15 +16,18 @@ fn start(source: &str) -> Driven<WasmRunner> {
   runner
 }
 
-fn arguments(request: &Request) -> &Value {
+fn arguments(request: &Request) -> Value {
   match request {
-    Request::Call { arguments, .. } => arguments,
+    Request::Call { arguments, .. } => arguments.to_value().expect("arguments are JSON"),
     other => panic!("expected a host call, got {other:?}"),
   }
 }
 
 fn answer((id, request): &(CallId, Request)) -> Completion {
-  Completion::ok(*id, Reply::Json(json!({ "echo": arguments(request) })))
+  Completion::ok(
+    *id,
+    Reply::Json(json!({ "echo": arguments(request) }).into()),
+  )
 }
 
 fn done(output: &str) -> Transition {
@@ -49,7 +52,7 @@ fn await_suspends_until_resolved() {
       1,
       Request::Call {
         name: "fetch".to_owned(),
-        arguments: json!({ "page": 1 }),
+        arguments: json!({ "page": 1 }).into(),
         effect: None,
       }
     )]
@@ -97,7 +100,7 @@ fn sequential_awaits_step_separately() {
   assert_eq!(first.len(), 1);
 
   let second = runner.pending(&[answer(&first[0])]);
-  assert_eq!(arguments(&second[0].1), &json!({ "page": 2 }));
+  assert_eq!(arguments(&second[0].1), json!({ "page": 2 }));
 
   assert_eq!(
     runner.tick(&[answer(&second[0])]).expect("third tick"),
@@ -337,11 +340,11 @@ fn controls_surface_as_typed_requests() {
     &Request::Control {
       path: "/repo".into(),
       name: "git.commit.message".to_owned(),
-      value: Some(json!("Land the parser")),
+      value: Some(json!("Land the parser").into()),
     }
   );
 
-  let completion = Completion::ok(*id, Reply::Json(json!("Land the parser")));
+  let completion = Completion::ok(*id, Reply::Json(json!("Land the parser").into()));
   assert_eq!(
     runner.tick(&[completion]).expect("second tick"),
     done(r#""Land the parser""#)

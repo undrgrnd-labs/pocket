@@ -28,7 +28,7 @@ impl Host for Reader {
     &self,
     caller: &Caller,
     _name: &str,
-    _arguments: Value,
+    _arguments: pocket_contracts::VmBuffer<pocket_abi::Json>,
     _effect: Effect,
   ) -> Op<Value> {
     self
@@ -62,11 +62,13 @@ fn call(sandbox: &Sandbox, name: &str) -> Value {
     .root()
     .request(Request::Call {
       name: name.to_owned(),
-      arguments: json!({}),
+      arguments: json!({}).into(),
       effect: None,
     })
     .and_then(Reply::json)
     .expect("call")
+    .to_value()
+    .expect("JSON")
 }
 
 #[test]
@@ -102,7 +104,7 @@ impl Host for Late {
     &self,
     caller: &Caller,
     _name: &str,
-    _arguments: Value,
+    _arguments: pocket_contracts::VmBuffer<pocket_abi::Json>,
     _effect: Effect,
   ) -> Op<Value> {
     let gate = self.gate.lock().unwrap().take().expect("one call");
@@ -137,7 +139,7 @@ fn a_kept_call_cannot_act_on_the_sandbox_its_agent_left() {
     .unwrap();
   let call = Request::Call {
     name: "note.write".into(),
-    arguments: json!({}),
+    arguments: json!({}).into(),
     effect: None,
   };
   assert!(first.root().clone().submit(7, call).is_none());
@@ -194,7 +196,7 @@ fn writing_late(
     .unwrap();
   let call = Request::Call {
     name: "note.write".into(),
-    arguments: json!({}),
+    arguments: json!({}).into(),
     effect: None,
   };
   assert!(sandbox.root().clone().submit(7, call).is_none());
@@ -242,7 +244,7 @@ fn a_call_can_write_once_the_engine_carries_on_after_a_draft() {
   assert_eq!(ready.len(), 1, "{ready:?}");
   assert_eq!(
     ready[0].result.as_ref().unwrap(),
-    &Reply::Json(json!("written"))
+    &Reply::Json(json!("written").into())
   );
   assert!(wrote.lock().unwrap().take().unwrap().is_ok());
   assert_eq!(
@@ -273,7 +275,7 @@ impl Host for Threaded {
     &self,
     caller: &Caller,
     _name: &str,
-    _arguments: Value,
+    _arguments: pocket_contracts::VmBuffer<pocket_abi::Json>,
     _effect: Effect,
   ) -> Op<Value> {
     let go = self.go.lock().unwrap().take().expect("one call");
@@ -307,7 +309,7 @@ fn a_kept_call_cannot_write_after_a_draft() {
     .unwrap();
   let call = Request::Call {
     name: "note.write".into(),
-    arguments: json!({}),
+    arguments: json!({}).into(),
     effect: None,
   };
   assert!(first.root().clone().submit(7, call).is_none());

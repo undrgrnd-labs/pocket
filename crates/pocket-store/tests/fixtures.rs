@@ -93,7 +93,7 @@ fn effects() -> Vec<EffectRecord> {
   let mut post = EffectRecord::new(
     &Request::Call {
       name: "messages.post".into(),
-      arguments: json!({"to": "ops"}),
+      arguments: json!({"to": "ops"}).into(),
       effect: None,
     },
     Effect::Immediate { idempotent: false },
@@ -109,8 +109,8 @@ fn outbox() -> Vec<OutboxEntry> {
   vec![OutboxEntry {
     sequence: 2,
     tool: "tickets.open".into(),
-    arguments: json!({"title": "fixture"}),
-    receipt: json!({"id": 9}),
+    arguments: json!({"title": "fixture"}).into(),
+    receipt: json!({"id": 9}).into(),
     key: None,
   }]
 }

@@ -56,7 +56,7 @@ fn effect(name: &str) -> EffectRecord {
   EffectRecord::new(
     &Request::Call {
       name: name.into(),
-      arguments: json!({"to": name}),
+      arguments: json!({"to": name}).into(),
       effect: None,
     },
     Effect::Immediate { idempotent: false },
@@ -67,8 +67,8 @@ fn entry(sequence: u64) -> OutboxEntry {
   OutboxEntry {
     sequence,
     tool: "messages.post".into(),
-    arguments: json!({"message": sequence}),
-    receipt: Value::Null,
+    arguments: json!({"message": sequence}).into(),
+    receipt: Value::Null.into(),
     key: None,
   }
 }
@@ -80,7 +80,7 @@ fn held() -> HeldCall {
     ticket: 1,
     request: Request::Call {
       name: "approve".into(),
-      arguments: json!({"amount": 5}),
+      arguments: json!({"amount": 5}).into(),
       effect: None,
     },
   }

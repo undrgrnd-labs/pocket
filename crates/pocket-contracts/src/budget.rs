@@ -171,6 +171,18 @@ impl Charge {
     self.size = size;
   }
 
+  /// A charge of up to `size` of this one's bytes, on the same budget,
+  /// taken from this one: the bytes are counted once throughout, so this
+  /// can't be refused.
+  pub fn split(&mut self, size: usize) -> Charge {
+    let size = size.min(self.size);
+    self.size -= size;
+    Charge {
+      account: self.account.clone(),
+      size,
+    }
+  }
+
   fn shrink(&mut self, less: usize) {
     self.walk(|account| Account::give(account, less));
     self.size -= less;

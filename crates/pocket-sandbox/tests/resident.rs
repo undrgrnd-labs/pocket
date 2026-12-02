@@ -21,7 +21,13 @@ impl Host for Tools {
     )]
   }
 
-  fn call(&self, _: &Caller, _: &str, _: Value, _: Effect) -> Op<Value> {
+  fn call(
+    &self,
+    _: &Caller,
+    _: &str,
+    _: pocket_contracts::VmBuffer<pocket_abi::Json>,
+    _: Effect,
+  ) -> Op<Value> {
     Op::ok(Value::Null)
   }
 }
@@ -39,11 +45,11 @@ fn tool_arguments_are_not_kept() {
         sandbox
           .request(Request::Call {
             name: "probe".into(),
-            arguments: json!({ "data": payload, "index": index }),
+            arguments: json!({ "data": payload, "index": index }).into(),
             effect,
           })
           .unwrap(),
-        Reply::Json(Value::Null)
+        Reply::Json(Value::Null.into())
       );
     }
   }
@@ -72,20 +78,25 @@ fn staged_values_are_counted_once_across_sandbox_handles() {
   let before = sandbox.resident();
   let payload = "x".repeat(1 << 16);
   let numbers = vec![Value::Null; 1 << 12];
-  let retained = (payload.len() + numbers.len() * size_of::<Value>()) as u64;
+  let arguments = json!({ "outer": [{ "inner": payload }, numbers] });
+  // Guest JSON is held as its text.
+  let text = serde_json::to_string(&arguments).unwrap().len();
+  let retained = text as u64;
   let request = Request::Call {
     name: "probe".into(),
-    arguments: json!({ "outer": [{ "inner": payload }, numbers] }),
+    arguments: arguments.into(),
     effect: Some(Effect::Staged),
   };
   sandbox.root().request(request.clone()).unwrap();
+  // With what the allocator rounds it up to.
+  let most = pocket_contracts::allocated(text) as u64;
   let one = sandbox.resident() - before;
   assert!(one >= retained);
-  assert!(one < retained + 4096, "{one}");
+  assert!(one < most + 4096, "{one}");
   sandbox.request(request).unwrap();
   let two = sandbox.resident() - before;
   assert!(two >= retained * 2);
-  assert!(two < retained * 2 + 4096, "{two}");
+  assert!(two < most * 2 + 4096, "{two}");
   assert_eq!(sandbox.outbox().len(), 2);
 }
 
@@ -97,7 +108,7 @@ fn every_kept_effect_record_is_counted() {
     sandbox
       .request(Request::Call {
         name: "probe".into(),
-        arguments: Value::from(index),
+        arguments: Value::from(index).into(),
         effect: Some(Effect::Immediate { idempotent: true }),
       })
       .unwrap();
@@ -241,7 +252,7 @@ fn an_immediate_call_the_effect_log_has_no_room_for_is_refused_until_a_commit() 
   let call = |index: u64| {
     sandbox.request(Request::Call {
       name: "probe".into(),
-      arguments: Value::from(index),
+      arguments: Value::from(index).into(),
       effect: Some(Effect::Immediate { idempotent: true }),
     })
   };
@@ -276,7 +287,7 @@ fn deserialized_draft_effects_are_counted_after_swap_in() {
   source
     .request(Request::Call {
       name: "probe".into(),
-      arguments: json!({ "data": "x".repeat(1 << 16) }),
+      arguments: json!({ "data": "x".repeat(1 << 16) }).into(),
       effect: Some(Effect::Immediate { idempotent: true }),
     })
     .unwrap();
@@ -284,7 +295,11 @@ fn deserialized_draft_effects_are_counted_after_swap_in() {
   let history = history_bytes(&source);
   let draft: Draft =
     serde_json::from_slice(&serde_json::to_vec(&draft).unwrap()).unwrap();
-  let owned_names: usize = draft.effects.iter().map(|effect| effect.name.len()).sum();
+  let owned_names: usize = draft
+    .effects
+    .iter()
+    .map(|effect| pocket_contracts::allocated(effect.name.len()))
+    .sum();
   let restored = build();
   restored.swap_in(&draft).unwrap();
   assert_eq!(restored.unrecorded(), source.unrecorded());

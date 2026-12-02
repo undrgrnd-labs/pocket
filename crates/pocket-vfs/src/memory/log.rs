@@ -440,6 +440,23 @@ impl Segment {
   }
 }
 
+impl Step {
+  /// The bytes of file contents the step holds of its own, which the log
+  /// counts as it counts the step: a [`Step::Set`] of a file whose
+  /// contents are in memory rather than in a store.
+  fn contents(&self) -> u64 {
+    match self {
+      Self::Set { node, .. } => node.data.held(),
+      _ => 0,
+    }
+  }
+
+  /// What the step costs in memory, its contents included.
+  fn held(&self) -> u64 {
+    self.bytes() + self.contents()
+  }
+}
+
 /// The steps a working tree took since its base: see the [module](self).
 ///
 /// Positions count every step ever pushed, so the steps since a stage can
@@ -451,6 +468,8 @@ pub(super) struct Log {
   start: usize,
   /// Whether `steps` holds every step since the base.
   complete: bool,
+  /// The nodes `steps` make, which the base doesn't have.
+  made: BTreeSet<NodeId>,
   touched: HashMap<NodeId, Touched>,
   bytes: u64,
   charge: MemoryReservation,
@@ -462,6 +481,7 @@ impl Log {
       steps: Vec::new(),
       start: 0,
       complete: true,
+      made: BTreeSet::new(),
       touched: HashMap::new(),
       bytes: 0,
       charge,
@@ -473,8 +493,19 @@ impl Log {
     self.start + self.steps.len()
   }
 
+  /// Whether a replay could need node `id`'s contents once its last link
+  /// is gone: only if the base has it, so the other side may have linked
+  /// it elsewhere, and only while the log still reaches the base, so it
+  /// can be replayed at all.
+  pub(super) fn keeps_contents(&self, id: NodeId) -> bool {
+    self.complete && !self.made.contains(&id)
+  }
+
   pub(super) fn push(&mut self, step: Step) {
-    self.bytes += step.bytes();
+    if let Step::Create { id, .. } | Step::Symlink { id, .. } = &step {
+      self.made.insert(*id);
+    }
+    self.bytes += step.held();
     self.steps.push(step);
     if self.bytes > LOG_BYTES || self.charge.resize(self.bytes).is_err() {
       self.drop_steps();
@@ -485,6 +516,7 @@ impl Log {
   pub(super) fn drop_steps(&mut self) {
     self.start = self.end();
     self.steps.clear();
+    self.made.clear();
     self.complete = false;
     self.bytes = 0;
     self
@@ -528,7 +560,15 @@ impl Log {
         self.steps.drain(..from - self.start);
         self.start = from;
         self.complete = true;
-        self.bytes = self.steps.iter().map(Step::bytes).sum();
+        self.bytes = self.steps.iter().map(Step::held).sum();
+        self.made = self
+          .steps
+          .iter()
+          .filter_map(|step| match step {
+            Step::Create { id, .. } | Step::Symlink { id, .. } => Some(*id),
+            _ => None,
+          })
+          .collect();
         self
           .charge
           .resize(self.bytes)
@@ -547,6 +587,7 @@ impl Log {
     touched: HashMap<NodeId, Touched>,
   ) {
     self.steps.clear();
+    self.made.clear();
     self.start = 0;
     self.complete = true;
     self.bytes = 0;

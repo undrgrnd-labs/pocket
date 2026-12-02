@@ -3,6 +3,7 @@
 //! or delete. The shared conformance suite covers the behaviour every backend
 //! has in common; this covers the rest.
 
+use pocket_contracts::VmBytes;
 use std::collections::BTreeMap;
 use std::future::IntoFuture;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -158,7 +159,7 @@ impl Blobs for Store {
 fn create_file(fs: &BlobFs, dir: NodeId, name: &str, data: &[u8]) -> NodeId {
   let node = wait(fs.create(dir, name, Kind::File, 0o644, true)).unwrap();
   if !data.is_empty() {
-    wait(fs.write(node, 0, data.to_vec())).unwrap();
+    wait(fs.write(node, 0, VmBytes::unbudgeted(data.to_vec()))).unwrap();
   }
   node
 }
@@ -184,7 +185,7 @@ fn a_new_file_is_an_empty_object_until_written() {
     (Kind::File, 0, 0o600)
   );
 
-  wait(fs.write(node, 0, b"hello".to_vec())).unwrap();
+  wait(fs.write(node, 0, VmBytes::unbudgeted(b"hello".to_vec()))).unwrap();
   assert_eq!(store.object("a").as_deref(), Some(&b"hello"[..]));
 }
 
@@ -243,12 +244,15 @@ fn a_write_past_the_end_fills_the_gap_with_zeros() {
   let store = Store::full();
   let fs = BlobFs::new(store.clone());
   let node = create_file(&fs, fs.root(), "f", b"ab");
-  assert_eq!(wait(fs.write(node, 5, b"xy".to_vec())).unwrap(), 2);
+  assert_eq!(
+    wait(fs.write(node, 5, VmBytes::unbudgeted(b"xy".to_vec()))).unwrap(),
+    2
+  );
   assert_eq!(read_all(&fs, node), b"ab\0\0\0xy");
   assert_eq!(store.object("f").unwrap(), b"ab\0\0\0xy");
 
   // An overwrite in the middle leaves the rest alone.
-  wait(fs.write(node, 1, b"Z".to_vec())).unwrap();
+  wait(fs.write(node, 1, VmBytes::unbudgeted(b"Z".to_vec()))).unwrap();
   assert_eq!(read_all(&fs, node), b"aZ\0\0\0xy");
 }
 
@@ -262,7 +266,10 @@ fn an_offset_too_large_for_memory_is_refused_without_touching_the_store() {
   let fs = BlobFs::new(store.clone());
   let node = create_file(&fs, fs.root(), "f", b"ab");
   let puts = store.puts();
-  assert_eq!(errno(wait(fs.write(node, u64::MAX, vec![1]))), Errno::Efbig);
+  assert_eq!(
+    errno(wait(fs.write(node, u64::MAX, VmBytes::unbudgeted(vec![1])))),
+    Errno::Efbig
+  );
   assert_eq!(store.puts(), puts);
 }
 
@@ -271,8 +278,14 @@ fn append_returns_where_the_data_starts() {
   let store = Store::full();
   let fs = BlobFs::new(store.clone());
   let node = create_file(&fs, fs.root(), "log", b"one\n");
-  assert_eq!(wait(fs.append(node, b"two\n".to_vec())).unwrap(), 4);
-  assert_eq!(wait(fs.append(node, b"three\n".to_vec())).unwrap(), 8);
+  assert_eq!(
+    wait(fs.append(node, VmBytes::unbudgeted(b"two\n".to_vec()))).unwrap(),
+    4
+  );
+  assert_eq!(
+    wait(fs.append(node, VmBytes::unbudgeted(b"three\n".to_vec()))).unwrap(),
+    8
+  );
   assert_eq!(store.object("log").unwrap(), b"one\ntwo\nthree\n");
 }
 
@@ -322,10 +335,17 @@ fn a_failing_store_fails_the_write_and_leaves_the_file_as_it_was() {
   let node = create_file(&fs, fs.root(), "f", b"before");
   store.fail_puts.store(true, Ordering::Relaxed);
   assert_eq!(
-    errno(wait(fs.write(node, 0, b"after!".to_vec()))),
+    errno(wait(fs.write(
+      node,
+      0,
+      VmBytes::unbudgeted(b"after!".to_vec())
+    ))),
     Errno::Eio
   );
-  assert_eq!(errno(wait(fs.append(node, b"more".to_vec()))), Errno::Eio);
+  assert_eq!(
+    errno(wait(fs.append(node, VmBytes::unbudgeted(b"more".to_vec())))),
+    Errno::Eio
+  );
   assert_eq!(
     errno(wait(fs.setattr(
       node,
@@ -512,12 +532,24 @@ fn symlinks_hard_links_and_exchange_are_not_offered() {
 fn replace_writes_a_whole_file_with_the_given_mode() {
   let store = Store::full();
   let fs = BlobFs::new(store.clone());
-  let id = wait(fs.replace(fs.root(), "conf", b"v1", 0o600))
-    .unwrap()
-    .expect("a node");
+  let pocket_vfs::Replaced::Done(id) = wait(fs.replace(
+    fs.root(),
+    "conf",
+    VmBytes::unbudgeted(b"v1".to_vec()),
+    0o600,
+  ))
+  .unwrap() else {
+    panic!("a node")
+  };
   assert_eq!(store.object("conf").unwrap(), b"v1");
   assert_eq!(wait(fs.getattr(id)).unwrap().mode, 0o600);
-  wait(fs.replace(fs.root(), "conf", b"v2 is longer", 0o640)).unwrap();
+  wait(fs.replace(
+    fs.root(),
+    "conf",
+    VmBytes::unbudgeted(b"v2 is longer".to_vec()),
+    0o640,
+  ))
+  .unwrap();
   assert_eq!(read_all(&fs, id), b"v2 is longer");
   assert_eq!(wait(fs.getattr(id)).unwrap().mode, 0o640);
 }
@@ -698,11 +730,25 @@ fn an_object_cannot_grow_past_the_mount_limit() {
   let node = create_file(&fs, fs.root(), "f", b"abc");
   let puts = store.puts();
   assert_eq!(errno(wait(fs.setattr(node, resize(1025)))), Errno::Efbig);
-  assert_eq!(errno(wait(fs.write(node, 1024, vec![1]))), Errno::Efbig);
-  assert_eq!(errno(wait(fs.write(node, 1000, vec![1; 25]))), Errno::Efbig);
-  assert_eq!(errno(wait(fs.append(node, vec![1; 1022]))), Errno::Efbig);
   assert_eq!(
-    errno(wait(fs.replace(fs.root(), "g", &[0; 1025], 0o644))),
+    errno(wait(fs.write(node, 1024, VmBytes::unbudgeted(vec![1])))),
+    Errno::Efbig
+  );
+  assert_eq!(
+    errno(wait(fs.write(node, 1000, VmBytes::unbudgeted(vec![1; 25])))),
+    Errno::Efbig
+  );
+  assert_eq!(
+    errno(wait(fs.append(node, VmBytes::unbudgeted(vec![1; 1022])))),
+    Errno::Efbig
+  );
+  assert_eq!(
+    errno(wait(fs.replace(
+      fs.root(),
+      "g",
+      VmBytes::unbudgeted(vec![0; 1025]),
+      0o644
+    ))),
     Errno::Efbig
   );
   assert_eq!(store.puts(), puts, "nothing reached the store");
@@ -723,7 +769,11 @@ fn the_default_object_limit_is_well_below_the_file_size_limit() {
     Errno::Efbig
   );
   assert_eq!(
-    errno(wait(fs.write(node, BlobFs::MAX_OBJECT, vec![1]))),
+    errno(wait(fs.write(
+      node,
+      BlobFs::MAX_OBJECT,
+      VmBytes::unbudgeted(vec![1])
+    ))),
     Errno::Efbig
   );
   assert_eq!(store.object("f").unwrap(), b"");
@@ -772,7 +822,10 @@ fn a_change_that_needs_more_than_the_budget_fails_with_edquot() {
     .with_memory_budget(budget.clone())
     .with_max_object_size(1 << 20);
   let node = create_file(&fs, fs.root(), "f", b"small");
-  assert_eq!(errno(wait(fs.write(node, 0, vec![1; 2000]))), Errno::Edquot);
+  assert_eq!(
+    errno(wait(fs.write(node, 0, VmBytes::unbudgeted(vec![1; 2000])))),
+    Errno::Edquot
+  );
   assert_eq!(errno(wait(fs.setattr(node, resize(5000)))), Errno::Edquot);
   assert_eq!(store.object("f").unwrap(), b"small");
   assert_eq!(read_all(&fs, node), b"small");
@@ -1074,14 +1127,14 @@ fn a_read_in_flight_during_a_write_does_not_cache_what_the_write_replaced() {
   // The read gets the old object from the store, then the write finishes
   // before the read does.
   let read = fs.read(f, 0, 100);
-  wait(fs.write(f, 0, vec![1; 10])).unwrap();
+  wait(fs.write(f, 0, VmBytes::unbudgeted(vec![1; 10]))).unwrap();
   assert_eq!(wait(read).unwrap(), [0; 100], "the read came first");
 
   let mut written = [0; 100];
   written[..10].fill(1);
   assert_eq!(read_all(&fs, f), written);
   // The next write builds on the last, not on what the read cached.
-  wait(fs.write(f, 50, vec![2])).unwrap();
+  wait(fs.write(f, 50, VmBytes::unbudgeted(vec![2]))).unwrap();
   written[50] = 2;
   assert_eq!(
     store.object("f").unwrap(),
@@ -1093,8 +1146,8 @@ fn a_read_in_flight_during_a_write_does_not_cache_what_the_write_replaced() {
 #[test]
 fn a_write_whose_load_was_overtaken_by_another_write_builds_on_it() {
   let (store, fs, f) = uncached();
-  let first = fs.write(f, 0, vec![1]);
-  wait(fs.write(f, 1, vec![2])).unwrap();
+  let first = fs.write(f, 0, VmBytes::unbudgeted(vec![1]));
+  wait(fs.write(f, 1, VmBytes::unbudgeted(vec![2]))).unwrap();
   wait(first).unwrap();
   let mut expected = [0; 100];
   expected[..2].copy_from_slice(&[1, 2]);

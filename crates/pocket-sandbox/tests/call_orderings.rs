@@ -131,9 +131,10 @@ impl Host for Desk {
     &self,
     caller: &Caller,
     name: &str,
-    arguments: Value,
+    arguments: pocket_contracts::VmBuffer<pocket_abi::Json>,
     _effect: Effect,
   ) -> Op<Value> {
+    let arguments = arguments.to_value().expect("arguments are JSON");
     let tag = arguments["tag"].as_u64().expect("a tag");
     let tool = match name {
       "post" => Tool::Post,
@@ -195,7 +196,11 @@ impl Desk {
 
 fn held_when_asked(request: &Request) -> Verdict {
   match request {
-    Request::Call { arguments, .. } if arguments["hold"] == json!(true) => Verdict::Hold,
+    Request::Call { arguments, .. }
+      if arguments.to_value().expect("JSON")["hold"] == json!(true) =>
+    {
+      Verdict::Hold
+    }
     _ => Verdict::Allow,
   }
 }
@@ -373,7 +378,7 @@ impl Run {
       Kind::Tool(tool, tag),
       Request::Call {
         name: tool.name().into(),
-        arguments: json!({ "tag": tag, "later": later, "hold": hold }),
+        arguments: json!({ "tag": tag, "later": later, "hold": hold }).into(),
         effect: None,
       },
     )
@@ -543,7 +548,7 @@ impl Run {
       id,
       Request::Call {
         name: "post".into(),
-        arguments: json!({ "tag": 0, "later": false, "hold": false }),
+        arguments: json!({ "tag": 0, "later": false, "hold": false }).into(),
         effect: None,
       },
     );
@@ -770,7 +775,11 @@ fn posts(entries: &[pocket_sandbox::OutboxEntry]) -> Vec<u64> {
   entries
     .iter()
     .filter(|entry| entry.tool == "post")
-    .map(|entry| entry.arguments["tag"].as_u64().expect("a tag"))
+    .map(|entry| {
+      entry.arguments.to_value().expect("JSON")["tag"]
+        .as_u64()
+        .expect("a tag")
+    })
     .collect()
 }
 

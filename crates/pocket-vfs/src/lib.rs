@@ -31,7 +31,9 @@ mod txn;
 pub use blob::{BlobFs, Blobs, get_within};
 pub use blocking::{BlockingJob, BlockingPool, Offload};
 pub use budget::{MemoryBudget, MemoryReservation, PersistenceLimit};
-pub use fs::{Attr, FILE_READ_CHUNK, FileSystem, NodeId, Page, WallClock, span, stale};
+pub use fs::{
+  Attr, FILE_READ_CHUNK, FileSystem, NodeId, Page, Replaced, WallClock, span, stale,
+};
 #[cfg(unix)]
 pub use host_dir::HostDir;
 pub use locks::{FileLock, FileLockView, MAX_FILE_LOCK_REGIONS};

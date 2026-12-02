@@ -1844,9 +1844,13 @@ impl Kernel for Process {
       } => Some(*deadline),
       _ => None,
     };
-    // The engine waits for the call, so it isn't refused for room, but
-    // what it holds is counted while it runs.
-    let request = self.inner.counted(request);
+    // Charged while it runs, and refused for room as a submitted call is:
+    // a request that holds nothing on the heap goes ahead, and one that
+    // does waits for the budget to have room.
+    let request = match lock(&self.inner.pending).calls.charged(request) {
+      Ok(request) => request,
+      Err(error) => return Blocked::Ready(Err(error)),
+    };
     let mut future = self.inner.guarded(request, None);
     let waker = noop_waker();
     match future.as_mut().poll(&mut Context::from_waker(&waker)) {
@@ -1933,8 +1937,8 @@ impl Inner {
   /// `call`, before it reads that much, or fails with `EAGAIN` if the
   /// process's calls hold too much already. A request that isn't a
   /// submitted call, which its caller waits for, sets nothing aside.
-  /// `request`, which a caller waits for rather than submits, counted
-  /// against the process's budget whatever the limit while it's served.
+  /// `request`, which the host makes rather than a guest, counted against
+  /// the process's budget whatever the limit while it's served.
   fn counted(&self, request: Request) -> VmBuffer<Request> {
     lock(&self.pending).calls.kept(request)
   }

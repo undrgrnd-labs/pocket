@@ -314,7 +314,10 @@ fn an_interrupt_stops_a_spinning_tick_long_before_its_fuel_runs_out() {
   });
   let started = std::time::Instant::now();
   let transition = runner
-    .tick(&[Completion::ok(pending[0].0, Reply::Json(Value::Null))])
+    .tick(&[Completion::ok(
+      pending[0].0,
+      Reply::Json(Value::Null.into()),
+    )])
     .expect("interrupted tick");
   interrupter.join().expect("interrupter");
 
@@ -346,7 +349,10 @@ fn runaway_ticks_are_trapped() {
   let pending = runner.pending(&[]);
 
   let error = runner
-    .tick(&[Completion::ok(pending[0].0, Reply::Json(Value::Null))])
+    .tick(&[Completion::ok(
+      pending[0].0,
+      Reply::Json(Value::Null.into()),
+    )])
     .expect_err("runaway");
 
   assert_eq!(error, pocket_abi::Error::out_of_fuel());
@@ -516,7 +522,7 @@ fn heap_state_rewinds_on_restore() {
   let snapshot = runner.snapshot().expect("snapshot");
   println!("snapshot: {} bytes", snapshot.len());
 
-  let resolved = Completion::ok(pending[0].0, Reply::Json(Value::Null));
+  let resolved = Completion::ok(pending[0].0, Reply::Json(Value::Null.into()));
   assert_eq!(
     runner
       .tick(std::slice::from_ref(&resolved))
@@ -549,7 +555,7 @@ fn restore_rejects_later_writes() {
   let pending = runner.pending(&[]);
   let snapshot = runner.snapshot().expect("snapshot");
 
-  let resolved = Completion::ok(pending[0].0, Reply::Json(Value::Null));
+  let resolved = Completion::ok(pending[0].0, Reply::Json(Value::Null.into()));
   runner
     .tick(std::slice::from_ref(&resolved))
     .expect("second tick");
@@ -590,7 +596,10 @@ fn snapshots_resume_in_fresh_instances() {
 
   assert_eq!(
     resumed
-      .tick(&[Completion::ok(pending[0].0, Reply::Json(Value::Null))])
+      .tick(&[Completion::ok(
+        pending[0].0,
+        Reply::Json(Value::Null.into())
+      )])
       .expect("tick after resume"),
     done(r#""hello:1""#),
     "locals captured before the snapshot should still be live"
@@ -709,7 +718,10 @@ fn snapshots_survive_file_access() {
 
   assert_eq!(
     resumed
-      .tick(&[Completion::ok(pending[0].0, Reply::Json(Value::Null))])
+      .tick(&[Completion::ok(
+        pending[0].0,
+        Reply::Json(Value::Null.into())
+      )])
       .expect("tick after resume"),
     done(r#""function a/b""#),
     "module loading before and after a snapshot should both work"
@@ -758,7 +770,10 @@ fn churn_pages(collect: bool) -> (usize, usize) {
       runner.collect().expect("collect");
     }
     snapshots.push(runner.snapshot().expect("snapshot"));
-    resolutions = vec![Completion::ok(pending[0].0, Reply::Json(Value::Null))];
+    resolutions = vec![Completion::ok(
+      pending[0].0,
+      Reply::Json(Value::Null.into()),
+    )];
   }
 
   let total = snapshots[0].len().div_ceil(64 * 1024);
@@ -814,12 +829,13 @@ fn workload(zero_on_free: bool) -> (u64, usize, usize) {
   let first = runner.pending(&[]);
   let before = runner.snapshot().expect("snapshot");
 
-  let second = runner.pending(&[Completion::ok(first[0].0, Reply::Json(Value::Null))]);
+  let second =
+    runner.pending(&[Completion::ok(first[0].0, Reply::Json(Value::Null.into()))]);
   let after = runner.snapshot().expect("snapshot");
 
   assert_eq!(
     runner
-      .tick(&[Completion::ok(second[0].0, Reply::Json(Value::Null))])
+      .tick(&[Completion::ok(second[0].0, Reply::Json(Value::Null.into()))])
       .expect("third tick"),
     done("1334")
   );
@@ -1071,7 +1087,10 @@ fn detached_rejections_are_reported() {
   );
 
   match runner
-    .tick(&[Completion::ok(pending[0].0, Reply::Json(Value::Null))])
+    .tick(&[Completion::ok(
+      pending[0].0,
+      Reply::Json(Value::Null.into()),
+    )])
     .expect("second tick")
   {
     Transition::Exited(Exit::Failed(message)) => {
@@ -1109,7 +1128,10 @@ fn late_handlers_clear_rejections() {
   );
   assert_eq!(
     runner
-      .tick(&[Completion::ok(foreground.0, Reply::Json(Value::Null))])
+      .tick(&[Completion::ok(
+        foreground.0,
+        Reply::Json(Value::Null.into())
+      )])
       .expect("third tick"),
     done(r#""survived""#)
   );

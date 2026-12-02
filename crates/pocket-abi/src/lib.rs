@@ -38,6 +38,7 @@ pub mod base64;
 pub mod buffers;
 pub mod engine;
 mod errno;
+mod json;
 mod kernel;
 pub mod mode;
 pub mod preview1;
@@ -55,6 +56,7 @@ mod waiting;
 use serde::{Deserialize, Serialize};
 
 pub use errno::{Errno, SysError, SysResult};
+pub use json::Json;
 pub use kernel::{Kernel, Library};
 pub use random::splitmix64;
 pub use reply::Reply;

@@ -1,3 +1,4 @@
+use pocket_contracts::VmBytes;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -818,7 +819,7 @@ impl pocket_vfs::FileSystem for Gated {
     }))
   }
 
-  fn write(&self, _node: NodeId, _offset: u64, _data: Vec<u8>) -> Op<u64> {
+  fn write(&self, _node: NodeId, _offset: u64, _data: VmBytes) -> Op<u64> {
     Op::Ready(Err(pocket_abi::SysError::read_only("/gated")))
   }
 
@@ -846,14 +847,14 @@ impl pocket_vfs::FileSystem for Gated {
     &self,
     _node: NodeId,
     name: &str,
-    value: Option<serde_json::Value>,
+    value: Option<pocket_contracts::VmBuffer<pocket_abi::Json>>,
   ) -> Op<serde_json::Value> {
     if !name.starts_with("gated.") {
       return Op::Ready(Err(pocket_abi::SysError::unsupported(name)));
     }
     let mut controls = self.controls.lock().expect("controls");
     if let Some(value) = value {
-      controls.insert(name.to_owned(), value);
+      controls.insert(name.to_owned(), value.to_value().expect("JSON"));
     }
     if name == "gated.fail" {
       return Op::err(pocket_abi::SysError::invalid("failed after changing state"));
@@ -910,10 +911,10 @@ fn control(
     .request(Request::Control {
       path: path.into(),
       name: name.to_owned(),
-      value,
+      value: value.map(Into::into),
     })
     .map(|reply| match reply {
-      Reply::Json(value) => value,
+      Reply::Json(value) => value.to_value().expect("JSON"),
       other => panic!("expected json, got {other:?}"),
     })
 }
@@ -987,7 +988,7 @@ fn policy_can_deny_guest_controls_by_name() {
       Request::Control {
         path: "/gated".into(),
         name: name.to_owned(),
-        value: Some(serde_json::json!(1)),
+        value: Some(serde_json::json!(1).into()),
       },
     )
   };
@@ -997,7 +998,10 @@ fn policy_can_deny_guest_controls_by_name() {
     Err(Errno::Eacces)
   );
   assert_eq!(sandbox.unrecorded(), []);
-  assert_eq!(set("gated.open"), Ok(Reply::Json(serde_json::json!(1))));
+  assert_eq!(
+    set("gated.open"),
+    Ok(Reply::Json(serde_json::json!(1).into()))
+  );
 }
 
 #[test]
@@ -1083,7 +1087,7 @@ fn undeclared_controls_are_refused_before_execution_when_contained() {
     let request = Request::Control {
       path: "/gated/file".into(),
       name: "gated.message".into(),
-      value,
+      value: value.map(Into::into),
     };
     assert_eq!(
       sandbox.root().block(request.clone()).unwrap_err().errno,
@@ -1105,7 +1109,7 @@ fn admitted_controls_keep_their_effect_even_if_the_backend_fails() {
   let request = Request::Control {
     path: "/gated/file".into(),
     name: "gated.fail".into(),
-    value: Some(serde_json::json!(1)),
+    value: Some(serde_json::json!(1).into()),
   };
   assert_eq!(
     sandbox.root().block(request.clone()).unwrap_err().errno,
@@ -1140,7 +1144,7 @@ fn held_controls_still_need_effect_admission_after_release() {
     let request = Request::Control {
       path: "/gated/file".into(),
       name: "gated.message".into(),
-      value: Some(serde_json::json!(1)),
+      value: Some(serde_json::json!(1).into()),
     };
     let mut guest = sandbox.root();
     assert_eq!(guest.submit(7, request.clone()), None);
@@ -1157,7 +1161,10 @@ fn held_controls_still_need_effect_admission_after_release() {
       assert_eq!(*gated.controls.lock().unwrap(), BTreeMap::new());
       assert_eq!(sandbox.unrecorded(), []);
     } else {
-      assert_eq!(ready[0].result, Ok(Reply::Json(serde_json::json!(1))));
+      assert_eq!(
+        ready[0].result,
+        Ok(Reply::Json(serde_json::json!(1).into()))
+      );
       assert_eq!(gated.controls.lock().unwrap()["gated.message"], 1);
       assert_eq!(sandbox.unrecorded().len(), 1);
       assert_eq!(
@@ -1210,7 +1217,7 @@ fn guests_cannot_enable_content_addressed_merge_rules() {
           .block(Request::Control {
             path: "/".into(),
             name: pocket_vfs::ADDRESSED.into(),
-            value: Some(value),
+            value: Some(value.into()),
           })
           .map_err(|error| error.errno),
         Err(Errno::Eacces)
@@ -1244,8 +1251,13 @@ fn guest_control_cannot_disable_conflicting_write_validation() {
   fs.checkout(Some(&base)).wait().unwrap();
   let other = store.checkout(Some(&base)).unwrap();
   let node = fs.lookup(fs.root(), "file").wait().unwrap();
-  fs.write(node, 0, b"ours".to_vec()).wait().unwrap();
-  other.write(node, 0, b"them".to_vec()).wait().unwrap();
+  fs.write(node, 0, VmBytes::unbudgeted(b"ours".to_vec()))
+    .wait()
+    .unwrap();
+  other
+    .write(node, 0, VmBytes::unbudgeted(b"them".to_vec()))
+    .wait()
+    .unwrap();
   let staged = fs.stage().wait().unwrap().unwrap();
   let head = other.stage().wait().unwrap().unwrap().next;
   assert_eq!(

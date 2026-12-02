@@ -5,6 +5,7 @@ use std::task::{Context, Poll, Waker};
 use pocket_abi::{Errno, ExitStatus, Pid, ROOT_PID, Signal, SysError, SysResult};
 
 use crate::sandbox::Process;
+use crate::wait::WaitList;
 use pocket_store::{ProcessEntry, ProcessTableState};
 
 /// The exit code of a process that was killed with `SIGKILL`: 128 plus 9.
@@ -152,7 +153,7 @@ pub(crate) fn too_many(limit: usize) -> SysError {
 struct Entry {
   parent: Option<Pid>,
   status: Option<ExitStatus>,
-  waiters: Vec<Waker>,
+  waiters: WaitList,
 }
 
 /// The host's own context: it makes requests and can spawn and wait for
@@ -215,7 +216,7 @@ impl Table {
         Entry {
           parent: entry.parent,
           status: entry.status,
-          waiters: Vec::new(),
+          waiters: WaitList::default(),
         },
       );
     }
@@ -341,7 +342,7 @@ impl Table {
     self
       .entries
       .get_mut(&parent)
-      .map_or_else(Vec::new, |parent| std::mem::take(&mut parent.waiters))
+      .map_or_else(Vec::new, |parent| parent.waiters.take())
   }
 
   pub(crate) fn reap(
@@ -349,6 +350,7 @@ impl Table {
     parent: Pid,
     pid: Option<Pid>,
     no_hang: bool,
+    key: &mut Option<u64>,
     context: &Context<'_>,
   ) -> Poll<SysResult<Option<(Pid, ExitStatus)>>> {
     let children: Vec<(Pid, Option<ExitStatus>)> = self
@@ -377,14 +379,17 @@ impl Table {
     if no_hang {
       return Poll::Ready(Ok(None));
     }
-    if let Some(entry) = self.entries.get_mut(&parent)
-      && !entry
-        .waiters
-        .iter()
-        .any(|waiter| waiter.will_wake(context.waker()))
-    {
-      entry.waiters.push(context.waker().clone());
+    if let Some(entry) = self.entries.get_mut(&parent) {
+      entry.waiters.register(key, context.waker());
     }
     Poll::Pending
+  }
+
+  /// Removes `parent`'s waiter registered under `key`, which has stopped
+  /// waiting.
+  pub(crate) fn stop_waiting(&mut self, parent: Pid, key: u64) {
+    if let Some(entry) = self.entries.get_mut(&parent) {
+      entry.waiters.remove(key);
+    }
   }
 }

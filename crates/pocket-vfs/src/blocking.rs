@@ -16,7 +16,9 @@ use pocket_abi::{
 };
 
 use crate::Op;
-use crate::fs::{Attr, FileSystem, NodeId, Page};
+use pocket_contracts::{VmBuffer, VmBytes};
+
+use crate::fs::{Attr, FileSystem, NodeId, Page, Replaced};
 use crate::objects::Objects;
 use crate::txn::{ReadSet, Staged, Txn, Version};
 
@@ -517,11 +519,12 @@ impl<T: FileSystem + ?Sized + 'static> FileSystem for Offload<T> {
     self.call(move |fs| fs.read(node, offset, len))
   }
 
-  fn write(&self, node: NodeId, offset: u64, data: Vec<u8>) -> Op<u64> {
+  // The closure owns `data`, charged, until a pool thread has written it.
+  fn write(&self, node: NodeId, offset: u64, data: VmBytes) -> Op<u64> {
     self.call(move |fs| fs.write(node, offset, data))
   }
 
-  fn append(&self, node: NodeId, data: Vec<u8>) -> Op<u64> {
+  fn append(&self, node: NodeId, data: VmBytes) -> Op<u64> {
     self.call(move |fs| fs.append(node, data))
   }
 
@@ -548,15 +551,9 @@ impl<T: FileSystem + ?Sized + 'static> FileSystem for Offload<T> {
     self.call(move |fs| fs.unlink(dir, &name, kind))
   }
 
-  fn replace(
-    &self,
-    dir: NodeId,
-    name: &str,
-    data: &[u8],
-    mode: u32,
-  ) -> Op<Option<NodeId>> {
-    let (name, data) = (name.to_owned(), data.to_vec());
-    self.call(move |fs| fs.replace(dir, &name, &data, mode))
+  fn replace(&self, dir: NodeId, name: &str, data: VmBytes, mode: u32) -> Op<Replaced> {
+    let name = name.to_owned();
+    self.call(move |fs| fs.replace(dir, &name, data, mode))
   }
 
   fn open(&self, node: NodeId) -> Op<()> {
@@ -592,7 +589,7 @@ impl<T: FileSystem + ?Sized + 'static> FileSystem for Offload<T> {
     &self,
     node: NodeId,
     name: &str,
-    value: Option<&serde_json::Value>,
+    value: Option<&pocket_abi::Json>,
   ) -> SysResult<pocket_abi::Effect> {
     self.inner.control_effect(node, name, value)
   }
@@ -601,7 +598,7 @@ impl<T: FileSystem + ?Sized + 'static> FileSystem for Offload<T> {
     &self,
     node: NodeId,
     name: &str,
-    value: Option<serde_json::Value>,
+    value: Option<VmBuffer<pocket_abi::Json>>,
   ) -> Op<serde_json::Value> {
     let name = name.to_owned();
     self.call(move |fs| fs.control(node, &name, value))

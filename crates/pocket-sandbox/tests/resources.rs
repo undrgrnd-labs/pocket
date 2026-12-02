@@ -252,7 +252,12 @@ impl pocket_vfs::FileSystem for Liar {
     })
   }
 
-  fn write(&self, _node: NodeId, _offset: u64, _data: Vec<u8>) -> Op<u64> {
+  fn write(
+    &self,
+    _node: NodeId,
+    _offset: u64,
+    _data: pocket_contracts::VmBytes,
+  ) -> Op<u64> {
     Op::Ready(Err(pocket_abi::SysError::read_only("/liar")))
   }
 

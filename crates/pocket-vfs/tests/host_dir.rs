@@ -504,7 +504,7 @@ fn concurrent_create_collisions_preserve_read_only_files() {
 fn modes_are_the_hosts_with_only_the_permission_bits() {
   use std::os::unix::fs::PermissionsExt;
   let dir = host();
-  let fs = writable(&dir);
+  let fs = HostDir::writable(dir.path()).unwrap().host_exec();
   let root = fs.root();
   let script = wait(fs.create(root, "run.sh", Kind::File, 0o755, true)).unwrap();
   assert_eq!(wait(fs.getattr(script)).unwrap().mode, 0o755);

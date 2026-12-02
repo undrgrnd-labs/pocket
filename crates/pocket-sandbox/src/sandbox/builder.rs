@@ -64,6 +64,16 @@ impl Builder {
     self
   }
 
+  /// Lets processes exec files from the mount at `path`, `/` for the root.
+  /// Every mount is `noexec` until it's named here: a spawn of a file on
+  /// any other mount fails with `EACCES`, whatever its mode says, as does a
+  /// script whose interpreter is on one. [`build`](Self::build) fails if
+  /// nothing is mounted at `path`.
+  pub fn exec(mut self, path: &str) -> Self {
+    self.exec_mounts.insert(path.to_owned());
+    self
+  }
+
   /// Commits to `manifests`, a log that may already have generations. If it
   /// has a head, [`build`](Self::build) checks every mount out at that
   /// generation's version and brings back the root's held calls. It doesn't
@@ -329,6 +339,9 @@ impl Builder {
     }
     for (path, identity) in self.mount_identities {
       vfs.mount_identity(&path, identity)?;
+    }
+    for path in self.exec_mounts {
+      vfs.allow_exec(&path)?;
     }
     let stored = if initial.is_none() {
       manifests.head().wait()?

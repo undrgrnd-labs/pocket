@@ -383,6 +383,7 @@ impl Launcher for Running {
 fn cancelled_waits_for_a_child_leave_no_wakers_behind() {
   let children = Running::default();
   let sandbox = Sandbox::builder()
+    .exec("/")
     .launcher(children.clone())
     .build()
     .expect("sandbox");

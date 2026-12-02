@@ -155,6 +155,11 @@ impl Inner {
       if metadata.kind != Kind::File || metadata.mode & 0o111 == 0 {
         return Err(SysError::denied(format!("{located}: permission denied")));
       }
+      if !self.world.vfs.executable(loc) {
+        return Err(SysError::denied(format!(
+          "{located}: permission denied, its mount doesn't allow exec"
+        )));
+      }
       // The first bytes say what the file is, and so how big it may be,
       // before the rest is read: the image stays in memory until the child
       // runs, and a file that's neither Wasm nor a script isn't read at all.

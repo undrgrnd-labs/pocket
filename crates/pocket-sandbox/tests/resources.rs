@@ -643,7 +643,11 @@ fn spawn_with(program: &str, fds: Vec<(u32, u32)>) -> Request {
 
 #[test]
 fn a_child_cannot_be_given_more_fds_than_the_cap() {
-  let sandbox = Sandbox::builder().launcher(Exits).build().expect("sandbox");
+  let sandbox = Sandbox::builder()
+    .exec("/")
+    .launcher(Exits)
+    .build()
+    .expect("sandbox");
   ok(&sandbox, write("/run", "#!/bin/sh\n"));
   ok(
     &sandbox,

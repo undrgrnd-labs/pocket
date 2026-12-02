@@ -236,6 +236,9 @@ pub struct HostDir {
   /// judged and being made.
   shape: RwLock<()>,
   writable: bool,
+  /// Whether a guest may set a file's execute bits on the host. Off unless
+  /// [`host_exec`](HostDir::host_exec) turns it on.
+  host_exec: bool,
   case_sensitive: bool,
   /// Runs while a symlink is being made, after its target is judged.
   #[cfg(test)]
@@ -248,6 +251,7 @@ impl std::fmt::Debug for HostDir {
       .debug_struct("HostDir")
       .field("root", &self.root)
       .field("writable", &self.writable)
+      .field("host_exec", &self.host_exec)
       .field("case_sensitive", &self.case_sensitive)
       .finish_non_exhaustive()
   }
@@ -610,10 +614,29 @@ impl HostDir {
       }),
       shape: RwLock::new(()),
       writable,
+      host_exec: false,
       case_sensitive,
       #[cfg(test)]
       judged: Mutex::new(None),
     })
+  }
+
+  /// Lets a guest set a file's execute bits on the host, so that `chmod +x`
+  /// in the sandbox makes the host file executable too. Off by default: a
+  /// file a guest made executable in a mounted directory would run outside
+  /// the sandbox the next time a host tool reached it, such as a hook in a
+  /// mounted git repository. A file the host made executable stays so, and
+  /// directories keep their search bits either way.
+  #[must_use]
+  pub fn host_exec(mut self) -> Self {
+    self.host_exec = true;
+    self
+  }
+
+  /// `mode` as a regular file gets it on the host: without its execute bits
+  /// unless [`host_exec`](Self::host_exec) is on.
+  fn file_mode(&self, mode: u32) -> u32 {
+    if self.host_exec { mode } else { mode & !0o111 }
   }
 
   fn table(&self) -> MutexGuard<'_, Table> {
@@ -1000,10 +1023,11 @@ impl HostDir {
     match kind {
       Kind::File => {
         let flags = opened(OFlags::RDWR | OFlags::CREATE | OFlags::EXCL);
-        match rustix::fs::openat(&at.fd, name, flags, perms(mode)) {
+        let host_mode = self.file_mode(mode);
+        match rustix::fs::openat(&at.fd, name, flags, perms(host_mode)) {
           Ok(fd) => {
             // The mode as asked for, not as the host's umask left it.
-            rustix::fs::fchmod(&fd, perms(mode)).map_err(fault)?;
+            rustix::fs::fchmod(&fd, perms(host_mode)).map_err(fault)?;
             let stat = rustix::fs::fstat(&fd).map_err(fault)?;
             let node = self.table().found(dir, name, Key::of(&stat));
             if mode & 0o600 != 0o600 {
@@ -1187,6 +1211,11 @@ impl HostDir {
       }
     }
     if let Some(mode) = attr.mode {
+      let mode = if file_type(&place.stat) == FileType::RegularFile {
+        self.file_mode(mode)
+      } else {
+        mode
+      };
       Self::set_mode(
         place.dir.as_fd(),
         &place.name,
@@ -1484,7 +1513,8 @@ mod tests {
 
   #[test]
   fn setuid_setgid_and_sticky_bits_stay_off_the_host() {
-    let (dir, fs) = mount();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fs = HostDir::writable(dir.path()).expect("host dir").host_exec();
     let root = fs.root();
 
     let created = fs
@@ -1508,6 +1538,47 @@ mod tests {
       .wait()
       .unwrap();
     assert_eq!(host_mode(&dir.path().join("shared")), 0o777);
+  }
+
+  #[test]
+  fn a_guest_cannot_make_a_host_file_executable() {
+    let (dir, fs) = mount();
+    let root = fs.root();
+
+    let created = fs
+      .create(root, "hook", Kind::File, 0o755, true)
+      .wait()
+      .unwrap();
+    assert_eq!(host_mode(&dir.path().join("hook")), 0o644);
+
+    fs.setattr(
+      created,
+      Attr {
+        mode: Some(0o777),
+        ..Attr::default()
+      },
+    )
+    .wait()
+    .unwrap();
+    assert_eq!(host_mode(&dir.path().join("hook")), 0o666);
+
+    // Directories keep their search bits.
+    fs.create(root, "hooks", Kind::Directory, 0o755, true)
+      .wait()
+      .unwrap();
+    assert_eq!(host_mode(&dir.path().join("hooks")), 0o755);
+  }
+
+  #[test]
+  fn a_host_executable_file_stays_executable() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, fs) = mount();
+    let path = dir.path().join("build.sh");
+    std::fs::write(&path, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let node = fs.lookup(fs.root(), "build.sh").wait().unwrap();
+    assert_eq!(fs.getattr(node).wait().unwrap().mode & 0o777, 0o755);
   }
 
   #[test]

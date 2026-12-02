@@ -1327,7 +1327,11 @@ fn child_processes_cannot_mark_content_addressed_memory() {
   }
 
   let child = HeldChild::default();
-  let sandbox = Sandbox::builder().launcher(child.clone()).build().unwrap();
+  let sandbox = Sandbox::builder()
+    .exec("/")
+    .launcher(child.clone())
+    .build()
+    .unwrap();
   sandbox
     .write_file("/child", b"#!/missing/interpreter\n", 0o755)
     .unwrap();

@@ -2,6 +2,7 @@
 //! before anything is allocated, and an offset near `u64::MAX` can't
 //! overflow.
 
+use pocket_contracts::VmBytes;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -38,15 +39,17 @@ fn refuses_huge_offsets(fs: &dyn FileSystem) {
     .create(fs.root(), "f", Kind::File, 0o644, false)
     .wait()
     .unwrap();
-  fs.write(node, 0, b"abc".to_vec()).wait().unwrap();
+  fs.write(node, 0, VmBytes::unbudgeted(b"abc".to_vec()))
+    .wait()
+    .unwrap();
   for huge in HUGE {
     let error = fs
-      .write(node, huge, b"x".to_vec())
+      .write(node, huge, VmBytes::unbudgeted(b"x".to_vec()))
       .wait()
       .expect_err("write");
     assert_eq!(error.errno, Errno::Efbig, "write at {huge}");
     let error = fs
-      .write(node, huge - 1, b"xy".to_vec())
+      .write(node, huge - 1, VmBytes::unbudgeted(b"xy".to_vec()))
       .wait()
       .expect_err("write");
     assert_eq!(error.errno, Errno::Efbig, "write across {huge}");

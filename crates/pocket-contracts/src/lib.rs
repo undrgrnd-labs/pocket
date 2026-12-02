@@ -12,4 +12,4 @@ pub use host::{Caller, Calling, Host, OutboxEntry};
 pub use network::{FetchRequest, FetchResponse, Network, method_effect};
 pub use op::Op;
 pub use policy::{Policy, Verdict};
-pub use vm_buffer::{HeapSize, VmBuffer, VmBytes};
+pub use vm_buffer::{HeapSize, VmBuffer, VmBytes, allocated, map_nodes};

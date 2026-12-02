@@ -670,7 +670,7 @@ impl Host for Tickets {
     &self,
     _caller: &Caller,
     _name: &str,
-    _arguments: Value,
+    _arguments: VmBuffer<pocket_abi::Json>,
     _effect: Effect,
   ) -> Op<Value> {
     Op::ok(json!({ "id": "pending" }))
@@ -695,7 +695,7 @@ fn open_ticket(sandbox: &Sandbox, title: &str) {
   sandbox
     .request(Request::Call {
       name: "tickets.create".to_owned(),
-      arguments: json!({ "title": title }),
+      arguments: json!({ "title": title }).into(),
       effect: None,
     })
     .expect("staged call");
@@ -711,7 +711,9 @@ fn a_call_whose_arguments_nest_too_deep_is_refused_before_anything_records_it() 
     .expect("sandbox");
   let call = |depth: usize| Request::Call {
     name: "tickets.create".to_owned(),
-    arguments: (0..depth).fold(json!(null), |value, _| json!([value])),
+    arguments: (0..depth)
+      .fold(json!(null), |value, _| json!([value]))
+      .into(),
     effect: None,
   };
   let limit = pocket_abi::buffers::MAX_NESTING;
@@ -742,7 +744,7 @@ impl Host for Pager {
     &self,
     _caller: &Caller,
     _name: &str,
-    _arguments: Value,
+    _arguments: VmBuffer<pocket_abi::Json>,
     _effect: Effect,
   ) -> Op<Value> {
     Op::ok(json!({ "paged": true }))
@@ -753,7 +755,7 @@ fn page(sandbox: &Sandbox, effect: Option<Effect>) {
   sandbox
     .request(Request::Call {
       name: "pager.page".to_owned(),
-      arguments: json!({}),
+      arguments: json!({}).into(),
       effect,
     })
     .expect("page");
@@ -830,7 +832,7 @@ fn receipt_only_hosts_retain_entries_until_a_publisher_delivers_them() {
       &self,
       caller: &Caller,
       name: &str,
-      arguments: Value,
+      arguments: VmBuffer<pocket_abi::Json>,
       effect: Effect,
     ) -> Op<Value> {
       Tickets::default().call(caller, name, arguments, effect)
@@ -901,7 +903,7 @@ fn staged_fetches_are_sent_after_commit_with_an_idempotency_key() {
       request: VmBuffer<FetchRequest>,
       _budget: Budget,
     ) -> Op<VmBuffer<FetchResponse>> {
-      self.sent.lock().expect("lock").push(request.into_inner());
+      self.sent.lock().expect("lock").push(request.uncharged());
       Op::ok(FetchResponse::unbudgeted(201, Vec::new(), Vec::new()))
     }
   }
@@ -1032,8 +1034,8 @@ fn pruning_a_log_in_memory_keeps_what_is_pinned() {
       vec![OutboxEntry {
         sequence: 1,
         tool: "tickets.open".to_owned(),
-        arguments: json!({}),
-        receipt: Value::Null,
+        arguments: json!({}).into(),
+        receipt: Value::Null.into(),
         key: None,
       }]
     } else {
@@ -1639,7 +1641,12 @@ impl pocket_vfs::FileSystem for Unadoptable {
     self.0.read(node, offset, len)
   }
 
-  fn write(&self, node: pocket_vfs::NodeId, offset: u64, data: Vec<u8>) -> Op<u64> {
+  fn write(
+    &self,
+    node: pocket_vfs::NodeId,
+    offset: u64,
+    data: pocket_contracts::VmBytes,
+  ) -> Op<u64> {
     self.0.write(node, offset, data)
   }
 

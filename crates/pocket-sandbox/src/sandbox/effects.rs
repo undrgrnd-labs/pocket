@@ -2,7 +2,7 @@ use super::{COMMIT_ATTEMPTS, Common, Inner, Process, Slot, unsupported};
 use crate::{Budget, EffectRecord, OutboxEntry};
 use crate::{FetchRequest, FetchResponse};
 use pocket_abi::{
-  Body, Effect, Errno, RecoveryAction, RecoveryIssue, Reply, Request, ResponseMode,
+  Body, Effect, Errno, Json, RecoveryAction, RecoveryIssue, Reply, Request, ResponseMode,
   SysError, SysResult, TransactionOutcome, lock,
 };
 use pocket_contracts::VmBuffer;
@@ -508,8 +508,9 @@ impl Inner {
       .network
       .clone()
       .ok_or_else(|| SysError::unsupported("no network can deliver a staged fetch"))?;
-    let field = |name: &str| entry.arguments.get(name).cloned().unwrap_or(Value::Null);
     let decode = |error: serde_json::Error| SysError::invalid(error.to_string());
+    let arguments = entry.arguments.to_value().map_err(decode)?;
+    let field = |name: &str| arguments.get(name).cloned().unwrap_or(Value::Null);
     let mut headers: Vec<(String, String)> =
       serde_json::from_value(field("headers")).map_err(decode)?;
     headers.push(("idempotency-key".to_owned(), key.to_owned()));
@@ -585,14 +586,16 @@ impl Inner {
     self.admitted(call, effect);
 
     if effect == Effect::Staged {
-      let fetch = fetch.into_inner();
-      let arguments = serde_json::json!({
-        "method": fetch.method,
-        "url": fetch.url,
-        "headers": fetch.headers,
-        "body": body_to_json(fetch.body),
+      // The entry's arguments take over the fetch's charge.
+      let arguments = fetch.map(|fetch| {
+        Json::from_value(&serde_json::json!({
+          "method": fetch.method,
+          "url": fetch.url,
+          "headers": fetch.headers,
+          "body": body_to_json(fetch.body),
+        }))
       });
-      self.stage(FETCH_TOOL, arguments, Value::Null, true)?;
+      self.stage(FETCH_TOOL, arguments, Json::null(), true)?;
       return Ok(Reply::Response {
         status: 202,
         headers: Vec::new(),
@@ -607,11 +610,14 @@ impl Inner {
     if let Some(call) = call {
       lock(&self.pending).calls.arrived(call, response.size());
     }
+    // `arrived` has made the call's reply room the response's size, and the
+    // reply holds the bytes under it from here; a call the engine waits for
+    // hands them straight to the guest.
     let FetchResponse {
       status,
       headers,
       body,
-    } = response.into_inner();
+    } = response.uncharged();
     Ok(Reply::Response {
       status,
       headers,
@@ -630,28 +636,32 @@ impl Inner {
     Ok(())
   }
 
-  /// Adds an entry to the outbox, charged to the sandbox's budget: with
-  /// `refuse`, refused with `EAGAIN` if the budget has no room, for a call
-  /// not yet made, and otherwise counted whatever the limit.
+  /// Adds an entry to the outbox, charged to the sandbox's budget. Its
+  /// `arguments` bring their charge with them, which moves to the sandbox's
+  /// budget if it's elsewhere: with `refuse`, refused with `EAGAIN` if the
+  /// budget has no room, for a call not yet made, and otherwise counted
+  /// whatever the limit.
   fn stage(
     &self,
     tool: &str,
-    arguments: Value,
-    receipt: Value,
+    arguments: VmBuffer<Json>,
+    receipt: Json,
     refuse: bool,
   ) -> SysResult<()> {
-    let entry = OutboxEntry {
+    let mut entry = arguments.map(|arguments| OutboxEntry {
       sequence: 0,
       tool: tool.to_owned(),
       arguments,
       receipt,
       key: None,
-    };
-    let mut entry = if refuse {
-      VmBuffer::new(&self.world.budget, entry).map_err(outbox_full)?
-    } else {
-      VmBuffer::kept(&self.world.budget, entry)
-    };
+    });
+    if !entry.charged_to(&self.world.budget) {
+      if refuse {
+        entry.recharge(&self.world.budget).map_err(outbox_full)?;
+      } else {
+        entry = entry.move_to(&self.world.budget);
+      }
+    }
     let mut common = self.common();
     let sequence = common.next_sequence()?;
     entry.update(|entry| entry.sequence = sequence);
@@ -659,24 +669,31 @@ impl Inner {
     Ok(())
   }
 
+  /// Serves a tool call. Its arguments go to the host still charged, taken
+  /// out of the request rather than copied.
   pub(super) async fn call(
     self: &Arc<Self>,
-    request: &Request,
+    mut request: VmBuffer<Request>,
     call: Option<Slot>,
-    name: &str,
-    arguments: &Value,
-    effect: Option<Effect>,
   ) -> SysResult<Reply> {
+    let Request::Call {
+      name,
+      arguments,
+      effect,
+    } = &*request
+    else {
+      unreachable!("call is called for Call")
+    };
     let host = self
       .world
       .host
       .clone()
-      .ok_or_else(|| unsupported(request))?;
+      .ok_or_else(|| unsupported(&request))?;
     let descriptor = self
       .world
       .tools
       .iter()
-      .find(|tool| tool.name == name)
+      .find(|tool| tool.name == *name)
       .ok_or_else(|| SysError::new(Errno::Enoent, format!("no tool named {name:?}")))?;
     let effect = effect.unwrap_or(descriptor.default_effect);
     if !descriptor.effects.contains(&effect) {
@@ -684,7 +701,8 @@ impl Inner {
         "{name} does not declare the effect {effect:?}"
       )));
     }
-    self.admit(request, effect)?;
+    let name = name.clone();
+    self.admit(&request, effect)?;
     // A staged call goes in the outbox once the host answers it, so the room
     // for its arguments is taken first: past the limit it doesn't run.
     let room = if effect == Effect::Staged {
@@ -692,14 +710,19 @@ impl Inner {
     } else {
       None
     };
-    self.record(request, effect)?;
+    self.record(&request, effect)?;
     self.admitted(call, effect);
+    let arguments = request.split_off(|request| match request {
+      Request::Call { arguments, .. } => std::mem::take(arguments),
+      _ => unreachable!("call is called for Call"),
+    });
     let caller = crate::host::caller(Process::unowned(Arc::clone(self)));
-    let value = host.call(&caller, name, arguments.clone(), effect).await?;
+    let value = host.call(&caller, &name, arguments, effect).await?;
+    let value = Json::from_value(&value);
     if let Some(room) = room {
       // The receipt comes from the host, so the entry is counted whatever
-      // the limit; the room its arguments took is given back as it is.
-      self.stage(name, room.into_inner(), value.clone(), false)?;
+      // the limit; the room its arguments took becomes the entry's.
+      self.stage(&name, room, value.clone(), false)?;
     }
     Ok(Reply::Json(value))
   }

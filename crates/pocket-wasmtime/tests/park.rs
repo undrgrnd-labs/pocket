@@ -39,7 +39,7 @@ fn a_parked_engine_resumes_on_another_thread() {
         .expect("unpark");
     runner.tick(&[Completion::ok(
       call,
-      Reply::Json(json!({ "resumed": true })),
+      Reply::Json(json!({ "resumed": true }).into()),
     )])
   })
   .join()

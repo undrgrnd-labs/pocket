@@ -139,7 +139,7 @@ pub enum Request {
     path: PathRef,
     name: String,
     #[serde(default)]
-    value: Option<serde_json::Value>,
+    value: Option<crate::Json>,
   },
   Open {
     path: PathRef,
@@ -279,7 +279,7 @@ pub enum Request {
   Call {
     name: String,
     #[serde(default)]
-    arguments: serde_json::Value,
+    arguments: crate::Json,
     #[serde(default)]
     effect: Option<Effect>,
   },
@@ -335,13 +335,13 @@ impl Request {
   }
 
   /// How deeply the JSON values the request carries nest: a tool call's
-  /// arguments and a control's value. See [`json_nesting`].
+  /// arguments and a control's value. See [`Json::nesting`](crate::Json::nesting).
   pub fn nesting(&self) -> usize {
     match self {
-      Self::Call { arguments, .. } => json_nesting(arguments),
+      Self::Call { arguments, .. } => arguments.nesting(),
       Self::Control {
         value: Some(value), ..
-      } => json_nesting(value),
+      } => value.nesting(),
       _ => 0,
     }
   }

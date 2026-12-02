@@ -604,7 +604,8 @@ impl Inner {
     root.open(node).await?;
     let loc = Loc { mount: index, node };
     let filled = async {
-      self.write_all(loc, 0, orphan.bytes.clone()).await?;
+      let bytes = VmBuffer::kept(&self.world.budget, orphan.bytes.clone());
+      self.write_all(loc, 0, bytes).await?;
       root
         .setattr(
           node,

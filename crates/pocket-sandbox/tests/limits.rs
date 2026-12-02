@@ -249,7 +249,7 @@ fn held_fetches_are_charged_what_their_headers_take_in_memory() {
 fn tool_call(bytes: usize) -> Request {
   Request::Call {
     name: "notes.add".to_owned(),
-    arguments: json!({ "text": "x".repeat(bytes) }),
+    arguments: json!({ "text": "x".repeat(bytes) }).into(),
     effect: None,
   }
 }
@@ -291,7 +291,13 @@ impl Host for Notes {
     vec![ToolDescriptor::new("notes.add", [Effect::Staged])]
   }
 
-  fn call(&self, _: &Caller, _: &str, _: Value, _: Effect) -> Op<Value> {
+  fn call(
+    &self,
+    _: &Caller,
+    _: &str,
+    _: VmBuffer<pocket_abi::Json>,
+    _: Effect,
+  ) -> Op<Value> {
     Op::ok(json!({ "ok": true }))
   }
 }

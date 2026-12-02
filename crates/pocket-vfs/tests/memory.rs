@@ -1,3 +1,4 @@
+use pocket_contracts::VmBytes;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -38,7 +39,9 @@ fn a_durable_checkout_loads_each_file_on_first_read() {
       .create(root, name, Kind::File, 0o644, false)
       .wait()
       .unwrap();
-    fs.write(node, 0, vec![7; size]).wait().unwrap();
+    fs.write(node, 0, VmBytes::unbudgeted(vec![7; size]))
+      .wait()
+      .unwrap();
   }
   let version = fs.stage().wait().unwrap().unwrap().next;
 
@@ -63,7 +66,7 @@ fn a_durable_checkout_loads_each_file_on_first_read() {
   );
 
   // Writing to a loaded file, and staging, still work.
-  fs.write(b, 0, vec![1]).wait().unwrap();
+  fs.write(b, 0, VmBytes::unbudgeted(vec![1])).wait().unwrap();
   let next = fs.stage().wait().unwrap().unwrap().next;
   let fs = reopened.checkout(Some(&next)).unwrap();
   let b = fs.lookup(root, "b").wait().unwrap();
@@ -83,7 +86,13 @@ fn both_create(addressed: bool) -> SysResult<()> {
     .unwrap();
   if addressed {
     ours
-      .control(dir, ADDRESSED, Some(serde_json::Value::Bool(true)))
+      .control(
+        dir,
+        ADDRESSED,
+        Some(pocket_contracts::VmBuffer::unbudgeted(
+          serde_json::Value::Bool(true).into(),
+        )),
+      )
       .wait()
       .unwrap();
   }
@@ -95,7 +104,9 @@ fn both_create(addressed: bool) -> SysResult<()> {
       .create(dir, "same", Kind::File, 0o444, true)
       .wait()
       .unwrap();
-    fs.write(node, 0, b"contents".to_vec()).wait().unwrap();
+    fs.write(node, 0, VmBytes::unbudgeted(b"contents".to_vec()))
+      .wait()
+      .unwrap();
   }
   let head = theirs.stage().wait().unwrap().unwrap().next;
   let staged = ours.stage().wait().unwrap().unwrap();
@@ -116,7 +127,9 @@ fn put_file(fs: &Memory, name: &str, text: &str) {
     .create(root, name, Kind::File, 0o644, false)
     .wait()
     .unwrap();
-  fs.write(node, 0, text.as_bytes().to_vec()).wait().unwrap();
+  fs.write(node, 0, VmBytes::unbudgeted(text.as_bytes().to_vec()))
+    .wait()
+    .unwrap();
 }
 
 fn file(fs: &Memory, name: &str) -> SysResult<String> {
@@ -209,7 +222,10 @@ fn a_restored_tree_keeps_its_base_and_counts_every_difference_as_written() {
 
   let work = store.checkout(Some(&base)).unwrap();
   let edited = work.lookup(work.root(), "edited.txt").wait().unwrap();
-  work.write(edited, 0, b"after!".to_vec()).wait().unwrap();
+  work
+    .write(edited, 0, VmBytes::unbudgeted(b"after!".to_vec()))
+    .wait()
+    .unwrap();
   put_file(&work, "added.txt", "new");
   work
     .unlink(work.root(), "removed.txt", pocket_abi::RemoveKind::File)
@@ -271,7 +287,9 @@ fn stored_files(objects: &Arc<Counting>) -> (MemoryStore, pocket_vfs::Version) {
       .create(root, name, Kind::File, 0o644, false)
       .wait()
       .unwrap();
-    fs.write(node, 0, vec![byte; size]).wait().unwrap();
+    fs.write(node, 0, VmBytes::unbudgeted(vec![byte; size]))
+      .wait()
+      .unwrap();
   }
   let version = fs.stage().wait().unwrap().unwrap().next;
   (
@@ -327,7 +345,9 @@ fn written_bytes_are_never_trimmed() {
 
   // Writing to a stored file makes it the working tree's own.
   let a = fs.lookup(fs.root(), "a").wait().unwrap();
-  fs.write(a, 0, vec![9; 4]).wait().unwrap();
+  fs.write(a, 0, VmBytes::unbudgeted(vec![9; 4]))
+    .wait()
+    .unwrap();
   put_file(&fs, "new", "fresh and uncommitted");
   assert!(fs.resident() >= before + 10_240 + 21);
   assert_eq!(
@@ -389,7 +409,9 @@ fn working_trees_share_their_stores_memory() {
 /// Writes `text` over the start of the existing file `name` at the root.
 fn overwrite(fs: &Memory, name: &str, text: &str) {
   let node = fs.lookup(fs.root(), name).wait().unwrap();
-  fs.write(node, 0, text.as_bytes().to_vec()).wait().unwrap();
+  fs.write(node, 0, VmBytes::unbudgeted(text.as_bytes().to_vec()))
+    .wait()
+    .unwrap();
 }
 
 #[test]
@@ -748,7 +770,10 @@ fn staging_does_not_hold_the_work_lock_during_persistence() {
     let fs = Arc::clone(&fs);
     move || {
       sent
-        .send(fs.write(node, 0, b"after!".to_vec()).wait())
+        .send(
+          fs.write(node, 0, VmBytes::unbudgeted(b"after!".to_vec()))
+            .wait(),
+        )
         .unwrap();
     }
   });
@@ -800,11 +825,15 @@ fn staging_tracks_reads_and_writes_while_objects_are_saved() {
   let watched = fs.lookup(fs.root(), "watched").wait().unwrap();
   let changed = fs.lookup(fs.root(), "changed").wait().unwrap();
   fs.read(watched, 0, 4).wait().unwrap();
-  fs.write(changed, 0, b"staged".to_vec()).wait().unwrap();
+  fs.write(changed, 0, VmBytes::unbudgeted(b"staged".to_vec()))
+    .wait()
+    .unwrap();
   stall.arm(PUTS);
   let (staged, ()) = while_staging(&stall, &fs, move |fs| {
     assert_eq!(fs.read(watched, 0, 4).wait().unwrap(), b"base");
-    fs.write(changed, 0, b"during".to_vec()).wait().unwrap();
+    fs.write(changed, 0, VmBytes::unbudgeted(b"during".to_vec()))
+      .wait()
+      .unwrap();
     put_file(&fs, "new", "late");
   });
   let staged = staged.unwrap().unwrap();
@@ -837,7 +866,10 @@ fn staging_copy_on_write_respects_a_full_dirty_quota() {
   let checked = budget.clone();
   let (staged, error) = while_staging(&stall, &fs, move |fs| {
     assert_eq!(checked.used(), 6);
-    let error = fs.write(node, 0, b"after!".to_vec()).wait().unwrap_err();
+    let error = fs
+      .write(node, 0, VmBytes::unbudgeted(b"after!".to_vec()))
+      .wait()
+      .unwrap_err();
     assert_eq!(checked.used(), 6);
     assert_eq!(fs.read(node, 0, 6).wait().unwrap(), b"before");
     error
@@ -845,7 +877,9 @@ fn staging_copy_on_write_respects_a_full_dirty_quota() {
   assert_eq!(error.errno, Errno::Edquot);
   staged.unwrap().unwrap();
   assert_eq!(budget.used(), 0);
-  fs.write(node, 0, b"after!".to_vec()).wait().unwrap();
+  fs.write(node, 0, VmBytes::unbudgeted(b"after!".to_vec()))
+    .wait()
+    .unwrap();
   assert_eq!(budget.used(), 6);
 }
 
@@ -965,7 +999,9 @@ fn failed_staging_preserves_earlier_staging_and_concurrent_changes() {
     stall.arm(failure);
     stall.fail(failure);
     let (failed, ()) = while_staging(&stall, &fs, move |fs| {
-      fs.write(node, 0, b"new".to_vec()).wait().unwrap();
+      fs.write(node, 0, VmBytes::unbudgeted(b"new".to_vec()))
+        .wait()
+        .unwrap();
       put_file(&fs, "third", "late");
     });
     assert_eq!(failed.unwrap_err().errno, Errno::Eio);
@@ -991,7 +1027,9 @@ fn staging_serializes_transaction_changes_without_blocking_file_writes() {
     let base = fs.stage().wait().unwrap().unwrap();
     fs.adopt(&base, &base.next).wait().unwrap();
     let node = fs.lookup(fs.root(), "file").wait().unwrap();
-    fs.write(node, 0, b"staged".to_vec()).wait().unwrap();
+    fs.write(node, 0, VmBytes::unbudgeted(b"staged".to_vec()))
+      .wait()
+      .unwrap();
     stall.arm(PUTS);
     let (staged, (waiting, result, blocked)) = while_staging(&stall, &fs, move |fs| {
       let (started, running) = std::sync::mpsc::channel();
@@ -1016,7 +1054,9 @@ fn staging_serializes_transaction_changes_without_blocking_file_writes() {
       let blocked = result
         .recv_timeout(std::time::Duration::from_millis(200))
         .is_err();
-      fs.write(node, 0, b"latest".to_vec()).wait().unwrap();
+      fs.write(node, 0, VmBytes::unbudgeted(b"latest".to_vec()))
+        .wait()
+        .unwrap();
       (waiting, result, blocked)
     });
     let staged = staged.unwrap().unwrap();
@@ -1050,7 +1090,10 @@ fn large_tree_metadata_loads_only_the_pages_it_uses() {
       )
       .wait()
       .unwrap();
-    source.write(node, 0, vec![7; 16]).wait().unwrap();
+    source
+      .write(node, 0, VmBytes::unbudgeted(vec![7; 16]))
+      .wait()
+      .unwrap();
   }
   let version = source.stage().wait().unwrap().unwrap().next;
   let store = MemoryStore::durable(MountCaps::VERSIONED, objects.clone())
@@ -1118,7 +1161,9 @@ fn small_edits_save_segments_and_checkpoints_reuse_unmodified_pages() {
   // that changed.
   let mut parent = before.clone();
   let checkpoint = loop {
-    fs.write(node, 0, b"changed".to_vec()).wait().unwrap();
+    fs.write(node, 0, VmBytes::unbudgeted(b"changed".to_vec()))
+      .wait()
+      .unwrap();
     let staged = fs.stage().wait().unwrap().unwrap();
     fs.adopt(&staged, &staged.next).wait().unwrap();
     let new = pages(&staged.next);
@@ -1152,10 +1197,13 @@ fn dirty_quota_is_shared_and_rejections_leave_files_unchanged() {
     .create(second.root(), "b", Kind::File, 0o600, true)
     .wait()
     .unwrap();
-  first.write(a, 0, b"123456".to_vec()).wait().unwrap();
+  first
+    .write(a, 0, VmBytes::unbudgeted(b"123456".to_vec()))
+    .wait()
+    .unwrap();
   assert_eq!(
     second
-      .write(b, 0, b"abc".to_vec())
+      .write(b, 0, VmBytes::unbudgeted(b"abc".to_vec()))
       .wait()
       .unwrap_err()
       .errno,
@@ -1172,7 +1220,10 @@ fn dirty_quota_is_shared_and_rejections_leave_files_unchanged() {
     )
     .wait()
     .unwrap();
-  second.write(b, 0, b"abc".to_vec()).wait().unwrap();
+  second
+    .write(b, 0, VmBytes::unbudgeted(b"abc".to_vec()))
+    .wait()
+    .unwrap();
   assert_eq!(budget.used(), 5);
   drop(first);
   assert_eq!(budget.used(), 3);
@@ -1190,7 +1241,9 @@ fn staging_durable_bytes_returns_quota_without_committing() {
     .create(fs.root(), "a", Kind::File, 0o600, true)
     .wait()
     .unwrap();
-  fs.write(node, 0, b"12345678".to_vec()).wait().unwrap();
+  fs.write(node, 0, VmBytes::unbudgeted(b"12345678".to_vec()))
+    .wait()
+    .unwrap();
   let staged = fs.stage().wait().unwrap().unwrap();
   assert_eq!(budget.used(), 0);
   assert_eq!(fs.base(), None);
@@ -1208,7 +1261,10 @@ fn file_cache_quotas_are_shared_between_stores() {
     .create(source.root(), "a", Kind::File, 0o600, true)
     .wait()
     .unwrap();
-  source.write(node, 0, vec![9; 8]).wait().unwrap();
+  source
+    .write(node, 0, VmBytes::unbudgeted(vec![9; 8]))
+    .wait()
+    .unwrap();
   let version = source.stage().wait().unwrap().unwrap().next;
   let budget = pocket_vfs::MemoryBudget::new(10);
   let first = MemoryStore::durable(MountCaps::VERSIONED, objects.clone())
@@ -1241,7 +1297,7 @@ fn metadata_collection_distinguishes_pages_from_file_payloads() {
       .create(fs.root(), &index.to_string(), Kind::File, 0o600, true)
       .wait()
       .unwrap();
-    fs.write(node, 0, b"{\"format\":999}".to_vec())
+    fs.write(node, 0, VmBytes::unbudgeted(b"{\"format\":999}".to_vec()))
       .wait()
       .unwrap();
   }
@@ -1343,7 +1399,9 @@ fn oversized_directory_encoding_fails_without_discarding_accepted_data() {
     .create(fs.root(), "data", Kind::File, 0o600, true)
     .wait()
     .unwrap();
-  fs.write(node, 0, b"kept".to_vec()).wait().unwrap();
+  fs.write(node, 0, VmBytes::unbudgeted(b"kept".to_vec()))
+    .wait()
+    .unwrap();
   let suffix = "x".repeat(240);
   for index in 0..18_000 {
     fs.link(node, fs.root(), &format!("{index:05}-{suffix}"))
@@ -1389,7 +1447,9 @@ fn staging_keeps_unlinked_open_contents_charged_until_close() {
     .create(fs.root(), "orphan", Kind::File, 0o600, true)
     .wait()
     .unwrap();
-  fs.write(node, 0, b"12345678".to_vec()).wait().unwrap();
+  fs.write(node, 0, VmBytes::unbudgeted(b"12345678".to_vec()))
+    .wait()
+    .unwrap();
   fs.open(node).wait().unwrap();
   fs.unlink(fs.root(), "orphan", pocket_abi::RemoveKind::File)
     .wait()
@@ -1577,7 +1637,11 @@ fn trees_at_the_page_boundary_round_trip() {
         .wait()
         .unwrap();
       source
-        .write(node, 0, format!("contents {index}").into_bytes())
+        .write(
+          node,
+          0,
+          VmBytes::unbudgeted(format!("contents {index}").into_bytes()),
+        )
         .wait()
         .unwrap();
     }
@@ -1607,7 +1671,9 @@ fn trees_at_the_page_boundary_round_trip() {
       .create(fs.root(), "added", Kind::File, 0o600, true)
       .wait()
       .unwrap();
-    fs.write(added, 0, b"added".to_vec()).wait().unwrap();
+    fs.write(added, 0, VmBytes::unbudgeted(b"added".to_vec()))
+      .wait()
+      .unwrap();
     let next = fs.stage().wait().unwrap().unwrap().next;
     let reopened = MemoryStore::durable(MountCaps::VERSIONED, objects)
       .checkout(Some(&next))
@@ -1630,7 +1696,10 @@ fn a_format_one_record_of_more_than_a_page_still_loads() {
     .create(seed.root(), "seed", Kind::File, 0o600, true)
     .wait()
     .unwrap();
-  seed.write(file, 0, b"legacy".to_vec()).wait().unwrap();
+  seed
+    .write(file, 0, VmBytes::unbudgeted(b"legacy".to_vec()))
+    .wait()
+    .unwrap();
   let version = seed.stage().wait().unwrap().unwrap().next;
   let mut record: serde_json::Value =
     serde_json::from_slice(&objects.get(&version.0).wait().unwrap()).unwrap();
@@ -1654,7 +1723,9 @@ fn a_format_one_record_of_more_than_a_page_still_loads() {
     .unwrap();
   let node = fs.lookup(fs.root(), "legacy-1099").wait().unwrap();
   assert_eq!(fs.read(node, 0, 16).wait().unwrap(), b"legacy");
-  fs.write(node, 0, b"edited".to_vec()).wait().unwrap();
+  fs.write(node, 0, VmBytes::unbudgeted(b"edited".to_vec()))
+    .wait()
+    .unwrap();
   let next = fs.stage().wait().unwrap().unwrap().next;
   let (pages, _) =
     MemoryStore::metadata_references(&objects.get(&next.0).wait().unwrap())
@@ -1754,13 +1825,17 @@ fn recursive_unlink_handles_deep_trees() {
         .create(parent, "linked", Kind::File, 0o600, true)
         .wait()
         .unwrap();
-      fs.write(linked, 0, b"linked".to_vec()).wait().unwrap();
+      fs.write(linked, 0, VmBytes::unbudgeted(b"linked".to_vec()))
+        .wait()
+        .unwrap();
       fs.link(linked, root, "kept").wait().unwrap();
       let orphan = fs
         .create(parent, "orphan", Kind::File, 0o600, true)
         .wait()
         .unwrap();
-      fs.write(orphan, 0, b"orphan".to_vec()).wait().unwrap();
+      fs.write(orphan, 0, VmBytes::unbudgeted(b"orphan".to_vec()))
+        .wait()
+        .unwrap();
       fs.open(orphan).wait().unwrap();
       fs.unlink(root, "deep", pocket_abi::RemoveKind::Recursive)
         .wait()
@@ -1817,7 +1892,9 @@ fn directories(conflicts: Conflicts) -> (MemoryStore, Memory, pocket_vfs::Versio
     .create(x, "keep", Kind::File, 0o644, true)
     .wait()
     .unwrap();
-  fs.write(keep, 0, b"precious".to_vec()).wait().unwrap();
+  fs.write(keep, 0, VmBytes::unbudgeted(b"precious".to_vec()))
+    .wait()
+    .unwrap();
   let base = fs.stage().wait().unwrap().unwrap().next;
   fs.checkout(Some(&base)).wait().unwrap();
   (store, fs, base, Dirs { x, d, e })
@@ -2005,7 +2082,9 @@ fn nested(conflicts: Conflicts) -> (MemoryStore, Memory, pocket_vfs::Version, u6
     .unwrap();
   for name in ["old", "kept"] {
     let file = fs.create(b, name, Kind::File, 0o644, true).wait().unwrap();
-    fs.write(file, 0, name.as_bytes().to_vec()).wait().unwrap();
+    fs.write(file, 0, VmBytes::unbudgeted(name.as_bytes().to_vec()))
+      .wait()
+      .unwrap();
   }
   let base = fs.stage().wait().unwrap().unwrap().next;
   fs.checkout(Some(&base)).wait().unwrap();
@@ -2033,9 +2112,15 @@ fn a_write_into_a_directory_the_other_side_removed_puts_it_back() {
       .create(b, "new", Kind::File, 0o644, true)
       .wait()
       .unwrap();
-    ours.write(new, 0, b"ours".to_vec()).wait().unwrap();
+    ours
+      .write(new, 0, VmBytes::unbudgeted(b"ours".to_vec()))
+      .wait()
+      .unwrap();
     let kept = ours.lookup(b, "kept").wait().unwrap();
-    ours.write(kept, 0, b"KEPT".to_vec()).wait().unwrap();
+    ours
+      .write(kept, 0, VmBytes::unbudgeted(b"KEPT".to_vec()))
+      .wait()
+      .unwrap();
     theirs
       .unlink(theirs.root(), "a", pocket_abi::RemoveKind::Recursive)
       .wait()
@@ -2225,5 +2310,7 @@ fn put_in(fs: &Memory, dir: u64, name: &str, text: &str) {
     .create(dir, name, Kind::File, 0o644, true)
     .wait()
     .unwrap();
-  fs.write(node, 0, text.as_bytes().to_vec()).wait().unwrap();
+  fs.write(node, 0, VmBytes::unbudgeted(text.as_bytes().to_vec()))
+    .wait()
+    .unwrap();
 }

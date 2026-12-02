@@ -8,6 +8,7 @@
 //! node identity, to a checkout of the head, as the rule says. The oracle
 //! uses only the public filesystem calls.
 
+use pocket_contracts::VmBytes;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -273,7 +274,8 @@ fn write(fs: &Memory, node: NodeId, contents: &[u8]) -> SysResult<()> {
     },
   )
   .wait()?;
-  fs.write(node, 0, contents.to_vec()).wait()?;
+  fs.write(node, 0, VmBytes::unbudgeted(contents.to_vec()))
+    .wait()?;
   Ok(())
 }
 

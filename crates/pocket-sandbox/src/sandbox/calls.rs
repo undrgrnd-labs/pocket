@@ -152,6 +152,13 @@ impl Calls {
         self.entries.len()
       )));
     }
+    self.charged(request)
+  }
+
+  /// `request`, charged to this table's budget: counted whatever the limit
+  /// if it holds nothing on the heap, and otherwise refused with `EAGAIN`
+  /// if the budget has no room. See [`admit`](Self::admit).
+  pub(super) fn charged(&self, request: Request) -> SysResult<VmBuffer<Request>> {
     if pocket_contracts::HeapSize::heap_size(&request) == 0 {
       return Ok(self.kept(request));
     }
@@ -362,9 +369,11 @@ impl Calls {
         unreachable!("only answered calls are taken");
       };
       bytes = bytes.saturating_add(result.size());
+      // The reply leaves the host for the engine, which copies it into the
+      // guest.
       ready.push(Completion {
         id: call.record.call,
-        result: result.into_inner(),
+        result: result.uncharged(),
       });
     }
     (ready, left)

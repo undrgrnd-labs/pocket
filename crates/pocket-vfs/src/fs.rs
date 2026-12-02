@@ -5,6 +5,8 @@ use pocket_abi::{
   RemoveKind, RenameMode, SysError, SysResult, TimeSet,
 };
 
+use pocket_contracts::{VmBuffer, VmBytes};
+
 use crate::Op;
 
 /// Where a filesystem gets the time for the timestamps it writes.
@@ -65,6 +67,15 @@ pub fn span(offset: u64, len: u64) -> SysResult<Range<usize>> {
 /// One page of a directory listing: its entries, and the cursor to pass to
 /// [`FileSystem::readdir`] for the next page, or `None` after the last.
 pub type Page = (Vec<DirEntry>, Option<String>);
+
+/// What [`FileSystem::replace`] did: replaced the file, whose node it gives,
+/// or declined, giving the bytes back, still charged, for the caller to
+/// write another way.
+#[derive(Debug)]
+pub enum Replaced {
+  Done(NodeId),
+  Declined(VmBytes),
+}
 
 /// A tree of files a sandbox mounts, in the terms of an inode filesystem: a
 /// call names nodes by [`NodeId`] and a directory entry by its directory and
@@ -166,12 +177,19 @@ pub trait FileSystem: Send + Sync {
 
   /// Writes `data` at `offset`, extending the file with zeros if the offset
   /// is past its end, and returns how many bytes it wrote.
-  fn write(&self, node: NodeId, offset: u64, data: Vec<u8>) -> Op<u64>;
+  ///
+  /// `data` comes charged to the budget of whoever wrote it, and stays
+  /// charged as long as the filesystem holds it: a backend that waits
+  /// before it writes, for a thread or for the network, keeps `data` until
+  /// the write is done, and one that keeps the bytes as file contents
+  /// copies them into memory it counts itself, or moves the charge.
+  fn write(&self, node: NodeId, offset: u64, data: VmBytes) -> Op<u64>;
 
   /// Writes all of `data` at the end of the file in one step, so appends that
   /// run at once never land on the same offset (POSIX `O_APPEND`). Returns the
-  /// offset the data starts at.
-  fn append(&self, _node: NodeId, _data: Vec<u8>) -> Op<u64> {
+  /// offset the data starts at. `data` is held as [`write`](Self::write)
+  /// holds it.
+  fn append(&self, _node: NodeId, _data: VmBytes) -> Op<u64> {
     unsupported("appending")
   }
 
@@ -211,17 +229,18 @@ pub trait FileSystem: Send + Sync {
   /// Sets the whole contents of the file `name` in `dir` to `data` in one
   /// step, making it with `mode` if it isn't there, and returns its node. A
   /// backend that can do this without a window in which the file is half
-  /// written should; one that can't returns `None`, and the caller writes a
-  /// temporary file and renames it over the name instead. The default is
-  /// `None`.
+  /// written should; one that can't gives `data` back as
+  /// [`Replaced::Declined`], and the caller writes a temporary file and
+  /// renames it over the name instead. `data` is held as
+  /// [`write`](Self::write) holds it. The default declines.
   fn replace(
     &self,
     _dir: NodeId,
     _name: &str,
-    _data: &[u8],
+    data: VmBytes,
     _mode: u32,
-  ) -> Op<Option<NodeId>> {
-    Op::ok(None)
+  ) -> Op<Replaced> {
+    Op::ok(Replaced::Declined(data))
   }
 
   /// Counts one more open handle on `node`. A node that is open when its
@@ -259,7 +278,7 @@ pub trait FileSystem: Send + Sync {
     &self,
     _node: NodeId,
     _name: &str,
-    _value: Option<&serde_json::Value>,
+    _value: Option<&pocket_abi::Json>,
   ) -> SysResult<Effect> {
     Ok(Effect::Immediate { idempotent: false })
   }
@@ -270,12 +289,13 @@ pub trait FileSystem: Send + Sync {
   /// own names, prefixed with the backend's name (`git.commit.message`), and
   /// return the current value when reading. A control that belongs in a
   /// version should live in the working state, so abort and checkout drop it
-  /// along with the files.
+  /// along with the files. `value` is the guest's JSON text, charged to its
+  /// budget while the filesystem holds it.
   fn control(
     &self,
     _node: NodeId,
     name: &str,
-    _value: Option<serde_json::Value>,
+    _value: Option<VmBuffer<pocket_abi::Json>>,
   ) -> Op<serde_json::Value> {
     unsupported(format_args!("the control {name:?}"))
   }

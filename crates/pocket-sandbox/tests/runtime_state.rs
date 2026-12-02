@@ -328,7 +328,13 @@ impl Host for Publishes {
     }]
   }
 
-  fn call(&self, _: &Caller, _: &str, _: Value, _: Effect) -> Op<Value> {
+  fn call(
+    &self,
+    _: &Caller,
+    _: &str,
+    _: pocket_contracts::VmBuffer<pocket_abi::Json>,
+    _: Effect,
+  ) -> Op<Value> {
     Op::ok(Value::Null)
   }
 
@@ -343,7 +349,7 @@ fn stage(sandbox: &Sandbox) {
     .root()
     .request(Request::Call {
       name: "send".into(),
-      arguments: Value::Null,
+      arguments: Value::Null.into(),
       effect: Some(Effect::Staged),
     })
     .unwrap();
@@ -761,7 +767,7 @@ fn exhausted_effect_identities_fail_without_reusing_a_sequence() {
       .root()
       .request(Request::Call {
         name: "send".into(),
-        arguments: Value::Null,
+        arguments: Value::Null.into(),
         effect: Some(Effect::Staged),
       })
       .unwrap_err();

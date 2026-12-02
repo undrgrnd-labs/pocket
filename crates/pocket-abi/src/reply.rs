@@ -48,7 +48,7 @@ pub enum Reply {
     pipes: [Option<Fd>; 3],
   },
   Waited(Option<(Pid, ExitStatus)>),
-  Json(serde_json::Value),
+  Json(crate::Json),
   Tools(Vec<ToolDescriptor>),
 }
 
@@ -86,5 +86,5 @@ accessors! {
   entries -> (Vec<DirEntry>, Option<String>): Self::Entries { entries, next } => (entries, next);
   spawned -> (Pid, [Option<Fd>; 3]): Self::Spawned { pid, pipes } => (pid, pipes);
   waited -> Option<(Pid, ExitStatus)>: Self::Waited(waited) => waited;
-  json -> serde_json::Value: Self::Json(value) => value;
+  json -> crate::Json: Self::Json(value) => value;
 }

@@ -4,8 +4,8 @@ use super::{Inner, OpenFile, Opened, Slot, Target, unsupported};
 use crate::pipe::pipe;
 use crate::vfs::Loc;
 use pocket_abi::{
-  Errno, Kind, Metadata, OpenFlags, READDIR_PAGE, Reply, Request, SysError, SysResult,
-  lock,
+  Errno, Json, Kind, Metadata, OpenFlags, READDIR_PAGE, Reply, Request, SysError,
+  SysResult, lock,
 };
 use pocket_contracts::VmBuffer;
 use pocket_vfs::{Attr, FILE_READ_CHUNK};
@@ -214,33 +214,7 @@ impl Inner {
       }
       Request::WriteFile { .. } => self.write_file(request).await,
       Request::Mounts => Ok(Reply::Mounts(self.world.vfs.mounts())),
-      Request::Control { path, name, value } => {
-        if name.is_empty() {
-          return Err(SysError::invalid("a control needs a name"));
-        }
-        if name == pocket_vfs::ADDRESSED
-          && value.is_some()
-          && self.pid != crate::process::HOST
-        {
-          return Err(SysError::new(
-            Errno::Eacces,
-            "only the host may mark content-addressed memory",
-          ));
-        }
-        let loc = self
-          .world
-          .vfs
-          .resolve(self.base(path.at)?, &path.path, true)
-          .await?;
-        let fs = self.world.vfs.fs(loc);
-        let effect = fs.control_effect(loc.node, name, value.as_ref())?;
-        self.admit(&request, effect)?;
-        self.record(&request, effect)?;
-        self.admitted(call, effect);
-        Ok(Reply::Json(
-          fs.control(loc.node, name, value.clone()).await?,
-        ))
-      }
+      Request::Control { .. } => self.control(request, call).await,
       Request::Open { path, flags, mode } => {
         // Before open_node, which can create the file.
         self.room(1)?;
@@ -406,11 +380,7 @@ impl Inner {
         Ok(Reply::Mask(previous))
       }
       Request::Yield => Ok(Reply::Unit),
-      Request::Call {
-        name,
-        arguments,
-        effect,
-      } => self.call(&request, call, name, arguments, *effect).await,
+      Request::Call { .. } => self.call(request, call).await,
       Request::List { namespace } => Ok(Reply::Tools(
         self
           .world
@@ -433,26 +403,28 @@ impl Inner {
   }
 }
 
-// The two requests that carry a payload take it out of the request rather
-// than copy it; the request is only read afterwards for its opcode and name.
+// The requests that carry a payload take it out of the request with its
+// share of the charge, rather than copy it, and hand it on charged; the
+// request is only read afterwards for its opcode and name.
 impl Inner {
-  async fn write_file(&self, request: VmBuffer<Request>) -> SysResult<Reply> {
-    // The mount keeps what's written under a budget of its own.
+  async fn write_file(&self, mut request: VmBuffer<Request>) -> SysResult<Reply> {
     let room = self.record_room(&request, None)?;
-    let mut request = request.into_inner();
+    let data = request.split_off(|request| match request {
+      Request::WriteFile { data, .. } => std::mem::take(data),
+      _ => unreachable!("write_file is called for WriteFile"),
+    });
     let Request::WriteFile {
       path,
-      data,
       flags,
       mode,
       atomic,
-    } = &mut request
+      ..
+    } = &*request
     else {
       unreachable!("write_file is called for WriteFile")
     };
     let base = self.base(path.at)?;
     if *atomic {
-      let data = std::mem::take(data);
       let dir = self.atomic_write(base, &path.path, data, *mode).await?;
       self.wrote(&request, dir, room);
       return Ok(Reply::Unit);
@@ -463,7 +435,6 @@ impl Inner {
     };
     let (loc, _) = self.open_node(base, &path.path, flags, *mode).await?;
     self.truncate_open(loc, flags).await?;
-    let data = std::mem::take(data);
     if flags.append {
       self.append(loc, data).await?;
     } else {
@@ -471,6 +442,48 @@ impl Inner {
     }
     self.wrote(&request, loc, room);
     Ok(Reply::Unit)
+  }
+
+  /// Serves a `Control`. A value to set goes to the mount still charged.
+  async fn control(
+    &self,
+    mut request: VmBuffer<Request>,
+    call: Option<Slot>,
+  ) -> SysResult<Reply> {
+    let Request::Control { path, name, value } = &*request else {
+      unreachable!("control is called for Control")
+    };
+    if name.is_empty() {
+      return Err(SysError::invalid("a control needs a name"));
+    }
+    if name == pocket_vfs::ADDRESSED
+      && value.is_some()
+      && self.pid != crate::process::HOST
+    {
+      return Err(SysError::new(
+        Errno::Eacces,
+        "only the host may mark content-addressed memory",
+      ));
+    }
+    let loc = self
+      .world
+      .vfs
+      .resolve(self.base(path.at)?, &path.path, true)
+      .await?;
+    let fs = self.world.vfs.fs(loc);
+    let effect = fs.control_effect(loc.node, name, value.as_ref())?;
+    let name = name.clone();
+    self.admit(&request, effect)?;
+    self.record(&request, effect)?;
+    self.admitted(call, effect);
+    let value = request
+      .split_off(|request| match request {
+        Request::Control { value, .. } => value.take(),
+        _ => unreachable!("control is called for Control"),
+      })
+      .transpose();
+    let reply = fs.control(loc.node, &name, value).await?;
+    Ok(Reply::Json(Json::from_value(&reply)))
   }
 
   pub(super) async fn write_fd(

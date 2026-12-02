@@ -10,6 +10,7 @@ description = "A real HTTP Network for pocket sandboxes: closed by default, with
 workspace = true
 
 [dependencies]
+bytes = "1.12.1"
 pocket-abi.workspace = true
 pocket-contracts.workspace = true
 reqwest.workspace = true

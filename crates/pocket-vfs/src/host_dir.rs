@@ -12,6 +12,7 @@ use pocket_abi::{
   DirEntry, Errno, Kind, LockScope, Metadata, MountCaps, MountFeatures, OWNER,
   RemoveKind, RenameMode, SysError, SysResult, TimeSet, Timestamp, lock, mode,
 };
+use pocket_contracts::VmBytes;
 use rustix::fs::{
   AtFlags, FileType, Mode, OFlags, RenameFlags, Stat, Timespec, Timestamps,
 };
@@ -1414,11 +1415,11 @@ impl FileSystem for HostDir {
     self.read_at(node, offset, len).into()
   }
 
-  fn write(&self, node: NodeId, offset: u64, data: Vec<u8>) -> Op<u64> {
+  fn write(&self, node: NodeId, offset: u64, data: VmBytes) -> Op<u64> {
     self.write_at(node, offset, &data).into()
   }
 
-  fn append(&self, node: NodeId, data: Vec<u8>) -> Op<u64> {
+  fn append(&self, node: NodeId, data: VmBytes) -> Op<u64> {
     self.append_to(node, &data).into()
   }
 
@@ -1615,9 +1616,19 @@ mod tests {
     fs.open(nodes[3]).wait().unwrap();
     assert_eq!(held(&fs), [nodes[1], nodes[2], nodes[3]]);
 
-    assert_eq!(fs.write(nodes[1], 0, b"hi".to_vec()).wait().unwrap(), 2);
+    assert_eq!(
+      fs.write(nodes[1], 0, VmBytes::unbudgeted(b"hi".to_vec()))
+        .wait()
+        .unwrap(),
+      2
+    );
     assert_eq!(fs.read(nodes[1], 0, 10).wait().unwrap(), b"hi");
-    assert_eq!(fs.append(nodes[2], b"x".to_vec()).wait().unwrap(), 0);
+    assert_eq!(
+      fs.append(nodes[2], VmBytes::unbudgeted(b"x".to_vec()))
+        .wait()
+        .unwrap(),
+      0
+    );
     fs.forget(nodes[1]);
     fs.open(nodes[4]).wait().unwrap();
     assert_eq!(held(&fs), [nodes[2], nodes[3], nodes[4]]);
@@ -1630,7 +1641,9 @@ mod tests {
     let root = fs.root();
     let doomed = file(&fs, root, "doomed");
     fs.open(doomed).wait().unwrap();
-    fs.write(doomed, 0, b"still here".to_vec()).wait().unwrap();
+    fs.write(doomed, 0, VmBytes::unbudgeted(b"still here".to_vec()))
+      .wait()
+      .unwrap();
     fs.unlink(root, "doomed", RemoveKind::File).wait().unwrap();
 
     for name in ["a", "b", "c"] {
@@ -1651,12 +1664,16 @@ mod tests {
     let second = file(&fs, root, "second");
     let extra = file(&fs, root, "extra");
     fs.open(first).wait().unwrap();
-    fs.write(first, 0, b"retained".to_vec()).wait().unwrap();
+    fs.write(first, 0, VmBytes::unbudgeted(b"retained".to_vec()))
+      .wait()
+      .unwrap();
     fs.open(second).wait().unwrap();
     let admission = fs.open(extra).wait();
     fs.unlink(root, "first", RemoveKind::File).wait().unwrap();
     assert_eq!(fs.read(first, 0, 100).wait().unwrap(), b"retained");
-    fs.write(first, 8, b"!".to_vec()).wait().unwrap();
+    fs.write(first, 8, VmBytes::unbudgeted(b"!".to_vec()))
+      .wait()
+      .unwrap();
     assert_eq!(fs.getattr(first).wait().unwrap().size, 9);
     assert_eq!(fs.read(first, 0, 100).wait().unwrap(), b"retained!");
     assert_eq!(admission.unwrap_err().errno, Errno::Emfile);
@@ -1672,15 +1689,21 @@ mod tests {
     let other = file(&fs, root, "other");
     let replacement = file(&fs, root, "replacement");
     fs.open(target).wait().unwrap();
-    fs.write(target, 0, b"old".to_vec()).wait().unwrap();
-    fs.write(replacement, 0, b"new".to_vec()).wait().unwrap();
+    fs.write(target, 0, VmBytes::unbudgeted(b"old".to_vec()))
+      .wait()
+      .unwrap();
+    fs.write(replacement, 0, VmBytes::unbudgeted(b"new".to_vec()))
+      .wait()
+      .unwrap();
     fs.open(other).wait().unwrap();
     let admission = fs.open(replacement).wait();
     fs.rename((root, "replacement"), (root, "target"), RenameMode::Replace)
       .wait()
       .unwrap();
     assert_eq!(fs.read(target, 0, 100).wait().unwrap(), b"old");
-    fs.write(target, 3, b"!".to_vec()).wait().unwrap();
+    fs.write(target, 3, VmBytes::unbudgeted(b"!".to_vec()))
+      .wait()
+      .unwrap();
     assert_eq!(fs.getattr(target).wait().unwrap().size, 4);
     assert_eq!(fs.read(target, 0, 100).wait().unwrap(), b"old!");
     assert_eq!(fs.read(replacement, 0, 100).wait().unwrap(), b"new");
@@ -1705,8 +1728,12 @@ mod tests {
     let extra = create("extra");
     assert_eq!(fs.open(extra).wait().unwrap_err().errno, Errno::Emfile);
     assert_eq!(held(&fs), [first, third]);
-    fs.write(first, 0, b"first".to_vec()).wait().unwrap();
-    fs.write(third, 0, b"third".to_vec()).wait().unwrap();
+    fs.write(first, 0, VmBytes::unbudgeted(b"first".to_vec()))
+      .wait()
+      .unwrap();
+    fs.write(third, 0, VmBytes::unbudgeted(b"third".to_vec()))
+      .wait()
+      .unwrap();
     assert_eq!(fs.read(first, 0, 100).wait().unwrap(), b"first");
     assert_eq!(fs.read(third, 0, 100).wait().unwrap(), b"third");
     assert!(dir.path().join("extra").exists());
@@ -1793,9 +1820,16 @@ mod tests {
     let (done, finished) = mpsc::channel();
     std::thread::scope(|scope| {
       scope.spawn(|| {
-        fs.write(free, 0, b"data".to_vec()).wait().unwrap();
+        fs.write(free, 0, VmBytes::unbudgeted(b"data".to_vec()))
+          .wait()
+          .unwrap();
         assert_eq!(fs.read(free, 0, 4).wait().unwrap(), b"data");
-        assert_eq!(fs.append(free, b"!".to_vec()).wait().unwrap(), 4);
+        assert_eq!(
+          fs.append(free, VmBytes::unbudgeted(b"!".to_vec()))
+            .wait()
+            .unwrap(),
+          4
+        );
         assert_eq!(fs.getattr(free).wait().unwrap().size, 5);
         done.send(()).unwrap();
       });
@@ -1808,7 +1842,9 @@ mod tests {
     let (done, finished) = mpsc::channel();
     std::thread::scope(|scope| {
       scope.spawn(|| {
-        fs.write(busy, 0, b"late".to_vec()).wait().unwrap();
+        fs.write(busy, 0, VmBytes::unbudgeted(b"late".to_vec()))
+          .wait()
+          .unwrap();
         done.send(()).unwrap();
       });
       assert!(finished.recv_timeout(Duration::from_millis(200)).is_err());
@@ -1864,7 +1900,7 @@ mod tests {
     let root = fs.root();
     let node = file(&fs, root, "f");
     let error = fs
-      .write(node, MAX_FILE_SIZE, b"x".to_vec())
+      .write(node, MAX_FILE_SIZE, VmBytes::unbudgeted(b"x".to_vec()))
       .wait()
       .unwrap_err();
     assert_eq!(error.errno, Errno::Efbig);
@@ -1877,10 +1913,16 @@ mod tests {
       .unwrap()
       .set_len(MAX_FILE_SIZE)
       .unwrap();
-    let error = fs.append(node, b"x".to_vec()).wait().unwrap_err();
+    let error = fs
+      .append(node, VmBytes::unbudgeted(b"x".to_vec()))
+      .wait()
+      .unwrap_err();
     assert_eq!(error.errno, Errno::Efbig, "{error}");
     fs.open(node).wait().unwrap();
-    let error = fs.append(node, b"x".to_vec()).wait().unwrap_err();
+    let error = fs
+      .append(node, VmBytes::unbudgeted(b"x".to_vec()))
+      .wait()
+      .unwrap_err();
     assert_eq!(error.errno, Errno::Efbig, "{error}");
     fs.forget(node);
     let length = std::fs::metadata(dir.path().join("f")).unwrap().len();
@@ -1927,7 +1969,12 @@ mod tests {
     let path = dir.path().join("write-only");
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
     fs.open(node).wait().unwrap();
-    assert_eq!(fs.write(node, 0, b"data".to_vec()).wait().unwrap(), 4);
+    assert_eq!(
+      fs.write(node, 0, VmBytes::unbudgeted(b"data".to_vec()))
+        .wait()
+        .unwrap(),
+      4
+    );
     assert_eq!(fs.read(node, 0, 4).wait().unwrap_err().errno, Errno::Eacces);
     fs.forget(node);
 
@@ -1939,7 +1986,12 @@ mod tests {
       .unwrap();
     assert_eq!(host_mode(&dir.path().join("no-access")), 0);
     fs.open(made).wait().unwrap();
-    assert_eq!(fs.write(made, 0, b"data".to_vec()).wait().unwrap(), 4);
+    assert_eq!(
+      fs.write(made, 0, VmBytes::unbudgeted(b"data".to_vec()))
+        .wait()
+        .unwrap(),
+      4
+    );
     fs.forget(made);
     std::fs::set_permissions(
       dir.path().join("no-access"),

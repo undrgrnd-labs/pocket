@@ -2664,15 +2664,15 @@ mod tests {
       outbox: vec![OutboxEntry {
         sequence: 2,
         tool: "fetch".into(),
-        arguments: serde_json::json!({"method": "POST"}),
-        receipt: Value::Null,
+        arguments: serde_json::json!({"method": "POST"}).into(),
+        receipt: pocket_abi::Json::null(),
         key: None,
       }],
       sequence: 2,
       effects: vec![EffectRecord::new(
         &pocket_abi::Request::Call {
           name: "messages.post".into(),
-          arguments: serde_json::json!({"message": "already sent"}),
+          arguments: serde_json::json!({"message": "already sent"}).into(),
           effect: None,
         },
         pocket_abi::Effect::Immediate { idempotent: false },
@@ -2923,8 +2923,8 @@ mod tests {
     let entry = OutboxEntry {
       sequence: 1,
       tool: "messages.post".to_owned(),
-      arguments: Value::Null,
-      receipt: Value::Null,
+      arguments: pocket_abi::Json::null(),
+      receipt: pocket_abi::Json::null(),
       key: None,
     };
     child.commit(Some(1), generation(2, vec![entry])).unwrap();
@@ -2959,8 +2959,8 @@ mod tests {
       .map(|sequence| OutboxEntry {
         sequence,
         tool: "publish".into(),
-        arguments: Value::Null,
-        receipt: Value::Null,
+        arguments: pocket_abi::Json::null(),
+        receipt: pocket_abi::Json::null(),
         key: None,
       })
       .collect();

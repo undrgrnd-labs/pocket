@@ -24,7 +24,7 @@ impl Host for Desk {
     &self,
     _caller: &Caller,
     name: &str,
-    _arguments: Value,
+    _arguments: pocket_contracts::VmBuffer<pocket_abi::Json>,
     _effect: Effect,
   ) -> Op<Value> {
     Op::ok(json!({ "called": name }))
@@ -43,7 +43,7 @@ fn write(sandbox: &Sandbox, path: &str) -> SysResult<Reply> {
 fn call(sandbox: &Sandbox, name: &str) -> SysResult<Reply> {
   sandbox.request(Request::Call {
     name: name.to_owned(),
-    arguments: json!({}),
+    arguments: json!({}).into(),
     effect: None,
   })
 }

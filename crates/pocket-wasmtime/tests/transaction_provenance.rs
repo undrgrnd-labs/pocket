@@ -78,7 +78,7 @@ fn guest_settlement_cannot_register_a_transaction_error() {
   assert_eq!(pending.len(), 1);
   assert_eq!(
     runner
-      .tick(&[Completion::ok(pending[0].0, Reply::Json(json!(42)))])
+      .tick(&[Completion::ok(pending[0].0, Reply::Json(json!(42).into()))])
       .expect("actual completion"),
     Transition::Exited(Exit::Done("42".into()))
   );
@@ -100,7 +100,7 @@ fn guest_native_callback_and_decoder_replacements_cannot_brand_errors() {
   assert_eq!(pending.len(), 1);
   assert_eq!(
     runner
-      .tick(&[Completion::ok(pending[0].0, Reply::Json(json!(42)))])
+      .tick(&[Completion::ok(pending[0].0, Reply::Json(json!(42).into()))])
       .expect("actual native callback"),
     Transition::Exited(Exit::Done("42".into()))
   );
@@ -216,7 +216,10 @@ fn parked_engine_retains_private_callbacks_and_authentic_exception_identity() {
     WasmRunner::unpark(Box::new(Queue::new()), Limits::default(), None, &image)
       .expect("unpark");
   let error = runner
-    .tick(&[Completion::ok(pending[0].0, Reply::Json(json!(null)))])
+    .tick(&[Completion::ok(
+      pending[0].0,
+      Reply::Json(json!(null).into()),
+    )])
     .expect_err("preserved outcome");
   assert_eq!(error.transaction, original.transaction);
 }

@@ -2,6 +2,7 @@
 //! suite can't say, such as read-only mounts, staying inside the directory,
 //! open handles outliving their path, modes, times and errors from the host.
 
+use pocket_contracts::VmBytes;
 use std::future::IntoFuture;
 
 use pocket_abi::{
@@ -75,8 +76,14 @@ fn a_read_only_mount_reads_and_refuses_every_change() {
     errno(wait(fs.create(root, "n", Kind::Directory, 0o755, false))),
     denied
   );
-  assert_eq!(errno(wait(fs.write(a, 0, b"x".to_vec()))), denied);
-  assert_eq!(errno(wait(fs.append(a, b"x".to_vec()))), denied);
+  assert_eq!(
+    errno(wait(fs.write(a, 0, VmBytes::unbudgeted(b"x".to_vec())))),
+    denied
+  );
+  assert_eq!(
+    errno(wait(fs.append(a, VmBytes::unbudgeted(b"x".to_vec())))),
+    denied
+  );
   assert_eq!(
     errno(wait(fs.setattr(
       a,
@@ -277,9 +284,12 @@ fn writes_land_on_the_host_and_a_gap_reads_as_zeros() {
   let dir = host();
   let fs = writable(&dir);
   let a = lookup(&fs, fs.root(), "a.txt");
-  assert_eq!(wait(fs.write(a, 1, b"LP".to_vec())).unwrap(), 2);
+  assert_eq!(
+    wait(fs.write(a, 1, VmBytes::unbudgeted(b"LP".to_vec()))).unwrap(),
+    2
+  );
   assert_eq!(on_host(&dir, "a.txt"), b"aLPha");
-  wait(fs.write(a, 8, b"!".to_vec())).unwrap();
+  wait(fs.write(a, 8, VmBytes::unbudgeted(b"!".to_vec()))).unwrap();
   assert_eq!(on_host(&dir, "a.txt"), b"aLPha\0\0\0!");
   assert_eq!(wait(fs.getattr(a)).unwrap().size, 9);
 }
@@ -289,9 +299,15 @@ fn append_returns_the_old_end_and_works_with_or_without_an_open_handle() {
   let dir = host();
   let fs = writable(&dir);
   let a = lookup(&fs, fs.root(), "a.txt");
-  assert_eq!(wait(fs.append(a, b"-1".to_vec())).unwrap(), 5);
+  assert_eq!(
+    wait(fs.append(a, VmBytes::unbudgeted(b"-1".to_vec()))).unwrap(),
+    5
+  );
   wait(fs.open(a)).unwrap();
-  assert_eq!(wait(fs.append(a, b"-2".to_vec())).unwrap(), 7);
+  assert_eq!(
+    wait(fs.append(a, VmBytes::unbudgeted(b"-2".to_vec()))).unwrap(),
+    7
+  );
   fs.forget(a);
   assert_eq!(on_host(&dir, "a.txt"), b"alpha-1-2");
 }
@@ -311,7 +327,7 @@ fn create_makes_files_and_directories_and_respects_exclusive() {
 
   // Without exclusive, creating what exists opens it and keeps its contents
   // and mode.
-  wait(fs.write(new, 0, b"data".to_vec())).unwrap();
+  wait(fs.write(new, 0, VmBytes::unbudgeted(b"data".to_vec()))).unwrap();
   assert_eq!(
     wait(fs.create(root, "new", Kind::File, 0o600, false)).unwrap(),
     new
@@ -390,7 +406,7 @@ fn newly_created_restrictive_files_keep_the_creators_access() {
   let node = wait(fs.create(fs.root(), "private", Kind::File, 0o7000, true)).unwrap();
   assert_eq!(wait(fs.getattr(node)).unwrap().mode, 0);
   wait(fs.open(node)).unwrap();
-  wait(fs.write(node, 0, b"created".to_vec())).unwrap();
+  wait(fs.write(node, 0, VmBytes::unbudgeted(b"created".to_vec()))).unwrap();
   assert_eq!(wait(fs.read(node, 0, 64)).unwrap(), b"created");
   assert_eq!(
     errno(wait(fs.create(
@@ -566,7 +582,7 @@ fn an_open_handle_outlives_the_path_until_it_is_forgotten() {
   // The path is gone but the file isn't.
   assert_eq!(wait(fs.read(a, 0, 10)).unwrap(), b"alpha");
   assert_eq!(wait(fs.getattr(a)).unwrap().size, 5);
-  wait(fs.write(a, 0, b"ALPHA".to_vec())).unwrap();
+  wait(fs.write(a, 0, VmBytes::unbudgeted(b"ALPHA".to_vec()))).unwrap();
   assert_eq!(wait(fs.read(a, 0, 10)).unwrap(), b"ALPHA");
   assert_eq!(errno(wait(fs.lookup(root, "a.txt"))), Errno::Enoent);
 
@@ -590,7 +606,10 @@ fn a_read_only_mount_can_still_open_files_to_read_them() {
   let a = lookup(&fs, fs.root(), "a.txt");
   wait(fs.open(a)).unwrap();
   assert_eq!(wait(fs.read(a, 0, 10)).unwrap(), b"alpha");
-  assert_eq!(errno(wait(fs.write(a, 0, b"x".to_vec()))), Errno::Erofs);
+  assert_eq!(
+    errno(wait(fs.write(a, 0, VmBytes::unbudgeted(b"x".to_vec())))),
+    Errno::Erofs
+  );
   fs.forget(a);
   // A directory is held by nothing at all.
   wait(fs.open(fs.root())).unwrap();
@@ -709,7 +728,12 @@ fn symlinks_and_hard_links_are_made_on_the_host() {
   let a = lookup(&fs, root, "a.txt");
   wait(fs.link(a, root, "hard")).unwrap();
   assert_eq!(wait(fs.getattr(a)).unwrap().nlink, 2);
-  wait(fs.write(lookup(&fs, root, "hard"), 0, b"A".to_vec())).unwrap();
+  wait(fs.write(
+    lookup(&fs, root, "hard"),
+    0,
+    VmBytes::unbudgeted(b"A".to_vec()),
+  ))
+  .unwrap();
   assert_eq!(on_host(&dir, "a.txt"), b"Alpha");
 
   let a_ino = wait(fs.getattr(a)).unwrap().ino;
@@ -969,7 +993,7 @@ fn changing_a_symlink_never_changes_what_it_points_to() {
     },
   ))
   .unwrap();
-  assert!(wait(fs.write(link, 0, b"X".to_vec())).is_err());
+  assert!(wait(fs.write(link, 0, VmBytes::unbudgeted(b"X".to_vec()))).is_err());
   assert!(wait(fs.read(link, 0, 10)).is_err());
   wait(fs.open(link)).unwrap();
   assert!(wait(fs.read(link, 0, 10)).is_err());
@@ -990,7 +1014,10 @@ fn a_node_whose_name_now_holds_another_file_is_stale() {
   std::fs::write(dir.path().join("new"), "replaced").unwrap();
   std::fs::rename(dir.path().join("new"), dir.path().join("a.txt")).unwrap();
   assert_eq!(errno(wait(fs.read(a, 0, 10))), Errno::Estale);
-  assert_eq!(errno(wait(fs.write(a, 0, b"x".to_vec()))), Errno::Estale);
+  assert_eq!(
+    errno(wait(fs.write(a, 0, VmBytes::unbudgeted(b"x".to_vec())))),
+    Errno::Estale
+  );
   assert_eq!(errno(wait(fs.getattr(a))), Errno::Estale);
   let replaced = lookup(&fs, root, "a.txt");
   assert_ne!(replaced, a);

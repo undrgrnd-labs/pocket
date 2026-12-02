@@ -35,9 +35,10 @@ impl Host for Messages {
     &self,
     _caller: &Caller,
     name: &str,
-    arguments: Value,
+    arguments: pocket_contracts::VmBuffer<pocket_abi::Json>,
     _effect: Effect,
   ) -> Op<Value> {
+    let arguments = arguments.to_value().expect("arguments are JSON");
     if name == "threads.read" {
       return Op::ok(json!({ "messages": ["hello?"] }));
     }
@@ -186,7 +187,10 @@ fn checkpoints_carry_held_calls_to_restores_and_forks() {
   let completions = restored.root().ready();
   assert_eq!(completions.len(), 1);
   assert_eq!(completions[0].id, held[0].call);
-  assert_eq!(completions[0].result, Ok(Reply::Json(json!({ "id": 1 }))));
+  assert_eq!(
+    completions[0].result,
+    Ok(Reply::Json(json!({ "id": 1 }).into()))
+  );
 
   fork
     .reject(&held[0], SysError::new(Errno::Eacces, "no"))
@@ -203,7 +207,7 @@ fn abort_returns_held_calls_to_the_last_commit() {
   );
   let post = |text: &str| Request::Call {
     name: "messages.post".to_owned(),
-    arguments: json!({ "text": text }),
+    arguments: json!({ "text": text }).into(),
     effect: None,
   };
   assert_eq!(sandbox.root().submit(1, post("kept")), None);
@@ -229,7 +233,7 @@ fn canceling_a_held_call_completes_it() {
       3,
       Request::Call {
         name: "messages.post".to_owned(),
-        arguments: Value::Null,
+        arguments: Value::Null.into(),
         effect: None,
       }
     ),
@@ -276,7 +280,7 @@ fn a_held_call_cannot_be_replaced_by_submitting_its_id_again() {
   );
   let post = |text: &str| Request::Call {
     name: "messages.post".to_owned(),
-    arguments: json!({ "text": text }),
+    arguments: json!({ "text": text }).into(),
     effect: None,
   };
   assert_eq!(sandbox.root().submit(5, post("hello")), None);
@@ -300,7 +304,7 @@ fn a_held_call_cannot_be_replaced_by_submitting_its_id_again() {
 fn post(text: &str) -> Request {
   Request::Call {
     name: "messages.post".to_owned(),
-    arguments: json!({ "text": text }),
+    arguments: json!({ "text": text }).into(),
     effect: None,
   }
 }

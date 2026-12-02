@@ -48,7 +48,7 @@ impl FileSystem for Counted {
     self.fs.read(node, offset, len)
   }
 
-  fn write(&self, node: NodeId, offset: u64, data: Vec<u8>) -> Op<u64> {
+  fn write(&self, node: NodeId, offset: u64, data: pocket_contracts::VmBytes) -> Op<u64> {
     self.fs.write(node, offset, data)
   }
 }

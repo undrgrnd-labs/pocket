@@ -132,8 +132,8 @@ fn memory_fork_at_preserves_its_origin_without_copying_the_outbox() {
   first.outbox.push(OutboxEntry {
     sequence: 1,
     tool: "messages.post".into(),
-    arguments: json!({ "text": "once" }),
-    receipt: json!({ "queued": true }),
+    arguments: json!({ "text": "once" }).into(),
+    receipt: json!({ "queued": true }).into(),
     key: None,
   });
   parent.swap(None, first.clone()).wait().unwrap();
@@ -319,7 +319,7 @@ fn cancelled_drafts_never_reissue_original_calls() {
     sandbox
       .request(Request::Call {
         name: "messages.post".into(),
-        arguments: serde_json::json!({}),
+        arguments: serde_json::json!({}).into(),
         effect: None,
       })
       .unwrap();
@@ -389,7 +389,7 @@ fn a_live_original_owner_records_cancelled_effects_once() {
   sandbox
     .request(Request::Call {
       name: "messages.post".into(),
-      arguments: serde_json::json!({}),
+      arguments: serde_json::json!({}).into(),
       effect: None,
     })
     .unwrap();
@@ -434,7 +434,7 @@ fn cancellation_tombstones_reject_invalid_formats_and_executable_state() {
     ticket: 1,
     request: pocket_abi::Request::Call {
       name: "messages.post".into(),
-      arguments: serde_json::json!({}),
+      arguments: serde_json::json!({}).into(),
       effect: None,
     },
   });

@@ -6,6 +6,8 @@ use std::task::{Context, Poll, Waker};
 
 use pocket_abi::{Errno, Interest, SysError, SysResult, lock};
 
+use crate::wait::WaitList;
+
 pub(crate) const CAPACITY: usize = 64 << 10;
 
 #[derive(Default)]
@@ -13,25 +15,19 @@ struct Buffer {
   bytes: VecDeque<u8>,
   readers: usize,
   writers: usize,
-  waiters: Vec<Waker>,
+  waiters: WaitList,
 }
 
 impl Buffer {
-  fn wait(&mut self, context: &Context<'_>) {
-    if !self
-      .waiters
-      .iter()
-      .any(|waiter| waiter.will_wake(context.waker()))
-    {
-      self.waiters.push(context.waker().clone());
-    }
+  fn wait(&mut self, key: &mut Option<u64>, context: &Context<'_>) {
+    self.waiters.register(key, context.waker());
   }
 
   /// The waiters to wake, which the caller wakes once it has dropped the
   /// pipe's lock, so a waker never runs under it.
   #[must_use]
   fn waiters(&mut self) -> Vec<Waker> {
-    std::mem::take(&mut self.waiters)
+    self.waiters.take()
   }
 
   fn readable(&self) -> bool {
@@ -223,14 +219,23 @@ impl End {
       .map_or_else(Vec::new, |drained| read(&mut lock(drained)))
   }
 
+  /// A place in this end's pipe's wait list, given up when it's dropped.
+  pub(crate) fn waiter(&self) -> Waiter<'_> {
+    Waiter {
+      pipe: &self.pipe,
+      key: None,
+    }
+  }
+
   pub(crate) async fn read(&self, len: u32) -> SysResult<Vec<u8>> {
+    let mut waiter = self.waiter();
     poll_fn(|context| {
       let mut buffer = self.pipe.buffer();
       if buffer.bytes.is_empty() {
         if buffer.writers == 0 || len == 0 {
           return Poll::Ready(Ok(Vec::new()));
         }
-        buffer.wait(context);
+        buffer.wait(&mut waiter.key, context);
         return Poll::Pending;
       }
       let take = buffer.bytes.len().min(len as usize);
@@ -248,7 +253,8 @@ impl End {
   /// read, so a write never waits and always takes all of `data`: whatever
   /// doesn't fit goes to the host, after everything buffered before it.
   pub(crate) async fn write(&self, data: &[u8]) -> SysResult<u64> {
-    poll_fn(|context| self.poll_write(data, Some(context))).await
+    let mut waiter = self.waiter();
+    poll_fn(|context| self.poll_write(data, Some((context, &mut waiter.key)))).await
   }
 
   pub(crate) fn try_write(&self, data: &[u8]) -> SysResult<u64> {
@@ -261,7 +267,7 @@ impl End {
   fn poll_write(
     &self,
     data: &[u8],
-    context: Option<&Context<'_>>,
+    context: Option<(&Context<'_>, &mut Option<u64>)>,
   ) -> Poll<SysResult<u64>> {
     let mut buffer = self.pipe.buffer();
     if buffer.readers == 0 {
@@ -282,8 +288,8 @@ impl End {
       return Poll::Ready(Ok(data.len() as u64));
     }
     if room == 0 && !data.is_empty() {
-      if let Some(context) = context {
-        buffer.wait(context);
+      if let Some((context, key)) = context {
+        buffer.wait(key, context);
       }
       return Poll::Pending;
     }
@@ -295,7 +301,14 @@ impl End {
     Poll::Ready(Ok(take as u64))
   }
 
-  pub(crate) fn ready(&self, interest: Interest, context: &Context<'_>) -> bool {
+  /// Whether this end is ready for `interest`; if it isn't, `waiter`
+  /// waits for it to change.
+  pub(crate) fn ready(
+    &self,
+    interest: Interest,
+    waiter: &mut Waiter<'_>,
+    context: &Context<'_>,
+  ) -> bool {
     let mut buffer = self.pipe.buffer();
     let ready = match (self.side, interest) {
       (Side::Read, Interest::Readable) => buffer.readable(),
@@ -305,7 +318,7 @@ impl End {
       _ => true,
     };
     if !ready {
-      buffer.wait(context);
+      buffer.wait(&mut waiter.key, context);
     }
     ready
   }
@@ -355,6 +368,22 @@ impl End {
       pipe: Arc::clone(&self.pipe),
       side: self.side,
     })
+  }
+}
+
+/// A place in a pipe's wait list, which a read, a write or a poll waits
+/// in, given up when it's dropped, so a wait that's cancelled leaves
+/// nothing behind on the pipe.
+pub(crate) struct Waiter<'a> {
+  pipe: &'a Pipe,
+  key: Option<u64>,
+}
+
+impl Drop for Waiter<'_> {
+  fn drop(&mut self) {
+    if let Some(key) = self.key {
+      self.pipe.buffer().waiters.remove(key);
+    }
   }
 }
 
@@ -435,7 +464,8 @@ mod tests {
     assert_eq!(read.drained(), expected);
     assert_eq!(write.buffered(), 0);
     let context = Context::from_waker(Waker::noop());
-    assert!(write.ready(pocket_abi::Interest::Writable, &context));
+    let mut waiter = write.waiter();
+    assert!(write.ready(pocket_abi::Interest::Writable, &mut waiter, &context));
   }
 
   #[test]

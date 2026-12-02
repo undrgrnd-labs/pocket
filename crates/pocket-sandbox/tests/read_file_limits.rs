@@ -1,3 +1,4 @@
+use pocket_contracts::VmBytes;
 use std::sync::{Arc, Mutex};
 
 use pocket_abi::{
@@ -22,7 +23,9 @@ impl ChangingFile {
       .create(fs.root(), "file", Kind::File, 0o644, true)
       .wait()
       .expect("file");
-    fs.write(file, 0, data.to_vec()).wait().expect("data");
+    fs.write(file, 0, VmBytes::unbudgeted(data.to_vec()))
+      .wait()
+      .expect("data");
     Self {
       fs: Arc::new(fs),
       reported_size,
@@ -91,14 +94,14 @@ impl FileSystem for ChangingFile {
     if self.grow_at == Some(offset) {
       self
         .fs
-        .write(node, offset, vec![b'e'])
+        .write(node, offset, VmBytes::unbudgeted(vec![b'e']))
         .wait()
         .expect("grow file");
     }
     self.fs.read(node, offset, len.min(4))
   }
 
-  fn write(&self, node: NodeId, offset: u64, data: Vec<u8>) -> Op<u64> {
+  fn write(&self, node: NodeId, offset: u64, data: VmBytes) -> Op<u64> {
     self.fs.write(node, offset, data)
   }
 }

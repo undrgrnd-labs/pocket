@@ -146,10 +146,10 @@ fn a_failed_manifest_sync_says_the_generation_may_be_linked_without_requeuing_ou
       &self,
       _caller: &Caller,
       _name: &str,
-      value: serde_json::Value,
+      value: pocket_contracts::VmBuffer<pocket_abi::Json>,
       _effect: pocket_abi::Effect,
     ) -> Op<serde_json::Value> {
-      Op::ok(value)
+      Op::ok(value.to_value().expect("arguments are JSON"))
     }
     fn publish(&self, _entry: &OutboxEntry, key: &str) -> Op<()> {
       self.0.lock().unwrap().push(key.to_owned());
@@ -168,7 +168,7 @@ fn a_failed_manifest_sync_says_the_generation_may_be_linked_without_requeuing_ou
   sandbox
     .request(pocket_abi::Request::Call {
       name: "publish".into(),
-      arguments: serde_json::Value::Null,
+      arguments: serde_json::Value::Null.into(),
       effect: Some(pocket_abi::Effect::Staged),
     })
     .unwrap();
@@ -213,7 +213,7 @@ fn a_draft_whose_sync_fails_is_still_the_sandboxs_own() {
   sandbox
     .request(pocket_abi::Request::Call {
       name: "messages.post".into(),
-      arguments: serde_json::json!({"message": "once"}),
+      arguments: serde_json::json!({"message": "once"}).into(),
       effect: None,
     })
     .unwrap();

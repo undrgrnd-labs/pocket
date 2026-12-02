@@ -61,6 +61,18 @@ async fn flaky(
   echo(method, uri, headers, body).await
 }
 
+/// A short body after 40 headers of 1,000 bytes each.
+async fn headers() -> Response {
+  let mut response = "short".into_response();
+  for index in 0..40 {
+    response.headers_mut().insert(
+      axum::http::HeaderName::try_from(format!("x-filler-{index}")).expect("name"),
+      "v".repeat(1_000).parse().expect("value"),
+    );
+  }
+  response
+}
+
 async fn count(State(hits): State<Hits>, Path(key): Path<String>) -> String {
   hits
     .0
@@ -191,6 +203,7 @@ fn server() -> &'static str {
             }),
           )
           .route("/big", any(|| async { "x".repeat(100_000) }))
+          .route("/headers", any(headers))
           .route("/hold/{key}", any(hold))
           .route(
             "/slow",
@@ -511,6 +524,76 @@ fn large_bodies_and_slow_servers_fail_cleanly() {
   let error = fetch(&http, request("POST", "/slow", &[], "")).expect_err("too slow");
   assert_eq!(error.errno, Errno::Etimedout);
   assert_eq!(http.stats().failures, 2);
+}
+
+#[test]
+fn response_headers_count_against_the_response_cap() {
+  let http = fast().allow(server()).max_response_bytes(10_000).build();
+  let error = fetch(&http, request("GET", "/headers", &[], "")).expect_err("too big");
+  assert_eq!(error.errno, Errno::Efbig, "{error}");
+  let roomy = fast().allow(server()).max_response_bytes(100_000).build();
+  let response = fetch(&roomy, request("GET", "/headers", &[], "")).expect("fits");
+  assert_eq!(response.body, b"short");
+}
+
+#[test]
+fn response_headers_are_charged_to_the_budget() {
+  let http = fast().allow(server()).build();
+  let budget = Budget::new("process", 1 << 20);
+  let response = http
+    .fetch(
+      VmBuffer::unbudgeted(request("GET", "/headers", &[], "")),
+      budget.clone(),
+    )
+    .wait()
+    .expect("fetch");
+  let headers: usize = response
+    .headers
+    .iter()
+    .map(|(name, value)| name.len() + value.len())
+    .sum();
+  assert!(headers >= 40_000, "{headers}");
+  assert!(
+    budget.used() >= headers,
+    "{budget:?} for {headers} header bytes"
+  );
+  drop(response);
+  assert_eq!(budget.used(), 0);
+
+  // Alone, one response may pass the budget, so something else holds part
+  // of it.
+  let small = Budget::new("process", 10_000);
+  let _held = small.take(10).expect("room");
+  let error = http
+    .fetch(
+      VmBuffer::unbudgeted(request("GET", "/headers", &[], "")),
+      small.clone(),
+    )
+    .wait()
+    .expect_err("no room for the headers");
+  assert_eq!(error.errno, Errno::Eagain, "{error}");
+  assert_eq!(
+    small.used(),
+    10,
+    "the refused headers gave their bytes back"
+  );
+}
+
+#[test]
+fn every_attempt_sends_the_whole_body_and_it_is_charged_once() {
+  let http = fast().allow(server()).build();
+  let budget = Budget::new("process", 1 << 20);
+  let body = "b".repeat(200_000);
+  let request = VmBuffer::new(&budget, request("PUT", "/flaky/body/503/2", &[], &body))
+    .expect("room");
+  let charged = budget.used();
+  assert!(
+    charged >= body.len() && charged < 2 * body.len(),
+    "{charged}"
+  );
+  let response = http.fetch(request, budget.clone()).wait().expect("fetch");
+  assert_eq!(http.stats().retries, 2);
+  assert_eq!(json_body(&response)["body"], body.as_str());
 }
 
 #[test]

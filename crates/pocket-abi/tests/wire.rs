@@ -119,7 +119,7 @@ fn requests() -> Vec<Request> {
     Request::Control {
       path: path("/repo"),
       name: "git.commit.message".to_owned(),
-      value: Some(json!("Land the parser")),
+      value: Some(json!("Land the parser").into()),
     },
     Request::Open {
       path: path("/a"),
@@ -203,7 +203,7 @@ fn requests() -> Vec<Request> {
     Request::Yield,
     Request::Call {
       name: "search".to_owned(),
-      arguments: json!({ "query": "pocket" }),
+      arguments: json!({ "query": "pocket" }).into(),
       effect: Some(Effect::Read {
         isolation: Isolation::Snapshot,
       }),
@@ -335,7 +335,7 @@ fn replies() -> Vec<Reply> {
         signal: Some(Signal::Term),
       },
     ))),
-    Reply::Json(json!({ "ok": true })),
+    Reply::Json(json!({ "ok": true }).into()),
     Reply::Tools(vec![ToolDescriptor {
       name: "search".to_owned(),
       description: "Search the index".to_owned(),

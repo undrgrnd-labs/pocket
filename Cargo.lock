@@ -1133,7 +1133,7 @@ dependencies = [
  "llrt_exceptions",
  "llrt_timers",
  "llrt_utils",
- "rquickjs",
+ "rquickjs 0.14.0",
 ]
 
 [[package]]
@@ -1143,7 +1143,7 @@ source = "git+https://github.com/awslabs/llrt.git?rev=b7ccc1487be185ac65fa4355e0
 dependencies = [
  "llrt_hooking",
  "llrt_utils",
- "rquickjs",
+ "rquickjs 0.14.0",
  "tracing",
 ]
 
@@ -1156,7 +1156,7 @@ dependencies = [
  "llrt_encoding",
  "llrt_stream_web",
  "llrt_utils",
- "rquickjs",
+ "rquickjs 0.14.0",
  "ryu-js",
 ]
 
@@ -1175,7 +1175,7 @@ source = "git+https://github.com/awslabs/llrt.git?rev=b7ccc1487be185ac65fa4355e0
 dependencies = [
  "llrt_build",
  "llrt_utils",
- "rquickjs",
+ "rquickjs 0.14.0",
  "tokio",
  "tracing",
 ]
@@ -1198,7 +1198,7 @@ version = "0.10.0-beta"
 source = "git+https://github.com/awslabs/llrt.git?rev=b7ccc1487be185ac65fa4355e022bf9eea4df076#b7ccc1487be185ac65fa4355e022bf9eea4df076"
 dependencies = [
  "llrt_utils",
- "rquickjs",
+ "rquickjs 0.14.0",
  "tracing",
 ]
 
@@ -1208,7 +1208,7 @@ version = "0.10.0-beta"
 source = "git+https://github.com/awslabs/llrt.git?rev=b7ccc1487be185ac65fa4355e022bf9eea4df076#b7ccc1487be185ac65fa4355e022bf9eea4df076"
 dependencies = [
  "llrt_utils",
- "rquickjs",
+ "rquickjs 0.14.0",
 ]
 
 [[package]]
@@ -1218,7 +1218,7 @@ source = "git+https://github.com/awslabs/llrt.git?rev=b7ccc1487be185ac65fa4355e0
 dependencies = [
  "llrt_utils",
  "once_cell",
- "rquickjs",
+ "rquickjs 0.14.0",
 ]
 
 [[package]]
@@ -1230,7 +1230,7 @@ dependencies = [
  "llrt_build",
  "llrt_utils",
  "memchr",
- "rquickjs",
+ "rquickjs 0.14.0",
  "ryu",
  "simd-json",
 ]
@@ -1245,7 +1245,7 @@ dependencies = [
  "llrt_json",
  "llrt_numbers",
  "llrt_utils",
- "rquickjs",
+ "rquickjs 0.14.0",
  "ryu",
 ]
 
@@ -1265,7 +1265,7 @@ dependencies = [
  "llrt_util",
  "llrt_utils",
  "once_cell",
- "rquickjs",
+ "rquickjs 0.14.0",
  "simd-json",
  "tokio",
  "tracing",
@@ -1278,7 +1278,7 @@ source = "git+https://github.com/awslabs/llrt.git?rev=b7ccc1487be185ac65fa4355e0
 dependencies = [
  "itoa",
  "llrt_utils",
- "rquickjs",
+ "rquickjs 0.14.0",
  "ryu",
 ]
 
@@ -1289,7 +1289,7 @@ source = "git+https://github.com/awslabs/llrt.git?rev=b7ccc1487be185ac65fa4355e0
 dependencies = [
  "llrt_utils",
  "memchr",
- "rquickjs",
+ "rquickjs 0.14.0",
 ]
 
 [[package]]
@@ -1300,7 +1300,7 @@ dependencies = [
  "llrt_abort",
  "llrt_exceptions",
  "llrt_utils",
- "rquickjs",
+ "rquickjs 0.14.0",
 ]
 
 [[package]]
@@ -1312,7 +1312,7 @@ dependencies = [
  "llrt_hooking",
  "llrt_utils",
  "once_cell",
- "rquickjs",
+ "rquickjs 0.14.0",
  "tokio",
 ]
 
@@ -1322,7 +1322,7 @@ version = "0.10.0-beta"
 source = "git+https://github.com/awslabs/llrt.git?rev=b7ccc1487be185ac65fa4355e022bf9eea4df076#b7ccc1487be185ac65fa4355e022bf9eea4df076"
 dependencies = [
  "llrt_utils",
- "rquickjs",
+ "rquickjs 0.14.0",
  "url",
 ]
 
@@ -1336,7 +1336,7 @@ dependencies = [
  "llrt_logging",
  "llrt_stream_web",
  "llrt_utils",
- "rquickjs",
+ "rquickjs 0.14.0",
 ]
 
 [[package]]
@@ -1348,7 +1348,7 @@ dependencies = [
  "libc",
  "llrt_build",
  "memchr",
- "rquickjs",
+ "rquickjs 0.14.0",
  "simdutf8",
  "tokio",
  "tracing",
@@ -1568,7 +1568,7 @@ dependencies = [
  "llrt_logging",
  "llrt_modules",
  "pocket-abi",
- "rquickjs",
+ "rquickjs 0.15.0",
  "serde",
  "serde_json",
 ]
@@ -1919,8 +1919,18 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a0a22bf72f515cc4189dd7c63d016f6de92a11eee98ddf7dd64794198f6eb34e"
 dependencies = [
- "rquickjs-core",
- "rquickjs-macro",
+ "rquickjs-core 0.14.0",
+ "rquickjs-macro 0.14.0",
+]
+
+[[package]]
+name = "rquickjs"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a4dcc7db1e888829a16605ecec1c3a9a77aced8f768f2edd8206aabfeeef5eb"
+dependencies = [
+ "rquickjs-core 0.15.0",
+ "rquickjs-macro 0.15.0",
 ]
 
 [[package]]
@@ -1933,7 +1943,19 @@ dependencies = [
  "half",
  "hashbrown 0.17.1",
  "relative-path",
- "rquickjs-sys",
+ "rquickjs-sys 0.14.0",
+]
+
+[[package]]
+name = "rquickjs-core"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e1d41096cc0f517c0549e590c4aeca7ddde905b5e8db4a30b184210378f5bc5"
+dependencies = [
+ "async-lock",
+ "hashbrown 0.17.1",
+ "relative-path",
+ "rquickjs-sys 0.15.0",
 ]
 
 [[package]]
@@ -1947,7 +1969,22 @@ dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "rquickjs-core",
+ "rquickjs-core 0.14.0",
+ "syn 3.0.9",
+]
+
+[[package]]
+name = "rquickjs-macro"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "81590547a29773caee283d5c11185a51d3f3e7b99a311276ec57ffdd15c18e14"
+dependencies = [
+ "convert_case",
+ "indexmap",
+ "proc-macro-crate",
+ "proc-macro2",
+ "quote",
+ "rquickjs-core 0.15.0",
  "syn 3.0.9",
 ]
 
@@ -1956,6 +1993,15 @@ name = "rquickjs-sys"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cee271d0eeba64f0915b846cb7ae02e16faf3dfdffdca91731101d9d30fe3423"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "rquickjs-sys"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0204d8d85764c3e52c58764a91cfcd962d4f3eeb7cba6f37f570e86d4c3a940"
 dependencies = [
  "cc",
 ]

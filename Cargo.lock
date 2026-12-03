@@ -172,9 +172,9 @@ dependencies = [
 
 [[package]]
 name = "bytes"
-version = "1.12.1"
+version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
+checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cc"
@@ -551,12 +551,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fallible-iterator"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2acce4a10f12dc2fb14a218589d4f1f62ef011b2d0cc4b3cb1bba8e94da14649"
-
-[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -712,23 +706,24 @@ dependencies = [
 
 [[package]]
 name = "gimli"
-version = "0.32.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e629b9b98ef3dd8afe6ca2bd0f89306cec16d43d907889945bc5d6687f2f13c7"
-dependencies = [
- "fallible-iterator",
- "indexmap",
- "stable_deref_trait",
-]
-
-[[package]]
-name = "gimli"
 version = "0.33.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0bf7f043f89559805f8c7cacc432749b2fa0d0a0a9ee46ce47164ed5ba7f126c"
 dependencies = [
  "fnv",
  "hashbrown 0.16.1",
+ "indexmap",
+ "stable_deref_trait",
+]
+
+[[package]]
+name = "gimli"
+version = "0.34.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1033caf0b349c518623b5396bfb2cf0bddf44f0306d543a250e5743297aafd10"
+dependencies = [
+ "fnv",
+ "hashbrown 0.17.1",
  "indexmap",
  "stable_deref_trait",
 ]
@@ -1126,9 +1121,8 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 [[package]]
 name = "llrt_abort"
 version = "0.10.0-beta"
-source = "git+https://github.com/awslabs/llrt.git?rev=b7ccc1487be185ac65fa4355e022bf9eea4df076#b7ccc1487be185ac65fa4355e022bf9eea4df076"
+source = "git+https://github.com/awslabs/llrt.git?rev=e89e64d717e943649ffb5adb17babacd9c02c78b#e89e64d717e943649ffb5adb17babacd9c02c78b"
 dependencies = [
- "llrt_async_hooks",
  "llrt_events",
  "llrt_exceptions",
  "llrt_timers",
@@ -1137,20 +1131,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "llrt_async_hooks"
-version = "0.10.0-beta"
-source = "git+https://github.com/awslabs/llrt.git?rev=b7ccc1487be185ac65fa4355e022bf9eea4df076#b7ccc1487be185ac65fa4355e022bf9eea4df076"
-dependencies = [
- "llrt_hooking",
- "llrt_utils",
- "rquickjs",
- "tracing",
-]
-
-[[package]]
 name = "llrt_buffer"
 version = "0.10.0-beta"
-source = "git+https://github.com/awslabs/llrt.git?rev=b7ccc1487be185ac65fa4355e022bf9eea4df076#b7ccc1487be185ac65fa4355e022bf9eea4df076"
+source = "git+https://github.com/awslabs/llrt.git?rev=e89e64d717e943649ffb5adb17babacd9c02c78b#e89e64d717e943649ffb5adb17babacd9c02c78b"
 dependencies = [
  "itoa",
  "llrt_encoding",
@@ -1163,7 +1146,7 @@ dependencies = [
 [[package]]
 name = "llrt_build"
 version = "0.10.0-beta"
-source = "git+https://github.com/awslabs/llrt.git?rev=b7ccc1487be185ac65fa4355e022bf9eea4df076#b7ccc1487be185ac65fa4355e022bf9eea4df076"
+source = "git+https://github.com/awslabs/llrt.git?rev=e89e64d717e943649ffb5adb17babacd9c02c78b#e89e64d717e943649ffb5adb17babacd9c02c78b"
 dependencies = [
  "rustc_version",
 ]
@@ -1171,9 +1154,8 @@ dependencies = [
 [[package]]
 name = "llrt_context"
 version = "0.10.0-beta"
-source = "git+https://github.com/awslabs/llrt.git?rev=b7ccc1487be185ac65fa4355e022bf9eea4df076#b7ccc1487be185ac65fa4355e022bf9eea4df076"
+source = "git+https://github.com/awslabs/llrt.git?rev=e89e64d717e943649ffb5adb17babacd9c02c78b#e89e64d717e943649ffb5adb17babacd9c02c78b"
 dependencies = [
- "llrt_build",
  "llrt_utils",
  "rquickjs",
  "tokio",
@@ -1183,19 +1165,20 @@ dependencies = [
 [[package]]
 name = "llrt_encoding"
 version = "0.10.0-beta"
-source = "git+https://github.com/awslabs/llrt.git?rev=b7ccc1487be185ac65fa4355e022bf9eea4df076#b7ccc1487be185ac65fa4355e022bf9eea4df076"
+source = "git+https://github.com/awslabs/llrt.git?rev=e89e64d717e943649ffb5adb17babacd9c02c78b#e89e64d717e943649ffb5adb17babacd9c02c78b"
 dependencies = [
  "base64-simd",
  "hex-simd",
  "llrt_build",
  "memchr",
  "phf",
+ "rquickjs",
 ]
 
 [[package]]
 name = "llrt_events"
 version = "0.10.0-beta"
-source = "git+https://github.com/awslabs/llrt.git?rev=b7ccc1487be185ac65fa4355e022bf9eea4df076#b7ccc1487be185ac65fa4355e022bf9eea4df076"
+source = "git+https://github.com/awslabs/llrt.git?rev=e89e64d717e943649ffb5adb17babacd9c02c78b#e89e64d717e943649ffb5adb17babacd9c02c78b"
 dependencies = [
  "llrt_utils",
  "rquickjs",
@@ -1205,7 +1188,7 @@ dependencies = [
 [[package]]
 name = "llrt_exceptions"
 version = "0.10.0-beta"
-source = "git+https://github.com/awslabs/llrt.git?rev=b7ccc1487be185ac65fa4355e022bf9eea4df076#b7ccc1487be185ac65fa4355e022bf9eea4df076"
+source = "git+https://github.com/awslabs/llrt.git?rev=e89e64d717e943649ffb5adb17babacd9c02c78b#e89e64d717e943649ffb5adb17babacd9c02c78b"
 dependencies = [
  "llrt_utils",
  "rquickjs",
@@ -1214,7 +1197,7 @@ dependencies = [
 [[package]]
 name = "llrt_hooking"
 version = "0.10.0-beta"
-source = "git+https://github.com/awslabs/llrt.git?rev=b7ccc1487be185ac65fa4355e022bf9eea4df076#b7ccc1487be185ac65fa4355e022bf9eea4df076"
+source = "git+https://github.com/awslabs/llrt.git?rev=e89e64d717e943649ffb5adb17babacd9c02c78b#e89e64d717e943649ffb5adb17babacd9c02c78b"
 dependencies = [
  "llrt_utils",
  "once_cell",
@@ -1224,7 +1207,7 @@ dependencies = [
 [[package]]
 name = "llrt_json"
 version = "0.10.0-beta"
-source = "git+https://github.com/awslabs/llrt.git?rev=b7ccc1487be185ac65fa4355e022bf9eea4df076#b7ccc1487be185ac65fa4355e022bf9eea4df076"
+source = "git+https://github.com/awslabs/llrt.git?rev=e89e64d717e943649ffb5adb17babacd9c02c78b#e89e64d717e943649ffb5adb17babacd9c02c78b"
 dependencies = [
  "itoa",
  "llrt_build",
@@ -1240,8 +1223,6 @@ name = "llrt_logging"
 version = "0.10.0-beta"
 dependencies = [
  "itoa",
- "llrt_context",
- "llrt_encoding",
  "llrt_json",
  "llrt_numbers",
  "llrt_utils",
@@ -1274,7 +1255,7 @@ dependencies = [
 [[package]]
 name = "llrt_numbers"
 version = "0.10.0-beta"
-source = "git+https://github.com/awslabs/llrt.git?rev=b7ccc1487be185ac65fa4355e022bf9eea4df076#b7ccc1487be185ac65fa4355e022bf9eea4df076"
+source = "git+https://github.com/awslabs/llrt.git?rev=e89e64d717e943649ffb5adb17babacd9c02c78b#e89e64d717e943649ffb5adb17babacd9c02c78b"
 dependencies = [
  "itoa",
  "llrt_utils",
@@ -1285,7 +1266,7 @@ dependencies = [
 [[package]]
 name = "llrt_path"
 version = "0.10.0-beta"
-source = "git+https://github.com/awslabs/llrt.git?rev=b7ccc1487be185ac65fa4355e022bf9eea4df076#b7ccc1487be185ac65fa4355e022bf9eea4df076"
+source = "git+https://github.com/awslabs/llrt.git?rev=e89e64d717e943649ffb5adb17babacd9c02c78b#e89e64d717e943649ffb5adb17babacd9c02c78b"
 dependencies = [
  "llrt_utils",
  "memchr",
@@ -1295,7 +1276,7 @@ dependencies = [
 [[package]]
 name = "llrt_stream_web"
 version = "0.10.0-beta"
-source = "git+https://github.com/awslabs/llrt.git?rev=b7ccc1487be185ac65fa4355e022bf9eea4df076#b7ccc1487be185ac65fa4355e022bf9eea4df076"
+source = "git+https://github.com/awslabs/llrt.git?rev=e89e64d717e943649ffb5adb17babacd9c02c78b#e89e64d717e943649ffb5adb17babacd9c02c78b"
 dependencies = [
  "llrt_abort",
  "llrt_exceptions",
@@ -1306,7 +1287,7 @@ dependencies = [
 [[package]]
 name = "llrt_timers"
 version = "0.10.0-beta"
-source = "git+https://github.com/awslabs/llrt.git?rev=b7ccc1487be185ac65fa4355e022bf9eea4df076#b7ccc1487be185ac65fa4355e022bf9eea4df076"
+source = "git+https://github.com/awslabs/llrt.git?rev=e89e64d717e943649ffb5adb17babacd9c02c78b#e89e64d717e943649ffb5adb17babacd9c02c78b"
 dependencies = [
  "llrt_context",
  "llrt_hooking",
@@ -1319,7 +1300,7 @@ dependencies = [
 [[package]]
 name = "llrt_url"
 version = "0.10.0-beta"
-source = "git+https://github.com/awslabs/llrt.git?rev=b7ccc1487be185ac65fa4355e022bf9eea4df076#b7ccc1487be185ac65fa4355e022bf9eea4df076"
+source = "git+https://github.com/awslabs/llrt.git?rev=e89e64d717e943649ffb5adb17babacd9c02c78b#e89e64d717e943649ffb5adb17babacd9c02c78b"
 dependencies = [
  "llrt_utils",
  "rquickjs",
@@ -1329,7 +1310,7 @@ dependencies = [
 [[package]]
 name = "llrt_util"
 version = "0.10.0-beta"
-source = "git+https://github.com/awslabs/llrt.git?rev=b7ccc1487be185ac65fa4355e022bf9eea4df076#b7ccc1487be185ac65fa4355e022bf9eea4df076"
+source = "git+https://github.com/awslabs/llrt.git?rev=e89e64d717e943649ffb5adb17babacd9c02c78b#e89e64d717e943649ffb5adb17babacd9c02c78b"
 dependencies = [
  "llrt_context",
  "llrt_encoding",
@@ -1342,16 +1323,14 @@ dependencies = [
 [[package]]
 name = "llrt_utils"
 version = "0.10.0-beta"
-source = "git+https://github.com/awslabs/llrt.git?rev=b7ccc1487be185ac65fa4355e022bf9eea4df076#b7ccc1487be185ac65fa4355e022bf9eea4df076"
+source = "git+https://github.com/awslabs/llrt.git?rev=e89e64d717e943649ffb5adb17babacd9c02c78b#e89e64d717e943649ffb5adb17babacd9c02c78b"
 dependencies = [
  "half",
  "libc",
- "llrt_build",
  "memchr",
  "rquickjs",
  "simdutf8",
  "tokio",
- "tracing",
  "windows-sys 0.61.2",
 ]
 
@@ -1514,7 +1493,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
- "sha2 0.11.1",
+ "sha2 0.11.3",
  "thiserror",
  "wasmparser 0.258.3",
  "web-time",
@@ -1603,7 +1582,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
- "sha2 0.11.1",
+ "sha2 0.11.3",
  "tempfile",
 ]
 
@@ -1618,7 +1597,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
- "sha2 0.11.1",
+ "sha2 0.11.3",
  "tempfile",
 ]
 
@@ -1650,7 +1629,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
- "sha2 0.11.1",
+ "sha2 0.11.3",
  "tempfile",
  "walrus",
  "wasm-encoder 0.263.0",
@@ -1915,9 +1894,9 @@ dependencies = [
 
 [[package]]
 name = "rquickjs"
-version = "0.14.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0a22bf72f515cc4189dd7c63d016f6de92a11eee98ddf7dd64794198f6eb34e"
+checksum = "7a4dcc7db1e888829a16605ecec1c3a9a77aced8f768f2edd8206aabfeeef5eb"
 dependencies = [
  "rquickjs-core",
  "rquickjs-macro",
@@ -1925,9 +1904,9 @@ dependencies = [
 
 [[package]]
 name = "rquickjs-core"
-version = "0.14.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6657979a24d543e5fc66f32cef2f47ca82ce8eb55cec5f7d59a12b7b570bbf24"
+checksum = "4e1d41096cc0f517c0549e590c4aeca7ddde905b5e8db4a30b184210378f5bc5"
 dependencies = [
  "async-lock",
  "half",
@@ -1938,9 +1917,9 @@ dependencies = [
 
 [[package]]
 name = "rquickjs-macro"
-version = "0.14.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0a2ea9adb03b669c933482ff740b683cd36be7cef23891657a8ccb850401d286"
+checksum = "81590547a29773caee283d5c11185a51d3f3e7b99a311276ec57ffdd15c18e14"
 dependencies = [
  "convert_case",
  "indexmap",
@@ -1953,9 +1932,9 @@ dependencies = [
 
 [[package]]
 name = "rquickjs-sys"
-version = "0.14.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cee271d0eeba64f0915b846cb7ae02e16faf3dfdffdca91731101d9d30fe3423"
+checksum = "a0204d8d85764c3e52c58764a91cfcd962d4f3eeb7cba6f37f570e86d4c3a940"
 dependencies = [
  "cc",
 ]
@@ -2125,9 +2104,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.1"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47d7069beb7d6ac7b9acd1039986e73443f24234f41074da099d6f994ac9ad19"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -2539,14 +2518,15 @@ checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 
 [[package]]
 name = "walrus"
-version = "0.28.0"
+version = "0.29.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "04f034ddbc5b46d705409d64c617d01b9ed8c6c9ccac0ab6483e907d525bbf37"
+checksum = "66edfb5aaf62ab41ecf5ad14eb5baa6d443367e6e231648e073079b8b71981d7"
 dependencies = [
  "anyhow",
- "gimli 0.32.3",
+ "gimli 0.34.0",
  "id-arena",
  "log",
+ "rustc-demangle",
  "walrus-macro",
  "wasm-encoder 0.245.1",
  "wasmparser 0.245.1",
@@ -2554,9 +2534,9 @@ dependencies = [
 
 [[package]]
 name = "walrus-macro"
-version = "0.26.0"
+version = "0.26.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a9b0525d7ea6e5f906aca581a172e5c91b4c595290dfa8ad4a2bc9ffef33b44"
+checksum = "7a0f2424640fc1b33330d462a22300e198287354fa305573cb6999aac4fbbb83"
 dependencies = [
  "heck",
  "proc-macro2",

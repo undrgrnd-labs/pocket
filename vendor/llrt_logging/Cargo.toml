@@ -12,10 +12,8 @@ path = "src/lib.rs"
 
 [dependencies]
 itoa = { version = "1", default-features = false }
-llrt_context = { version = "0.10.0-beta", git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076" }
-llrt_encoding = { version = "0.10.0-beta", git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076" }
-llrt_json = { version = "0.10.0-beta", git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076" }
-llrt_numbers = { version = "0.10.0-beta", git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076" }
-llrt_utils = { version = "0.10.0-beta", git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076", default-features = false }
-rquickjs = { version = "0.14", default-features = false }
+llrt_json = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b" }
+llrt_numbers = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b" }
+llrt_utils = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b", default-features = false }
+rquickjs = { version = "0.15", default-features = false }
 ryu = { version = "1", default-features = false }

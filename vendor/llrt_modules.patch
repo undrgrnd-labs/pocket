@@ -1,5 +1,5 @@
 diff --git a/llrt_modules/Cargo.toml b/llrt_modules/Cargo.toml
-index 917e5a2..f05753f 100644
+index fec62c8..6c87382 100644
 --- a/llrt_modules/Cargo.toml
 +++ b/llrt_modules/Cargo.toml
 @@ -120,10 +120,9 @@ util = ["llrt_util"]
@@ -7,22 +7,22 @@ index 917e5a2..f05753f 100644
  
  [dependencies]
 -home = { version = "0.5", default-features = false }
- llrt_hooking = { path = "../libs/llrt_hooking" }
- llrt_json = { path = "../libs/llrt_json" }
--llrt_utils = { version = "0.10.0-beta", path = "../libs/llrt_utils" }
-+llrt_utils = { version = "0.10.0-beta", path = "../libs/llrt_utils", default-features = false }
+ llrt_hooking = { workspace = true }
+ llrt_json = { workspace = true }
+-llrt_utils = { workspace = true, default-features = true }
++llrt_utils = { workspace = true, default-features = false }
  once_cell = { version = "1", features = ["std"], default-features = false }
- rquickjs = { version = "0.14", features = ["loader"], default-features = false }
+ rquickjs = { version = "0.15", features = ["loader"], default-features = false }
  simd-json = { version = "0.19", default-features = false }
 @@ -163,6 +162,9 @@ openssl = { version = "0.10", optional = true }
- llrt_util = { version = "0.10.0-beta", path = "../modules/llrt_util", optional = true }
- llrt_zlib = { version = "0.10.0-beta", path = "../modules/llrt_zlib", optional = true }
+ llrt_util = { workspace = true, optional = true }
+ llrt_zlib = { workspace = true, optional = true }
  
 +[target.'cfg(any(unix, windows))'.dependencies]
 +home = { version = "0.5", default-features = false }
 +
  [dev-dependencies]
- llrt_test = { path = "../libs/llrt_test" }
+ llrt_test = { workspace = true }
  tokio = { version = "1", features = ["macros", "rt"] }
 diff --git a/llrt_modules/src/package/resolver.rs b/llrt_modules/src/package/resolver.rs
 index 1ca2a80..2ab1cb4 100644

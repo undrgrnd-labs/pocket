@@ -120,51 +120,51 @@ util = ["llrt_util"]
 zlib = ["llrt_zlib"]
 
 [dependencies]
-llrt_hooking = { git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076" }
-llrt_json = { git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076" }
-llrt_utils = { version = "0.10.0-beta", git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076", default-features = false }
+llrt_hooking = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b" }
+llrt_json = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b" }
+llrt_utils = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b", default-features = false }
 once_cell = { version = "1", features = ["std"], default-features = false }
-rquickjs = { version = "0.14", features = ["loader"], default-features = false }
+rquickjs = { version = "0.15", features = ["loader"], default-features = false }
 simd-json = { version = "0.19", default-features = false }
 tokio = { version = "1", default-features = false }
 tracing = { version = "0.1", default-features = false }
 
 # Optional
-llrt_abort = { version = "0.10.0-beta", git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076", optional = true }
-llrt_assert = { version = "0.10.0-beta", git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076", optional = true }
-llrt_async_hooks = { version = "0.10.0-beta", git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076", optional = true }
-llrt_buffer = { version = "0.10.0-beta", git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076", optional = true }
-llrt_child_process = { version = "0.10.0-beta", git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076", optional = true }
-llrt_console = { version = "0.10.0-beta", git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076", optional = true }
-llrt_crypto = { version = "0.10.0-beta", git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076", default-features = false, optional = true }
-llrt_dgram = { version = "0.10.0-beta", git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076", optional = true }
-llrt_dns = { version = "0.10.0-beta", git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076", optional = true }
-llrt_events = { version = "0.10.0-beta", git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076", optional = true }
-llrt_exceptions = { version = "0.10.0-beta", git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076", optional = true }
-llrt_fetch = { version = "0.10.0-beta", git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076", default-features = false, optional = true }
-llrt_fs = { version = "0.10.0-beta", git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076", optional = true }
-llrt_http = { version = "0.10.0-beta", git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076", default-features = false, optional = true }
-llrt_intl = { version = "0.10.0-beta", git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076", optional = true }
-llrt_navigator = { version = "0.10.0-beta", git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076", optional = true }
-llrt_net = { version = "0.10.0-beta", git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076", optional = true }
-llrt_os = { version = "0.10.0-beta", git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076", default-features = false, optional = true }
-llrt_path = { version = "0.10.0-beta", git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076", optional = true }
-llrt_process = { version = "0.10.0-beta", git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076", optional = true }
-llrt_perf_hooks = { version = "0.10.0-beta", git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076", optional = true }
-llrt_stream_web = { version = "0.10.0-beta", git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076", optional = true }
-llrt_string_decoder = { version = "0.10.0-beta", git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076", optional = true }
-llrt_temporal = { version = "0.10.0-beta", git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076", optional = true }
-llrt_timers = { version = "0.10.0-beta", git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076", optional = true }
-llrt_tls = { version = "0.10.0-beta", git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076", default-features = false, optional = true }
-llrt_tty = { version = "0.10.0-beta", git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076", optional = true }
-llrt_url = { version = "0.10.0-beta", git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076", optional = true }
+llrt_abort = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b", optional = true }
+llrt_assert = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b", optional = true }
+llrt_async_hooks = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b", optional = true }
+llrt_buffer = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b", optional = true }
+llrt_child_process = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b", optional = true }
+llrt_console = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b", optional = true }
+llrt_crypto = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b", default-features = false, optional = true }
+llrt_dgram = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b", optional = true }
+llrt_dns = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b", optional = true }
+llrt_events = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b", optional = true }
+llrt_exceptions = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b", optional = true }
+llrt_fetch = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b", default-features = false, optional = true }
+llrt_fs = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b", optional = true }
+llrt_http = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b", default-features = false, optional = true }
+llrt_intl = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b", optional = true }
+llrt_navigator = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b", optional = true }
+llrt_net = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b", optional = true }
+llrt_os = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b", default-features = false, optional = true }
+llrt_path = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b", optional = true }
+llrt_process = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b", optional = true }
+llrt_perf_hooks = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b", optional = true }
+llrt_stream_web = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b", optional = true }
+llrt_string_decoder = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b", optional = true }
+llrt_temporal = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b", optional = true }
+llrt_timers = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b", optional = true }
+llrt_tls = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b", default-features = false, optional = true }
+llrt_tty = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b", optional = true }
+llrt_url = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b", optional = true }
 openssl = { version = "0.10", optional = true }
-llrt_util = { version = "0.10.0-beta", git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076", optional = true }
-llrt_zlib = { version = "0.10.0-beta", git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076", optional = true }
+llrt_util = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b", optional = true }
+llrt_zlib = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b", optional = true }
 
 [target.'cfg(any(unix, windows))'.dependencies]
 home = { version = "0.5", default-features = false }
 
 [dev-dependencies]
-llrt_test = { git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076" }
+llrt_test = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b" }
 tokio = { version = "1", features = ["macros", "rt"] }

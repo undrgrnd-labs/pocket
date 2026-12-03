@@ -33,8 +33,8 @@ futures-channel = "0.3.34"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 getrandom = "0.4.3"
 # Pinned upstream llrt, with llrt_modules patched for WASI; see [patch] below.
-llrt_logging = { git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076" }
-llrt_modules = { git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be185ac65fa4355e022bf9eea4df076", default-features = false, features = [
+llrt_logging = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b" }
+llrt_modules = { git = "https://github.com/awslabs/llrt.git", rev = "e89e64d717e943649ffb5adb17babacd9c02c78b", default-features = false, features = [
   "buffer",
   "events",
   "path",
@@ -43,7 +43,7 @@ llrt_modules = { git = "https://github.com/awslabs/llrt.git", rev = "b7ccc1487be
   "url",
   "util",
 ] }
-rquickjs = { version = "0.14.0", default-features = false, features = [
+rquickjs = { version = "0.15.0", default-features = false, features = [
   "allocator",
   "futures",
   "loader",
@@ -75,7 +75,7 @@ pocket-wasmtime = { path = "crates/pocket-wasmtime" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
 tokio = { version = "1.48.0", default-features = false }
 url = "2.5.9"
-walrus = "0.28.0"
+walrus = "0.29.0"
 # Pinned exactly: precompiled modules (pocket-wasmtime's build.rs) only load on
 # the wasmtime version that produced them, so the version must not drift.
 # Keep at 48.0.7 or later: 48.0.7 fixes GHSA-mghf-wjfp-p5xm (critical aarch64

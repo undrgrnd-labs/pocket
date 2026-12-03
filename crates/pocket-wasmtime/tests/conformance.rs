@@ -442,11 +442,11 @@ fn heap_exhaustion_is_caught() {
     quickjs_heap_bytes: 2 * 1024 * 1024,
     ..pocket_abi::Limits::default()
   });
-  runner
+  // Out of memory is uncatchable, so a program that runs out in its
+  // synchronous top level fails `start`; one that gets past it fails a tick.
+  let outcome = runner
     .start("const held = []; for (;;) held.push(new Array(10000).fill(0));")
-    .expect("start");
-
-  let outcome = runner.tick(&[]);
+    .and_then(|()| runner.tick(&[]));
   match outcome {
     Ok(Transition::Exited(Exit::Failed(message))) => {
       assert!(message.contains("memory"), "{message}");

@@ -265,22 +265,28 @@ impl TickRunner {
 /// error looks like here, and `step_body` reads it as that.
 fn record_fault(ctx: &Ctx<'_>) {
   let error = ctx.catch();
+  record(ctx, error);
+}
+
+/// Records `error` as the guest's fault; see [`record_fault`].
+fn record<'js>(ctx: &Ctx<'js>, error: Value<'js>) {
   if let Ok(fault) = callback(ctx, "fault") {
     let _ = fault.call::<_, ()>((error,));
   }
 }
 
-async fn drain(runtime: &AsyncRuntime) {
-  loop {
-    match runtime.execute_pending_job().await {
-      Ok(true) => {}
-      Ok(false) => break,
-      Err(exception) => {
-        exception.0.with(|ctx| record_fault(&ctx)).await;
-      }
-    }
+/// Runs every job and spawned future until none is left. A job that
+/// throws stops the runtime's own drain, so its exception is recorded as a
+/// fault and the drain goes on with the rest.
+async fn drain(runtime: &AsyncRuntime, context: &AsyncContext) {
+  while let Err(failed) = runtime.idle().await {
+    context
+      .with(|ctx| {
+        let error = failed.into_value(&ctx).unwrap_or_else(|_| ctx.catch());
+        record(&ctx, error);
+      })
+      .await;
   }
-  runtime.idle().await;
 }
 
 fn step_body(
@@ -292,7 +298,7 @@ fn step_body(
   let status = block_on(async {
     context.with(|ctx| settle(&ctx, completions)).await?;
     loop {
-      drain(runtime).await;
+      drain(runtime, context).await;
       if context.with(|ctx| call::<i64>(&ctx, "fire")).await? == 0 {
         break;
       }

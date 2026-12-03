@@ -1,3 +1,5 @@
+diff --git a/libs/llrt_logging/src/lib.rs b/libs/llrt_logging/src/lib.rs
+index 1067491..2a98510 100644
 --- a/libs/llrt_logging/src/lib.rs
 +++ b/libs/llrt_logging/src/lib.rs
 @@ -3,6 +3,7 @@
@@ -8,7 +10,7 @@
      collections::HashSet,
      io::{stderr, stdout, IsTerminal, Write},
      ops::Deref,
-@@ -35,10 +36,10 @@
+@@ -36,10 +37,10 @@ const SPACING: char = ' ';
  const CIRCULAR: &str = "[Circular]";
  pub const TIME_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.3fZ";
  
@@ -23,7 +25,7 @@
  
  macro_rules! ascii_colors {
      ( $( $name:ident => $value:expr ),* ) => {
-@@ -145,6 +146,7 @@
+@@ -146,6 +147,7 @@ pub struct FormatOptions<'js> {
      parse_int: Function<'js>,
      object_filter: Filter,
      custom_inspect_symbol: Symbol<'js>,
@@ -31,7 +33,7 @@
  }
  
  impl<'js> FormatOptions<'js> {
-@@ -173,6 +175,7 @@
+@@ -174,6 +176,7 @@ impl<'js> FormatOptions<'js> {
              parse_float,
              parse_int,
              custom_inspect_symbol,
@@ -39,7 +41,7 @@
          };
          Ok(options)
      }
-@@ -237,9 +240,13 @@
+@@ -238,9 +241,13 @@ pub fn build_formatted_string<'js>(
  
                              let value = match next_byte {
                                  b's' => {
@@ -56,7 +58,7 @@
                                  },
                                  b'd' => options.number_function.call((next_value(),))?,
                                  b'i' => options.parse_int.call((next_value(),))?,
-@@ -258,6 +265,7 @@
+@@ -259,6 +266,7 @@ pub fn build_formatted_string<'js>(
                                  b'o' => next_value(),
                                  b'c' => {
                                      // CSS is ignored
@@ -64,7 +66,7 @@
                                      continue;
                                  },
                                  b'%' => {
-@@ -276,7 +284,9 @@
+@@ -277,7 +285,9 @@ pub fn build_formatted_string<'js>(
                              options.object_filter = current_filter;
                              continue;
                          }
@@ -75,7 +77,7 @@
                          result.push_byte(next_byte);
                      } else {
                          result.push_byte(byte);
-@@ -386,13 +396,7 @@
+@@ -390,13 +400,7 @@ fn format_raw_inner<'js>(
              }
              let obj = unsafe { value.as_object().unwrap_unchecked() };
  
@@ -90,7 +92,7 @@
  
              let mut is_class = false;
              if obj.contains_key(PredefinedAtom::Prototype)? {
-@@ -403,55 +407,40 @@
+@@ -407,55 +411,40 @@ fn format_raw_inner<'js>(
                  is_class = !writable;
              }
  
@@ -168,7 +170,7 @@
              return Ok(());
          },
          Type::Array | Type::Object | Type::Exception | Type::Proxy => {
-@@ -466,7 +455,6 @@
+@@ -470,7 +459,6 @@ fn format_raw_inner<'js>(
                  }
                  return Ok(());
              }
@@ -176,7 +178,7 @@
  
              let obj = unsafe { value.as_object().unwrap_unchecked() };
  
-@@ -475,20 +463,18 @@
+@@ -479,20 +467,18 @@ fn format_raw_inner<'js>(
                  let message: String = obj.get(PredefinedAtom::Message)?;
                  let stack: Result<String> = obj.get(PredefinedAtom::Stack);
                  result.push_str(&name);
@@ -204,7 +206,7 @@
                          result.push_str(line);
                      }
                  }
-@@ -539,11 +525,10 @@
+@@ -543,11 +529,10 @@ fn format_raw_inner<'js>(
              }
  
              if depth < MAX_EXPANSION_DEPTH {
@@ -218,7 +220,7 @@
                      //TODO fix when quickjs-ng exposes these types
                      is_typed_array = matches!(
                          class_name.as_str(),
-@@ -560,31 +545,28 @@
+@@ -564,31 +549,28 @@ fn format_raw_inner<'js>(
                              | "Float64Array"
                              | "Buffer"
                      );
@@ -268,7 +270,7 @@
              } else {
                  if color_enabled {
                      Color::CYAN.push(result);
-@@ -613,28 +595,72 @@
+@@ -617,11 +599,57 @@ fn format_raw_string_inner(result: &mut String, value: String, quoted: bool, col
          if color_enabled {
              Color::GREEN.push(result);
          }
@@ -313,10 +315,10 @@
 +            },
 +            char => result.push(char),
 +        }
-     }
++    }
 +    result.push(quote);
- }
- 
++}
++
 +fn push_key(result: &mut String, key: &str) {
 +    let mut chars = key.chars();
 +    let identifier = chars
@@ -327,12 +329,10 @@
 +        result.push_str(key);
 +    } else {
 +        push_quoted(result, key);
-+    }
-+}
-+
- fn write_object<'js>(
-     result: &mut String,
-     obj: &Object<'js>,
+     }
+ }
+ 
+@@ -631,14 +659,12 @@ fn write_object<'js>(
      options: &FormatOptions<'js>,
      visited: &mut HashSet<usize>,
      depth: usize,
@@ -350,7 +350,7 @@
          // Clear any pending exception from JS_GetOwnPropertyNames (e.g. on Proxy objects)
          let ctx = obj.ctx();
          ctx.catch();
-@@ -645,141 +671,250 @@
+@@ -649,141 +675,250 @@ fn write_object<'js>(
              .ok()
              .and_then(|o| o.get::<_, Function>("keys").ok())
              .and_then(|f| f.call::<_, Vec<String>>((obj.clone(),)).ok());
@@ -365,14 +365,7 @@
 -                    write_sep(result, first, apply_indentation, options.newline);
 -                    if apply_indentation {
 -                        push_indentation(result, depth + 1);
-+        match proxy_keys {
-+            Some(proxy_keys) if !proxy_keys.is_empty() => keys = proxy_keys,
-+            _ => {
-+                if let Some(proto) = obj.get_prototype() {
-+                    if proto != options.object_prototype {
-+                        keys = proto.own_keys(options.object_filter).flatten().collect();
-+                        filter_functions = true;
-                     }
+-                    }
 -                    if depth > MAX_INDENTATION_LEVEL - 1 {
 -                        result.push(SPACING);
 -                    }
@@ -396,7 +389,7 @@
 -                        result.push_str(" more items");
 -                        break;
 -                    }
-                 }
+-                }
 -                if first {
 -                    if apply_indentation {
 -                        result.push(if options.newline {
@@ -407,19 +400,26 @@
 -                        push_indentation(result, depth);
 -                    } else {
 -                        result.push(SPACING);
--                    }
--                }
++        match proxy_keys {
++            Some(proxy_keys) if !proxy_keys.is_empty() => keys = proxy_keys,
++            _ => {
++                if let Some(proto) = obj.get_prototype() {
++                    if proto != options.object_prototype {
++                        keys = proto.own_keys(options.object_filter).flatten().collect();
++                        filter_functions = true;
+                     }
+                 }
 -                result.push('}');
 -                return Ok(());
 -            }
-+            },
-         }
+-        }
 -        if let Some(proto) = obj.get_prototype() {
 -            if proto != options.object_prototype {
 -                keys = proto.own_keys(options.object_filter);
 -                filter_functions = true;
 -            }
--        }
++            },
+         }
      }
 -    let apply_indentation = !is_array && depth < 2;
  
@@ -471,7 +471,7 @@
 -            }
 +        if value.is_function() && filter_functions {
 +            continue;
-         }
++        }
 +        let mut entry = String::new();
 +        if index {
 +            items += 1;
@@ -479,7 +479,7 @@
 +        } else {
 +            push_key(&mut entry, &key);
 +            entry.push_str(": ");
-+        }
+         }
 +        format_raw_inner(&mut entry, value, options, visited, depth + 1)?;
 +        entries.push(entry);
      }
@@ -543,10 +543,10 @@
 +            format_raw_inner(&mut entry, item, options, visited, depth + 1)?;
          }
 +        entries.push(entry);
-     }
++    }
 +    if length > MAX_ARRAY_LENGTH {
 +        entries.push(more_items(length - MAX_ARRAY_LENGTH));
-+    }
+     }
 +    push_entries(result, options, &prefix, "}", entries, depth, None);
 +    Ok(())
 +}
@@ -622,11 +622,10 @@
 +        if numbers {
 +            line.push_str(&fill);
 +            line.push_str(text);
-         } else {
--            result.push('\r')
++        } else {
 +            line.push_str(text);
 +            line.push_str(&fill);
-         }
++        }
 +    };
 +    let mut grouped = Vec::new();
 +    for start in (0..count).step_by(columns) {
@@ -638,9 +637,10 @@
 +        let last = &entries[end - 1];
 +        if numbers {
 +            pad(&mut line, last, widths[end - 1 - start] - SEPARATOR);
-+        } else {
+         } else {
+-            result.push('\r')
 +            line.push_str(last);
-+        }
+         }
 +        grouped.push(line);
 +    }
 +    if more {

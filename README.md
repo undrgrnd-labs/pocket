@@ -4,6 +4,12 @@
 
 `pocket` gives the agent a unix-y, node.js-like view of the world. It has a filesystem, it has some common executables, and those tools (mostly) work the way that it was trained. If you tell it that it's writing node.js code to run on Linux, the model will find itself right at home.
 
+## Bug Hunter
+
+Try out the bug-hunter demo - we take pocket for a spin with a little C compiler and point dozens of agents at a codebase to look for bugs!
+
+https://github.com/undrgrnd-labs/pocket-bugfinder
+
 ## Quick Start
 
 ```toml
